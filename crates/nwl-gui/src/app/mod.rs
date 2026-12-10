@@ -198,6 +198,13 @@ impl NwlApp {
                         (format!("{demo}Paused: nothing is blocked or limited"), col_accent())
                     } else if !e.enforcing {
                         (format!("{demo}Monitor only"), col_accent())
+                    } else if !e.gaps.is_empty() {
+                        let n =
+                            e.gaps.iter().map(|g| g.rule).collect::<std::collections::BTreeSet<_>>().len();
+                        let rules = if n == 1 { "1 rule".to_string() } else { format!("{n} rules") };
+                        (format!("{demo}Enforcing · {rules} not fully applied"), col_accent())
+                    } else if e.applied_at.is_none() {
+                        (format!("{demo}Starting enforcement…"), col_accent())
                     } else {
                         (format!("{demo}Enforcing"), col_ok())
                     }

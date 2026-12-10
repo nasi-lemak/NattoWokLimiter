@@ -555,7 +555,11 @@ mod tests {
         let settings = DaemonSettings::default();
         assert_eq!(role_for(&id(&["sudo"]), &settings), Ok(Role::Admin));
         assert_eq!(role_for(&id(&["nattowok-limiter", "users"]), &settings), Ok(Role::Admin));
-        assert!(role_for(&id(&["users"]), &settings).unwrap_err().contains("nattowok-limiter group"));
+        let refused = role_for(&id(&["users"]), &settings).unwrap_err();
+        assert!(refused.contains("isn't allowed to use NattoWok Limiter"), "{refused}");
+        if cfg!(unix) {
+            assert!(refused.contains("nattowok-limiter group"), "{refused}");
+        }
         let owner = Identity { owner: true, ..id(&[]) };
         assert_eq!(role_for(&owner, &settings), Ok(Role::Admin));
         let viewers = DaemonSettings { local_viewers: true, ..DaemonSettings::default() };

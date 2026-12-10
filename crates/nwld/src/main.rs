@@ -57,6 +57,11 @@ struct Args {
     /// .mmdb files), besides <state>/geoip and the system's GeoIP folders.
     #[arg(long)]
     geoip: Option<PathBuf>,
+    /// Recovery: remove every firewall rule, limit and cgroup NattoWok
+    /// Limiter installed, then exit. Rules and settings are kept; the service
+    /// must be stopped first.
+    #[arg(long)]
+    clear: bool,
     /// Run under the Windows service manager (set by --install-service).
     #[cfg(windows)]
     #[arg(long, hide = true)]
@@ -143,7 +148,9 @@ fn run_engine(
             }
         }
     }
-    if let Err(e) = enforcer.clear() {
+    if SYSTEM_SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
+        tracing::info!("system shutdown: leaving the installed rules in place until the next start");
+    } else if let Err(e) = enforcer.clear() {
         tracing::error!("removing installed rules: {e}");
     }
     if let Err(e) = lock().save() {
@@ -258,11 +265,38 @@ fn main() -> anyhow::Result<()> {
         }
     }
     tracing_subscriber::fmt().with_env_filter(filter()).init();
+    if args.clear {
+        return clear_enforcement(&args);
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("starting the async runtime")?
         .block_on(run(args, shutdown_signal()))
+}
+
+/// Set when the system is shutting down (Windows service manager): the
+/// installed rules then stay, so they protect from the next boot until nwld
+/// reconciles them, instead of leaving a gap.
+pub static SYSTEM_SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `nwld --clear`: removes everything enforcement installed, without
+/// starting the daemon. Refuses while a daemon runs (it would reinstall
+/// the rules within a second).
+fn clear_enforcement(args: &Args) -> anyhow::Result<()> {
+    let dir = state_dir(args);
+    std::fs::create_dir_all(&dir)?;
+    let _instance = store::lock_instance(&dir).map_err(|e| {
+        anyhow::anyhow!(
+            "{e}. Stop it first (Linux: sudo systemctl stop nwld; Windows: stop \"NattoWok Limiter\" in Services), \
+             or pause enforcement with `nwl pause`"
+        )
+    })?;
+    let mut enforcer = nwl_platform::native_enforcer(EnforcerOptions::default())
+        .context("this account can't change the firewall (run as root / Administrator)")?;
+    enforcer.clear().map_err(|e| anyhow::anyhow!("removing installed rules: {e}"))?;
+    println!("Removed every firewall rule, limit and cgroup NattoWok Limiter installed. Your rules are kept and apply again when nwld starts.");
+    Ok(())
 }
 
 /// The daemon, until `stop` completes (Ctrl+C / SIGTERM, or the Windows

@@ -99,7 +99,11 @@ pub struct EnforceReport {
     pub changed: bool,
     /// Rules or features the backend could not apply.
     pub warnings: Vec<String>,
+    /// Rules (or parts of them) this backend does not enforce, and why.
+    pub gaps: Vec<RuleGap>,
 }
+
+pub use nwl_core::api::RuleGap;
 
 /// Applies policies. `apply` is called every tick with the full desired
 /// state and must be idempotent and cheap when nothing changed.

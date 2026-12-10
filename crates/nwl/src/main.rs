@@ -379,6 +379,13 @@ impl Client {
 
 /// Text from other programs or the network (app names, domains, hosts) with
 /// control characters removed, so it can't drive the terminal.
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 fn clean(s: &str) -> String {
     s.chars().map(|c| if c.is_control() { '\u{FFFD}' } else { c }).collect()
 }
@@ -586,8 +593,22 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             if let Some(err) = e["error"].as_str() {
                 println!("ERROR     {err}");
             }
+            if let Some(since) = e["failing_since"].as_i64() {
+                println!(
+                    "failing   for {}s (rules installed before then may still be in force)",
+                    now_secs() - since
+                );
+            }
+            match e["applied_at"].as_i64() {
+                Some(t) => println!("applied   {}s ago", (now_secs() - t).max(0)),
+                None if e["enforcing"] == true => println!("applied   not yet"),
+                None => {}
+            }
             for w in e["warnings"].as_array().into_iter().flatten() {
-                println!("warning   {}", w.as_str().unwrap_or(""));
+                println!("warning   {}", clean(w.as_str().unwrap_or("")));
+            }
+            for g in e["gaps"].as_array().into_iter().flatten() {
+                println!("NOT ENFORCED  rule {}: {}", g["rule"], clean(g["reason"].as_str().unwrap_or("")));
             }
             print_network(&c.get("/api/network")?);
         }
@@ -657,14 +678,22 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Rules if cli.json => raw("/api/rules")?,
         Cmd::Rules => {
             let rules = c.get("/api/rules")?;
+            let status = c.get("/api/status")?;
+            let gaps: Vec<&Value> = status["enforcement"]["gaps"].as_array().into_iter().flatten().collect();
             let rows: Vec<Vec<String>> = rules
                 .as_array()
                 .into_iter()
                 .flatten()
                 .map(|r| {
+                    let gap = gaps.iter().any(|g| g["rule"] == r["id"]);
                     vec![
                         format!("#{}", r["id"]),
-                        if r["enabled"].as_bool() == Some(false) { "off" } else { "on" }.into(),
+                        match (r["enabled"].as_bool() == Some(false), gap) {
+                            (true, _) => "off",
+                            (false, true) => "on*",
+                            (false, false) => "on",
+                        }
+                        .into(),
                         r["name"].as_str().unwrap_or("").to_string(),
                         describe_rule(r),
                     ]
@@ -674,6 +703,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("no rules");
             } else {
                 table(&["ID", "", "NAME", "RULE"], &rows, &[]);
+            }
+            for g in &gaps {
+                println!(
+                    "* rule #{} is not (fully) enforced: {}",
+                    g["rule"],
+                    clean(g["reason"].as_str().unwrap_or(""))
+                );
             }
         }
         Cmd::Block { app, direction, when } => add_rule(

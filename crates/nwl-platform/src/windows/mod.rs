@@ -410,38 +410,70 @@ pub struct WindowsEnforcer {
     /// Every executable seen so far, so app rules keep applying to programs
     /// that are not running right now (firewall rules are by path).
     known_apps: BTreeSet<AppId>,
-    last_script: Option<String>,
+    /// The plan installed last (without its generation).
+    installed: Option<String>,
+    /// After a failed apply: when to try again, and how many failed in a row.
+    retry_at: Option<std::time::Instant>,
+    failures: u32,
 }
 
 impl WindowsEnforcer {
     pub fn new() -> Result<Self> {
-        Ok(Self { known_apps: BTreeSet::new(), last_script: None })
+        Ok(Self { known_apps: BTreeSet::new(), installed: None, retry_at: None, failures: 0 })
     }
 }
 
-fn run_powershell(script: &str) -> Result<()> {
+/// How long PowerShell may take before it is stopped.
+const POWERSHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs a fixed script (`-EncodedCommand`, so the console code page doesn't
+/// matter) with `input` on standard input. stderr is read on its own thread
+/// so a chatty failure can't deadlock the pipes; a hung PowerShell is killed.
+fn run_powershell(script: &str, input: &str) -> Result<()> {
     let mut child = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"])
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"])
+        .arg(winplan::encoded_command(script))
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Error::io("spawn powershell.exe", e))?;
-    child
-        .stdin
-        .take()
-        .expect("piped")
-        .write_all(script.as_bytes())
-        .map_err(|e| Error::io("write PowerShell script", e))?;
-    let out = child.wait_with_output().map_err(|e| Error::io("wait for powershell.exe", e))?;
-    if !out.status.success() || !out.stderr.is_empty() {
-        return Err(Error::Other(format!(
-            "PowerShell failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
+    let mut stderr = child.stderr.take().expect("piped");
+    let errors = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::Read::take(&mut stderr, 64 * 1024), &mut text);
+        text
+    });
+    {
+        let mut stdin = child.stdin.take().expect("piped");
+        let _ = stdin.write_all(input.as_bytes());
+        // Dropping stdin closes it: the script's ReadToEnd returns.
+    }
+    let deadline = std::time::Instant::now() + POWERSHELL_TIMEOUT;
+    let status = loop {
+        match child.try_wait().map_err(|e| Error::io("wait for powershell.exe", e))? {
+            Some(status) => break status,
+            None if std::time::Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Other(format!("PowerShell didn't finish within {POWERSHELL_TIMEOUT:?}")));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    };
+    let errors = errors.join().unwrap_or_default();
+    if !status.success() {
+        return Err(Error::Other(format!("PowerShell failed: {}", errors.trim())));
     }
     Ok(())
+}
+
+/// A generation tag that differs from every earlier one, also across
+/// restarts.
+fn generation() -> String {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    format!("g{ms}")
 }
 
 impl Enforcer for WindowsEnforcer {
@@ -453,18 +485,45 @@ impl Enforcer for WindowsEnforcer {
         self.known_apps
             .extend(policy.snapshot.processes.values().filter(|p| p.exe.is_some()).map(|p| p.app_id()));
         let plan = winplan::plan(policy.rules, policy.exhausted_quotas, &self.known_apps);
-        let script = winplan::script(&plan);
-        let mut report = EnforceReport { changed: false, warnings: plan.warnings };
-        if self.last_script.as_deref() != Some(script.as_str()) {
-            run_powershell(&script)?;
-            self.last_script = Some(script);
-            report.changed = true;
+        let payload = plan.payload().to_string();
+        let mut report = EnforceReport {
+            changed: false,
+            warnings: Vec::new(),
+            gaps: plan
+                .gaps
+                .iter()
+                .map(|g| crate::RuleGap { rule: g.rule, reason: g.reason.clone() })
+                .collect(),
+        };
+        if self.installed.as_deref() == Some(payload.as_str()) {
+            return Ok(report);
         }
-        Ok(report)
+        if self.retry_at.is_some_and(|t| std::time::Instant::now() < t) {
+            return Err(Error::Other(format!(
+                "the last {} attempt(s) to update Windows Firewall failed; the previous rules stay in force, retrying shortly",
+                self.failures
+            )));
+        }
+        match run_powershell(winplan::APPLY_SCRIPT, &winplan::apply_input(&plan, &generation())) {
+            Ok(()) => {
+                self.installed = Some(payload);
+                self.failures = 0;
+                self.retry_at = None;
+                report.changed = true;
+                Ok(report)
+            }
+            Err(e) => {
+                // Back off: 2, 4, 8 … up to 60 seconds.
+                self.failures += 1;
+                let wait = 2u64.saturating_pow(self.failures.min(6)).min(60);
+                self.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(wait));
+                Err(e)
+            }
+        }
     }
 
     fn clear(&mut self) -> Result<()> {
-        self.last_script = None;
-        run_powershell(&winplan::clear_script())
+        self.installed = None;
+        run_powershell(winplan::CLEAR_SCRIPT, "")
     }
 }

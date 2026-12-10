@@ -35,6 +35,9 @@ ureq = { version = "2", default-features = false, features = ["json"] }
 [profile.release]
 # Smaller binaries for packages; panics still print a message.
 strip = true
+# A panic anywhere ends the process, so the service manager restarts it
+# instead of a daemon whose engine thread died serving stale status.
+panic = "abort"
 
 # The web dashboard (WebAssembly): small and fast, as browsers download it.
 [profile.web]

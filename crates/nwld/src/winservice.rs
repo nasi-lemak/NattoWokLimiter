@@ -46,6 +46,9 @@ fn run_service() -> anyhow::Result<()> {
     let stop_tx = Mutex::new(Some(stop_tx));
     let handler = move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown => {
+            if control == ServiceControl::Shutdown {
+                crate::SYSTEM_SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             if let Some(tx) = stop_tx.lock().unwrap_or_else(|p| p.into_inner()).take() {
                 let _ = tx.send(());
             }
@@ -108,6 +111,21 @@ pub fn install() -> anyhow::Result<()> {
         .create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)
         .context("creating the service")?;
     service.set_description(DESCRIPTION)?;
+    // Restart after a crash (5 s, then 30 s), so enforcement comes back by
+    // itself; the failure count resets after a day.
+    use windows_service::service::{
+        ServiceAction, ServiceActionType, ServiceFailureActions, ServiceFailureResetPeriod,
+    };
+    let restart =
+        |secs| ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(secs) };
+    service
+        .update_failure_actions(ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(24 * 3600)),
+            reboot_msg: None,
+            command: None,
+            actions: Some(vec![restart(5), restart(30), restart(30)]),
+        })
+        .context("setting the service to restart after failures")?;
     service.start::<&str>(&[]).context("starting the service")?;
     println!("installed and started the {DISPLAY_NAME} service");
     Ok(())
@@ -116,7 +134,12 @@ pub fn install() -> anyhow::Result<()> {
 /// Stops and removes the service.
 pub fn uninstall() -> anyhow::Result<()> {
     uninstall_quietly()?;
-    println!("removed the {DISPLAY_NAME} service");
+    // A running service removes its rules when it stops; a crashed or hung
+    // one didn't, so remove them here too.
+    let mut enforcer = nwl_platform::native_enforcer(nwl_platform::EnforcerOptions::default())
+        .context("opening Windows Firewall")?;
+    enforcer.clear().map_err(|e| anyhow::anyhow!("removing installed rules: {e}"))?;
+    println!("removed the {DISPLAY_NAME} service and its firewall rules and limits");
     Ok(())
 }
 

@@ -2,3 +2,9 @@
 set -e
 
 #DEBHELPER#
+
+# The service's ExecStopPost already removed what it installed; this covers
+# a service that wasn't running (crashed, or stopped by hand).
+if [ "$1" = remove ] && [ -x /usr/bin/nwld ]; then
+    /usr/bin/nwld --clear >/dev/null 2>&1 || true
+fi

@@ -156,6 +156,26 @@ pub struct EnforcementStatus {
     /// All rules are paused by the user (traffic is still counted).
     #[serde(default)]
     pub paused: bool,
+    /// Enabled rules, or parts of them, the backend does not enforce, and
+    /// why. A rule listed here was accepted but is not (fully) in force.
+    #[serde(default)]
+    pub gaps: Vec<RuleGap>,
+    /// When the backend last installed the full policy successfully (Unix
+    /// time, seconds). `None` until the first success.
+    #[serde(default)]
+    pub applied_at: Option<i64>,
+    /// Since when every attempt has failed (Unix time, seconds), while
+    /// `error` is set. What was installed before (if anything) may still be
+    /// in force.
+    #[serde(default)]
+    pub failing_since: Option<i64>,
+}
+
+/// A rule, or part of it, that isn't enforced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleGap {
+    pub rule: RuleId,
+    pub reason: String,
 }
 
 /// An application row in the UI.

@@ -77,8 +77,46 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "nwl whoami failed" }
           target\release\nwl.exe status
           if ($LASTEXITCODE -ne 0) { throw "nwl status failed" }
+
+          # Rule data with every PowerShell quote mark and a subexpression
+          # must reach Windows Firewall and QoS as data, unchanged.
+          $odd = 'C:\Tools\it''s $(exit 7) `x ‘q’ “q”\app.exe'
+          function Ours { @(Get-NetFirewallRule -Group NattoWokLimiter -ErrorAction SilentlyContinue) }
+          function OurQos { @(Get-NetQosPolicy -ErrorAction SilentlyContinue | Where-Object Name -like 'NattoWokLimiter *') }
+          function WaitFor([scriptblock]$ok, [string]$what) {
+            for ($i = 0; $i -lt 30; $i++) { if (& $ok) { return }; Start-Sleep -Seconds 1 }
+            target\release\nwl.exe status
+            throw "timed out waiting for: $what"
+          }
+          target\release\nwl.exe block $odd
+          if ($LASTEXITCODE -ne 0) { throw "nwl block failed" }
+          WaitFor { (Ours).Count -eq 2 } "two firewall rules (in and out)"
+          foreach ($r in Ours) {
+            $program = ($r | Get-NetFirewallApplicationFilter).Program
+            if ($program -ne $odd) { throw "rule $($r.DisplayName) has program '$program'" }
+            if ($r.Action -ne 'Block') { throw "rule $($r.DisplayName) is $($r.Action)" }
+          }
+          target\release\nwl.exe limit $odd --up 1MB/s --down 1MB/s
+          if ($LASTEXITCODE -ne 0) { throw "nwl limit failed" }
+          WaitFor { (OurQos).Count -eq 1 } "a QoS policy"
+          $q = (OurQos)[0]
+          if ($q.AppPathNameMatchCondition -ne $odd) { throw "QoS policy has program '$($q.AppPathNameMatchCondition)'" }
+          if ($q.ThrottleRateActionBitsPerSecond -ne 8000000) { throw "QoS rate is $($q.ThrottleRateActionBitsPerSecond)" }
+          # The limit's download half isn't possible here and must say so.
+          $status = target\release\nwl.exe --json status | ConvertFrom-Json
+          if (-not ($status.enforcement.gaps | Where-Object reason -like '*download*')) { throw "download gap not reported" }
+          # Deleting a rule removes what it installed; the rest stays.
+          $limit = (target\release\nwl.exe --json rules | ConvertFrom-Json) | Where-Object { $_.action.type -eq 'limit' }
+          target\release\nwl.exe rm $limit.id
+          WaitFor { (OurQos).Count -eq 0 } "the QoS policy to go"
+          if ((Ours).Count -ne 2) { throw "the block rules went with the limit" }
+
           target\release\nwld.exe --uninstall-service
           if (Get-Service NattoWokLimiter -ErrorAction SilentlyContinue) { throw "service still installed" }
+          if ((Ours).Count -ne 0) { throw "firewall rules left behind: $((Ours).DisplayName -join ', ')" }
+          if ((OurQos).Count -ne 0) { throw "QoS policies left behind" }
+          # The rule itself is kept for the next start; the install test below
+          # starts with it in place.
       - name: Installer
         run: |
           choco install innosetup --no-progress -y
@@ -94,9 +132,14 @@ jobs:
           if ((Get-Service NattoWokLimiter).Status -ne 'Running') { throw "service not running after install" }
           & "$dir\nwl.exe" status
           if ($LASTEXITCODE -ne 0) { throw "nwl status failed" }
+          # The block rule from the service test is back in force.
+          $ours = { @(Get-NetFirewallRule -Group NattoWokLimiter -ErrorAction SilentlyContinue) }
+          for ($i = 0; $i -lt 30 -and (& $ours).Count -ne 2; $i++) { Start-Sleep -Seconds 1 }
+          if ((& $ours).Count -ne 2) { throw "kept rule not enforced after install" }
           Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
           Start-Sleep -Seconds 5
           if (Get-Service NattoWokLimiter -ErrorAction SilentlyContinue) { throw "service left behind after uninstall" }
+          if ((& $ours).Count -ne 0) { throw "firewall rules left behind after uninstall" }
           if (Test-Path "$dir\nwld.exe") { throw "files left behind after uninstall" }
       # Downloads for testing; kept a week. Uploading is a convenience, so a
       # full artifact quota on the account must not fail the build.

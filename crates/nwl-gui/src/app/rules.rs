@@ -308,6 +308,7 @@ impl NwlApp {
         let d = lock(&self.data);
         let rules = d.rules.clone();
         let quotas = d.overview.as_ref().map(|o| o.quotas.clone()).unwrap_or_default();
+        let gaps = d.status.as_ref().map(|s| s.enforcement.gaps.clone()).unwrap_or_default();
         drop(d);
         if rules.is_empty() {
             ui.add_space(30.0);
@@ -334,6 +335,15 @@ impl NwlApp {
                             }
                             ui.label(t);
                             ui.weak(format!("{} · {}", r.action_summary(), r.scope_summary()));
+                            if r.enabled {
+                                for g in gaps.iter().filter(|g| g.rule == r.id) {
+                                    ui.label(
+                                        RichText::new(format!("⚠ Not enforced: {}", g.reason))
+                                            .small()
+                                            .color(col_accent()),
+                                    );
+                                }
+                            }
                             if let Some(q) = quotas.iter().find(|q| q.rule == r.id) {
                                 ui.add_space(3.0);
                                 ui.horizontal(|ui| {

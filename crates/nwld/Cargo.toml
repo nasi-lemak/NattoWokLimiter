@@ -112,6 +112,9 @@ pre_uninstall_script = """
 if [ $1 -eq 0 ] && [ -d /run/systemd/system ]; then
     systemctl disable --now nwld.service || :
 fi
+if [ $1 -eq 0 ] && [ -x /usr/bin/nwld ]; then
+    /usr/bin/nwld --clear >/dev/null 2>&1 || :
+fi
 """
 post_uninstall_script = """
 if [ -d /run/systemd/system ]; then

@@ -1,40 +1,111 @@
-//! Translates a [`RuleSet`] into Windows Firewall rules and QoS policies, as
-//! one PowerShell script. Pure and platform-independent, so it is unit tested
-//! everywhere; `windows::WindowsEnforcer` runs the script.
+//! Translates a [`RuleSet`] into Windows Firewall rules and QoS policies.
+//! Pure and platform-independent, so it is unit tested everywhere;
+//! `windows::WindowsEnforcer` runs the result.
 //!
-//! Mapping and its limits (reported as warnings, never silently dropped):
+//! **No data is ever part of script code.** The plan is JSON; the script is a
+//! fixed ASCII program that receives the JSON base64-encoded on standard
+//! input and passes every value as a parameter. Rule names and program paths
+//! (which can contain any character, including the four kinds of quote marks
+//! PowerShell accepts) therefore can't change what the script does, and
+//! non-ASCII paths arrive intact whatever the console code page.
 //!
-//! * `block` and exhausted quotas → `New-NetFirewallRule -Action Block`.
-//!   Windows Firewall gives block rules precedence over allow rules, so an
-//!   `allow` rule cannot carve an exception out of a later `block` rule.
-//! * `limit` upload → `New-NetQosPolicy -ThrottleRateActionBitsPerSecond`
-//!   (built-in QoS packet scheduler). Download limits need a packet-level
-//!   driver (WinDivert/WFP callout) and are not supported yet.
-//! * App patterns are resolved to the executables seen so far; a pattern that
-//!   is a full path without wildcards is used directly.
+//! **Updates are staged.** Each apply installs a new *generation* next to the
+//! old one, checks that every rule and policy exists, and only then removes
+//! the old generation. If anything fails, the new generation is removed and
+//! the old one stays in force: there is never a moment with nothing enforced.
+//! Only objects in the firewall group `NattoWokLimiter` and QoS policies named
+//! `NattoWokLimiter …` are touched.
+//!
+//! Mapping and its limits (reported per rule, never silently changed):
+//!
+//! * `block` and exhausted quotas → firewall block rules.
+//! * Windows Firewall applies block rules before allow rules, so it can't
+//!   express "allow X, then block the rest". A block that an earlier allow
+//!   rule may overlap is **not installed** and reported, rather than
+//!   enforced more broadly than written.
+//! * `limit` upload → a QoS throttle policy per program. Download limits need
+//!   a packet driver and are reported as not enforced.
+//! * App patterns resolve to the executables seen so far (and full paths
+//!   without wildcards directly). A rule with no program yet is reported.
 
 use nwl_core::model::{AppId, Direction, Protocol};
 use nwl_core::rules::{Action, AppPattern, Matcher, Rule, RuleId, RuleSet};
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::fmt::Write;
 
 /// Firewall rule group and QoS policy name prefix owned by NattoWokLimiter.
 pub const GROUP: &str = "NattoWokLimiter";
 
+/// One firewall block rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FirewallRule {
+    pub rule: RuleId,
+    pub name: String,
+    /// `Outbound` or `Inbound`.
+    pub direction: &'static str,
+    pub program: Option<String>,
+    pub remote: Vec<String>,
+    /// `TCP` or `UDP`.
+    pub protocol: Option<&'static str>,
+    pub remote_ports: Vec<String>,
+    pub local_ports: Vec<String>,
+}
+
+/// One QoS upload throttle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QosPolicy {
+    pub rule: RuleId,
+    pub name: String,
+    pub bits_per_sec: u64,
+    pub program: Option<String>,
+    pub remote: Option<String>,
+    pub protocol: Option<&'static str>,
+    pub ports: Option<(u16, u16)>,
+}
+
+/// Why (part of) a rule isn't enforced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gap {
+    pub rule: RuleId,
+    pub reason: String,
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Plan {
-    /// PowerShell statements creating the desired state.
-    pub statements: Vec<String>,
-    pub warnings: Vec<String>,
+    pub firewall: Vec<FirewallRule>,
+    pub qos: Vec<QosPolicy>,
+    /// Rules, or parts of rules, Windows doesn't enforce.
+    pub gaps: Vec<Gap>,
 }
 
-/// Single-quoted PowerShell string literal.
-fn ps(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
+impl Plan {
+    fn gap(&mut self, rule: RuleId, reason: impl Into<String>) {
+        self.gaps.push(Gap { rule, reason: reason.into() });
+    }
 
-fn ps_list(items: &[String]) -> String {
-    items.iter().map(|i| ps(i)).collect::<Vec<_>>().join(",")
+    /// The data the script installs (without the generation), as JSON.
+    pub fn payload(&self) -> Value {
+        json!({
+            "firewall": self.firewall.iter().map(|f| json!({
+                "name": f.name,
+                "direction": f.direction,
+                "program": f.program,
+                "remote": f.remote,
+                "protocol": f.protocol,
+                "remote_ports": f.remote_ports,
+                "local_ports": f.local_ports,
+            })).collect::<Vec<_>>(),
+            "qos": self.qos.iter().map(|q| json!({
+                "name": q.name,
+                "bits": q.bits_per_sec,
+                "program": q.program,
+                "remote": q.remote,
+                "protocol": q.protocol,
+                "port_start": q.ports.map(|p| p.0),
+                "port_end": q.ports.map(|p| p.1),
+            })).collect::<Vec<_>>(),
+        })
+    }
 }
 
 /// Executables a pattern refers to.
@@ -50,56 +121,112 @@ fn programs(pattern: &AppPattern, known_apps: &BTreeSet<AppId>) -> Vec<String> {
     out
 }
 
+/// Whether two matchers might match the same traffic. Conservative: `true`
+/// unless they are provably disjoint.
+fn may_overlap(a: &Matcher, b: &Matcher, known: &BTreeSet<AppId>) -> bool {
+    if let (Some(pa), Some(pb)) = (&a.app, &b.app) {
+        let (xa, xb) = (programs(pa, known), programs(pb, known));
+        let exact = |p: &AppPattern| !p.0.contains(['*', '?']);
+        if exact(pa) && exact(pb) && !xa.is_empty() && !xb.is_empty() && xa.iter().all(|x| !xb.contains(x)) {
+            return false;
+        }
+    }
+    if let (Some(x), Some(y)) = (a.protocol, b.protocol) {
+        if x != y {
+            return false;
+        }
+    }
+    let ports_disjoint = |p: &[nwl_core::rules::PortRange], q: &[nwl_core::rules::PortRange]| {
+        !p.is_empty()
+            && !q.is_empty()
+            && p.iter().all(|r| q.iter().all(|s| r.end < s.start || s.end < r.start))
+    };
+    if ports_disjoint(&a.remote_ports, &b.remote_ports) || ports_disjoint(&a.local_ports, &b.local_ports) {
+        return false;
+    }
+    if !a.remote.is_empty()
+        && !b.remote.is_empty()
+        && a.remote
+            .iter()
+            .all(|x| b.remote.iter().all(|y| !x.contains(&y.network()) && !y.contains(&x.network())))
+    {
+        return false;
+    }
+    true
+}
+
 pub fn plan(rules: &RuleSet, exhausted: &[RuleId], known_apps: &BTreeSet<AppId>) -> Plan {
     let mut plan = Plan::default();
-    let mut seen_allow: Option<&Rule> = None;
+    let mut allows: Vec<&Rule> = Vec::new();
     for rule in rules.enabled() {
-        let targets: Vec<Option<String>> = match &rule.matcher.app {
-            Some(p) => programs(p, known_apps).into_iter().map(Some).collect(),
-            None => vec![None],
-        };
         if rule.matcher.uid.is_some() {
-            plan.warnings.push(format!("rule {}: matching by uid is not supported on Windows", rule.id));
+            plan.gap(rule.id, "matching by user isn't supported on Windows");
             continue;
         }
-        if !rule.matcher.local_ports.is_empty() && matches!(rule.action, Action::Limit { .. }) {
-            plan.warnings.push(format!("rule {}: local ports are ignored for limits on Windows", rule.id));
-        }
-        match &rule.action {
+        let targets: Vec<Option<String>> = match &rule.matcher.app {
+            Some(p) => {
+                let found = programs(p, known_apps);
+                if found.is_empty() {
+                    plan.gap(
+                        rule.id,
+                        format!("no program matching \"{}\" has been seen yet; applied once it runs", p.0),
+                    );
+                    continue;
+                }
+                found.into_iter().map(Some).collect()
+            }
+            None => vec![None],
+        };
+        let blocks = match &rule.action {
             Action::Allow => {
-                seen_allow.get_or_insert(rule);
+                allows.push(rule);
+                continue;
             }
-            Action::Block { direction } => {
-                if let Some(allow) = seen_allow {
-                    plan.warnings.push(format!(
-                        "rule {}: Windows Firewall applies block rules before allow rules, so allow rule {} does not override it",
-                        rule.id, allow.id
-                    ));
-                }
-                for t in &targets {
-                    firewall(&mut plan, rule, *direction, t.as_deref());
-                }
-            }
-            Action::Quota { .. } if exhausted.contains(&rule.id) => {
-                for t in &targets {
-                    firewall(&mut plan, rule, Direction::Both, t.as_deref());
-                }
-            }
-            Action::Quota { .. } => {}
+            Action::Block { direction } => Some(*direction),
+            Action::Quota { .. } if exhausted.contains(&rule.id) => Some(Direction::Both),
+            Action::Quota { .. } => None,
             Action::Limit { download, upload } => {
+                if !rule.matcher.local_ports.is_empty() {
+                    plan.gap(rule.id, "local ports are ignored for limits on Windows");
+                }
                 if download.is_some() {
-                    plan.warnings.push(format!(
-                        "rule {}: download limits are not supported on Windows yet (needs a packet driver)",
-                        rule.id
-                    ));
+                    plan.gap(
+                        rule.id,
+                        "download limits aren't supported on Windows yet (they need a packet driver)",
+                    );
                 }
                 if let Some(rate) = upload {
+                    if targets.len() > 1 {
+                        plan.gap(
+                            rule.id,
+                            format!(
+                                "the upload limit applies to each of its {} programs separately",
+                                targets.len()
+                            ),
+                        );
+                    }
                     for (i, t) in targets.iter().enumerate() {
                         let bits = rate.bytes_per_sec().saturating_mul(8);
                         qos(&mut plan, rule, bits, t.as_deref(), i + 1);
                     }
                 }
+                None
             }
+        };
+        let Some(direction) = blocks else { continue };
+        if let Some(allow) = allows.iter().find(|a| may_overlap(&a.matcher, &rule.matcher, known_apps)) {
+            plan.gap(
+                rule.id,
+                format!(
+                    "not enforced: allow rule {} comes first and may match the same traffic, but Windows \
+                     Firewall can't make exceptions to a block (it would block that traffic too)",
+                    allow.id
+                ),
+            );
+            continue;
+        }
+        for t in &targets {
+            firewall(&mut plan, rule, direction, t.as_deref());
         }
     }
     plan
@@ -107,112 +234,153 @@ pub fn plan(rules: &RuleSet, exhausted: &[RuleId], known_apps: &BTreeSet<AppId>)
 
 fn firewall(plan: &mut Plan, rule: &Rule, direction: Direction, program: Option<&str>) {
     let m = &rule.matcher;
-    let protocols: Vec<Option<Protocol>> = match m.protocol {
-        Some(p) => vec![Some(p)],
+    let protocols: Vec<Option<&'static str>> = match m.protocol {
+        Some(p) => vec![Some(proto(p))],
         // Port filters require a concrete protocol.
-        None if !m.remote_ports.is_empty() || !m.local_ports.is_empty() => {
-            vec![Some(Protocol::Tcp), Some(Protocol::Udp)]
-        }
+        None if !m.remote_ports.is_empty() || !m.local_ports.is_empty() => vec![Some("TCP"), Some("UDP")],
         None => vec![None],
     };
-    let dirs: Vec<&str> = [("Outbound", direction.includes_out()), ("Inbound", direction.includes_in())]
-        .into_iter()
-        .filter_map(|(d, on)| on.then_some(d))
-        .collect();
-    for dir in dirs {
-        for proto in &protocols {
-            let mut s = format!(
-                "New-NetFirewallRule -Group {} -DisplayName {} -Direction {dir} -Action Block",
-                ps(GROUP),
-                ps(&display_name(rule))
-            );
-            if let Some(p) = program {
-                let _ = write!(s, " -Program {}", ps(p));
-            }
-            if !m.remote.is_empty() {
-                let nets: Vec<String> = m.remote.iter().map(|n| n.to_string()).collect();
-                let _ = write!(s, " -RemoteAddress {}", ps_list(&nets));
-            }
-            if let Some(p) = proto {
-                let _ = write!(s, " -Protocol {}", p.to_string().to_uppercase());
-            }
-            if !m.remote_ports.is_empty() {
-                let ports: Vec<String> = m.remote_ports.iter().map(|r| r.to_string()).collect();
-                let _ = write!(s, " -RemotePort {}", ps_list(&ports));
-            }
-            if !m.local_ports.is_empty() {
-                let ports: Vec<String> = m.local_ports.iter().map(|r| r.to_string()).collect();
-                let _ = write!(s, " -LocalPort {}", ps_list(&ports));
-            }
-            s.push_str(" | Out-Null");
-            plan.statements.push(s);
+    let dirs = [("Outbound", direction.includes_out()), ("Inbound", direction.includes_in())];
+    for (dir, on) in dirs {
+        if !on {
+            continue;
         }
+        for protocol in &protocols {
+            plan.firewall.push(FirewallRule {
+                rule: rule.id,
+                name: display_name(rule),
+                direction: dir,
+                program: program.map(String::from),
+                remote: m.remote.iter().map(|n| n.to_string()).collect(),
+                protocol: *protocol,
+                remote_ports: m.remote_ports.iter().map(|r| r.to_string()).collect(),
+                local_ports: m.local_ports.iter().map(|r| r.to_string()).collect(),
+            });
+        }
+    }
+}
+
+fn proto(p: Protocol) -> &'static str {
+    match p {
+        Protocol::Tcp => "TCP",
+        Protocol::Udp => "UDP",
     }
 }
 
 fn qos(plan: &mut Plan, rule: &Rule, bits_per_sec: u64, program: Option<&str>, n: usize) {
     let m: &Matcher = &rule.matcher;
     if program.is_none() && m.remote.is_empty() && m.remote_ports.is_empty() {
-        plan.warnings.push(format!(
-            "rule {}: a global upload limit is not supported on Windows; scope it to an app or network",
-            rule.id
-        ));
+        plan.gap(rule.id, "a global upload limit isn't supported on Windows; scope it to an app or network");
         return;
     }
     if m.remote.len() > 1 || m.remote_ports.len() > 1 {
-        plan.warnings.push(format!(
-            "rule {}: Windows QoS policies take one network and one port range; using the first",
-            rule.id
-        ));
+        plan.gap(rule.id, "Windows QoS policies take one network and one port range; only the first is used");
     }
-    let mut s = format!(
-        "New-NetQosPolicy -Name {} -PolicyStore ActiveStore -ThrottleRateActionBitsPerSecond {bits_per_sec}",
-        ps(&format!("{} #{n}", display_name(rule)))
-    );
-    if let Some(p) = program {
-        let _ = write!(s, " -AppPathNameMatchCondition {}", ps(p));
-    }
-    if let Some(net) = m.remote.first() {
-        let _ = write!(s, " -IPDstPrefixMatchCondition {}", ps(&net.to_string()));
-    }
-    if let Some(p) = m.protocol {
-        let _ = write!(s, " -IPProtocolMatchCondition {}", p.to_string().to_uppercase());
-    }
-    if let Some(r) = m.remote_ports.first() {
-        let _ = write!(s, " -IPDstPortStartMatchCondition {} -IPDstPortEndMatchCondition {}", r.start, r.end);
-    }
-    s.push_str(" -Confirm:$false | Out-Null");
-    plan.statements.push(s);
+    plan.qos.push(QosPolicy {
+        rule: rule.id,
+        name: format!("{} #{n}", display_name(rule)),
+        bits_per_sec,
+        program: program.map(String::from),
+        remote: m.remote.first().map(|n| n.to_string()),
+        protocol: m.protocol.map(proto),
+        ports: m.remote_ports.first().map(|r| (r.start, r.end)),
+    });
 }
 
 fn display_name(rule: &Rule) -> String {
-    if rule.name.is_empty() {
-        format!("{GROUP} rule {}", rule.id)
+    // Control characters have no place in a firewall rule name.
+    let name: String = rule.name.chars().filter(|c| !c.is_control()).take(120).collect();
+    if name.is_empty() {
+        format!("rule {}", rule.id)
     } else {
-        format!("{GROUP} rule {}: {}", rule.id, rule.name)
+        format!("rule {}: {name}", rule.id)
     }
 }
 
-/// Removes everything NattoWokLimiter installed.
-pub fn clear_script() -> String {
-    format!(
-        "Get-NetFirewallRule -Group {g} -ErrorAction SilentlyContinue | Remove-NetFirewallRule\n\
-         Get-NetQosPolicy -PolicyStore ActiveStore -ErrorAction SilentlyContinue | \
-         Where-Object {{ $_.Name -like {p} }} | Remove-NetQosPolicy -PolicyStore ActiveStore -Confirm:$false\n",
-        g = ps(GROUP),
-        p = ps(&format!("{GROUP} *"))
-    )
+/// Standard base64 (no external crate needed for this one use).
+pub fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
-/// Full script: stop on errors, clear our previous state, install the plan.
-pub fn script(plan: &Plan) -> String {
-    let mut s = String::from("$ErrorActionPreference = 'Stop'\n");
-    s.push_str(&clear_script());
-    for st in &plan.statements {
-        s.push_str(st);
-        s.push('\n');
-    }
-    s
+/// The script, for `powershell.exe -EncodedCommand` (see [`encoded_command`]).
+/// Reads `{"generation": "...", "firewall": [...], "qos": [...]}` as base64
+/// UTF-8 JSON from standard input. ASCII only; contains no data.
+pub const APPLY_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+$group = 'NattoWokLimiter'
+$d = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())) | ConvertFrom-Json
+$prefix = "$group $($d.generation) "
+function Remove-Generation([scriptblock]$keep) {
+  Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue |
+    Where-Object { -not (& $keep $_.DisplayName) } | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+  Get-NetQosPolicy -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name.StartsWith("$group ") -and -not (& $keep $_.Name) } |
+    Remove-NetQosPolicy -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue
+}
+try {
+  foreach ($r in @($d.firewall)) {
+    $p = @{ Group = $group; DisplayName = $prefix + $r.name; Direction = $r.direction; Action = 'Block' }
+    if ($r.program) { $p.Program = [string]$r.program }
+    if ($r.remote) { $p.RemoteAddress = [string[]]$r.remote }
+    if ($r.protocol) { $p.Protocol = [string]$r.protocol }
+    if ($r.remote_ports) { $p.RemotePort = [string[]]$r.remote_ports }
+    if ($r.local_ports) { $p.LocalPort = [string[]]$r.local_ports }
+    New-NetFirewallRule @p | Out-Null
+  }
+  foreach ($q in @($d.qos)) {
+    $p = @{ Name = $prefix + $q.name; PolicyStore = 'ActiveStore'; ThrottleRateActionBitsPerSecond = [uint64]$q.bits; Confirm = $false }
+    if ($q.program) { $p.AppPathNameMatchCondition = [string]$q.program }
+    if ($q.remote) { $p.IPDstPrefixMatchCondition = [string]$q.remote }
+    if ($q.protocol) { $p.IPProtocolMatchCondition = [string]$q.protocol }
+    if ($null -ne $q.port_start) { $p.IPDstPortStartMatchCondition = [uint16]$q.port_start; $p.IPDstPortEndMatchCondition = [uint16]$q.port_end }
+    New-NetQosPolicy @p | Out-Null
+  }
+  $fw = @(Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName.StartsWith($prefix) }).Count
+  $qs = @(Get-NetQosPolicy -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.Name.StartsWith($prefix) }).Count
+  if ($fw -ne @($d.firewall).Count -or $qs -ne @($d.qos).Count) {
+    throw "installed $fw of $(@($d.firewall).Count) firewall rules and $qs of $(@($d.qos).Count) QoS policies"
+  }
+} catch {
+  # Undo this generation; the previous one stays in force.
+  Remove-Generation { param($n) -not $n.StartsWith($prefix) }
+  [Console]::Error.WriteLine("$($_.Exception.Message)")
+  exit 1
+}
+# The new generation is complete: remove the older ones.
+Remove-Generation { param($n) $n.StartsWith($prefix) }
+"#;
+
+/// Removes everything NattoWokLimiter installed (no input).
+pub const CLEAR_SCRIPT: &str = r#"$group = 'NattoWokLimiter'
+Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+Get-NetQosPolicy -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name.StartsWith("$group ") } | Remove-NetQosPolicy -PolicyStore ActiveStore -Confirm:$false
+"#;
+
+/// A script as `-EncodedCommand` wants it: base64 of UTF-16LE.
+pub fn encoded_command(script: &str) -> String {
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64(&bytes)
+}
+
+/// The standard input for [`APPLY_SCRIPT`]: base64 of the JSON plan with its
+/// generation.
+pub fn apply_input(plan: &Plan, generation: &str) -> String {
+    let mut payload = plan.payload();
+    payload["generation"] = json!(generation);
+    base64(payload.to_string().as_bytes())
 }
 
 #[cfg(test)]
@@ -241,16 +409,17 @@ mod tests {
             "System",
         ]);
         let p = plan(&set, &[], &known);
-        assert_eq!(
-            p.statements,
-            vec![
-                r"New-NetFirewallRule -Group 'NattoWokLimiter' -DisplayName 'NattoWokLimiter rule 1: no steam' -Direction Outbound -Action Block -Program 'C:\Program Files (x86)\Steam\steam.exe' -Protocol TCP -RemotePort '443' | Out-Null",
-                r"New-NetFirewallRule -Group 'NattoWokLimiter' -DisplayName 'NattoWokLimiter rule 1: no steam' -Direction Outbound -Action Block -Program 'C:\Program Files (x86)\Steam\steam.exe' -Protocol UDP -RemotePort '443' | Out-Null",
-                r"New-NetQosPolicy -Name 'NattoWokLimiter rule 2 #1' -PolicyStore ActiveStore -ThrottleRateActionBitsPerSecond 8000000 -AppPathNameMatchCondition 'C:\Users\o''neil\Dropbox\Dropbox.exe' -Confirm:$false | Out-Null",
-            ]
-        );
-        assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
-        assert!(p.warnings[0].contains("download limits"));
+        assert_eq!(p.firewall.len(), 2);
+        assert_eq!(p.firewall[0].name, "rule 1: no steam");
+        assert_eq!(p.firewall[0].direction, "Outbound");
+        assert_eq!(p.firewall[0].program.as_deref(), Some(r"C:\Program Files (x86)\Steam\steam.exe"));
+        assert_eq!((p.firewall[0].protocol, p.firewall[1].protocol), (Some("TCP"), Some("UDP")));
+        assert_eq!(p.firewall[0].remote_ports, ["443"]);
+        assert_eq!(p.qos.len(), 1);
+        assert_eq!(p.qos[0].bits_per_sec, 8_000_000);
+        assert_eq!(p.qos[0].program.as_deref(), Some(r"C:\Users\o'neil\Dropbox\Dropbox.exe"));
+        assert_eq!(p.gaps.len(), 1, "{:?}", p.gaps);
+        assert!(p.gaps[0].reason.contains("download limits"));
     }
 
     #[test]
@@ -258,33 +427,70 @@ mod tests {
         let set = rules(
             r#"[{"id":5,"match":{"app":"C:\\Games\\game.exe"},"action":{"type":"quota","limit":"1GB","period":"day"}}]"#,
         );
-        assert!(plan(&set, &[], &BTreeSet::new()).statements.is_empty());
+        assert!(plan(&set, &[], &BTreeSet::new()).firewall.is_empty());
         let p = plan(&set, &[5], &BTreeSet::new());
-        assert_eq!(p.statements.len(), 2);
-        assert!(
-            p.statements[0].contains("-Direction Outbound") && p.statements[1].contains("-Direction Inbound")
-        );
-        assert!(p.statements[0].contains(r"-Program 'C:\Games\game.exe'"));
+        let dirs: Vec<&str> = p.firewall.iter().map(|f| f.direction).collect();
+        assert_eq!(dirs, ["Outbound", "Inbound"]);
+        assert_eq!(p.firewall[0].program.as_deref(), Some(r"C:\Games\game.exe"));
     }
 
     #[test]
-    fn warns_about_unsupported_semantics() {
+    fn allow_before_block_is_reported_not_broadened() {
         let set = rules(
             r#"[{"id":1,"match":{"remote":["10.0.0.0/8"]},"action":{"type":"allow"}},
                 {"id":2,"action":{"type":"block"}},
-                {"id":3,"action":{"type":"limit","upload":"1MB/s"}}]"#,
+                {"id":3,"match":{"remote":["192.168.0.0/16"]},"action":{"type":"block"}},
+                {"id":4,"action":{"type":"limit","upload":"1MB/s"}}]"#,
         );
         let p = plan(&set, &[], &BTreeSet::new());
-        assert_eq!(p.statements.len(), 2);
-        assert_eq!(p.warnings.len(), 2, "{:?}", p.warnings);
+        // Rule 2 (block everything) would also block 10/8: not installed.
+        assert!(p.firewall.iter().all(|f| f.rule != 2));
+        assert!(p.gaps.iter().any(|g| g.rule == 2 && g.reason.contains("allow rule 1")));
+        // Rule 3 can't overlap 10/8: installed.
+        assert!(p.firewall.iter().any(|f| f.rule == 3));
+        // A global upload limit is reported.
+        assert!(p.gaps.iter().any(|g| g.rule == 4));
     }
 
     #[test]
-    fn script_clears_first() {
-        let s = script(&Plan { statements: vec!["X".into()], warnings: vec![] });
-        assert!(
-            s.starts_with("$ErrorActionPreference = 'Stop'\nGet-NetFirewallRule -Group 'NattoWokLimiter'")
-        );
-        assert!(s.ends_with("X\n"));
+    fn unseen_programs_are_reported() {
+        let set = rules(r#"[{"id":1,"match":{"app":"steam.exe"},"action":{"type":"block"}}]"#);
+        let p = plan(&set, &[], &BTreeSet::new());
+        assert!(p.firewall.is_empty());
+        assert!(p.gaps[0].reason.contains("hasn't") || p.gaps[0].reason.contains("seen yet"));
+    }
+
+    #[test]
+    fn data_never_reaches_script_code() {
+        // Every quote PowerShell knows, `$(...)`, backticks, newlines and
+        // non-ASCII text in the name and the program path.
+        let evil = "x\u{2019}; Start-Process calc; \u{2018}' \" `$(calc) \u{201B}\nZ\u{00E9}";
+        let set = rules(&format!(
+            r#"[{{"id":1,"name":{name},"match":{{"app":{app}}},"action":{{"type":"block","direction":"out"}}}}]"#,
+            name = serde_json::to_string(evil).unwrap(),
+            app = serde_json::to_string(&format!(r"C:\Users\{evil}\a.exe")).unwrap(),
+        ));
+        let p = plan(&set, &[], &BTreeSet::new());
+        assert_eq!(p.firewall.len(), 1);
+        let input = apply_input(&p, "g1");
+        assert!(input.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)), "{input}");
+        assert!(APPLY_SCRIPT.is_ascii() && CLEAR_SCRIPT.is_ascii());
+        // The JSON carries the exact strings (control characters dropped
+        // from the name only).
+        let payload = p.payload();
+        assert_eq!(payload["firewall"][0]["program"], format!(r"C:\Users\{evil}\a.exe"));
+        assert!(payload["firewall"][0]["name"].as_str().unwrap().contains("Start-Process calc"));
+        assert!(!payload["firewall"][0]["name"].as_str().unwrap().contains('\n'));
+    }
+
+    #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        // UTF-16LE of "a" for -EncodedCommand.
+        assert_eq!(encoded_command("a"), "YQA=");
     }
 }

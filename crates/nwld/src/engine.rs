@@ -670,13 +670,17 @@ impl Engine {
                 if self.status.error.take().is_some() {
                     self.push_event(EventKind::EnforcementRecovered);
                 }
+                self.status.failing_since = None;
+                self.status.applied_at = Some(chrono::Utc::now().timestamp());
                 self.status.warnings = self.startup_warnings.iter().cloned().chain(report.warnings).collect();
+                self.status.gaps = report.gaps;
             }
             Err(message) => {
                 if self.status.error.as_deref() != Some(message.as_str()) {
                     self.push_event(EventKind::EnforcementError { message: message.clone() });
                 }
                 self.status.error = Some(message);
+                self.status.failing_since.get_or_insert_with(|| chrono::Utc::now().timestamp());
             }
         }
     }
@@ -1014,6 +1018,7 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use nwl_core::model::{ConnKey, Protocol};
+    use nwl_platform::RuleGap;
 
     fn temp_store(tag: &str) -> Store {
         let dir = std::env::temp_dir().join(format!("nwld-engine-{tag}-{}", std::process::id()));
@@ -1170,10 +1175,33 @@ mod tests {
     fn startup_warnings_survive_enforcement_reports() {
         let mut e = Engine::new(temp_store("warn"), 10).unwrap();
         e.add_startup_warning("eBPF unavailable".into());
-        e.record_enforcement(Ok(EnforceReport { changed: false, warnings: vec!["rule 3: x".into()] }));
+        e.record_enforcement(Ok(EnforceReport {
+            changed: false,
+            warnings: vec!["rule 3: x".into()],
+            ..Default::default()
+        }));
         assert_eq!(e.status.warnings, vec!["eBPF unavailable".to_string(), "rule 3: x".to_string()]);
         e.record_enforcement(Ok(EnforceReport::default()));
         assert_eq!(e.status.warnings, vec!["eBPF unavailable".to_string()]);
+    }
+
+    #[test]
+    fn status_says_what_is_not_enforced_and_since_when_it_fails() {
+        let mut e = Engine::new(temp_store("gaps"), 10).unwrap();
+        assert_eq!(e.status.applied_at, None);
+        let gap = RuleGap { rule: 4, reason: "download limits aren't supported".into() };
+        e.record_enforcement(Ok(EnforceReport { gaps: vec![gap.clone()], ..Default::default() }));
+        let applied = e.status.applied_at.expect("applied");
+        assert_eq!(e.status.gaps, vec![gap.clone()]);
+        e.record_enforcement(Err("netsh failed".into()));
+        e.record_enforcement(Err("netsh failed".into()));
+        let since = e.status.failing_since.expect("failing");
+        // The last success and what it couldn't do are still reported.
+        assert_eq!((e.status.applied_at, e.status.gaps.len()), (Some(applied), 1));
+        assert!(since >= applied);
+        e.record_enforcement(Ok(EnforceReport::default()));
+        assert_eq!((e.status.error.clone(), e.status.failing_since), (None, None));
+        assert!(e.status.gaps.is_empty());
     }
 
     #[test]

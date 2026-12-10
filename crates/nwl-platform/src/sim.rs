@@ -364,7 +364,7 @@ impl Enforcer for SimulatedEnforcer {
         let changed = shared.rules != *policy.rules || shared.exhausted != policy.exhausted_quotas;
         shared.rules = policy.rules.clone();
         shared.exhausted = policy.exhausted_quotas.to_vec();
-        Ok(EnforceReport { changed, warnings: vec![] })
+        Ok(EnforceReport { changed, ..Default::default() })
     }
 
     fn clear(&mut self) -> Result<()> {

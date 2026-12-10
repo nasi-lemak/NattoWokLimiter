@@ -5,6 +5,9 @@ After=network.target nftables.service
 
 [Service]
 ExecStart=/usr/bin/nwld
+# After any exit (including a crash or SIGKILL), remove the nftables table
+# and cgroups it installed; rules are kept and apply again on start.
+ExecStopPost=-/usr/bin/nwld --clear
 Restart=on-failure
 # nwld moves processes of targeted apps into child cgroups and manages its
 # own nftables table; it needs root. The dashboard listens on 127.0.0.1:7657.
