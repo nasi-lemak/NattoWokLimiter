@@ -76,7 +76,7 @@ fn run_service() -> anyhow::Result<()> {
         .build()
         .context("starting the async runtime")
         .and_then(|rt| {
-            rt.block_on(crate::run(args, async {
+            rt.block_on(crate::run(args, crate::Setup::default(), async {
                 let _ = stop_rx.await;
             }))
         });

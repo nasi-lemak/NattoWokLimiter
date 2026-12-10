@@ -205,6 +205,8 @@ pub fn token_from(headers: &axum::http::HeaderMap) -> Option<&str> {
 
 #[cfg(unix)]
 pub use unix::listen;
+#[cfg(target_os = "linux")]
+pub use unix::socket_dir;
 #[cfg(windows)]
 pub use windows::listen;
 

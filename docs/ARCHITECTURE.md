@@ -32,7 +32,14 @@ see [PLATFORM-CAPABILITIES.md](PLATFORM-CAPABILITIES.md); for who may do what,
 
 ## The daemon at run time
 
-Threads and tasks:
+Processes (Linux, run as root by systemd): the **helper** keeps root and owns the `Monitor`, the
+`Enforcer` and the DNS watcher; the **worker** (the same binary, started as the `nwld` account
+with fd 3 connected to the helper) runs everything below, using stand-ins that send `snapshot`,
+`apply`, `close`, `clear` and `dns` requests to the helper (`nwld/src/privsep.rs`, see
+[SECURITY-MODEL.md](SECURITY-MODEL.md#privilege-separation-linux)). Elsewhere, or without the
+`nwld` account, it is one process.
+
+Threads and tasks (of the worker, or the single process):
 
 * **engine** (one thread): every interval (1 s): `Monitor::snapshot` → `Engine::ingest` (rates,
   totals, quotas, history, events, ask-mode prompts) → `Enforcer::apply(Engine::policy())` →
@@ -40,15 +47,16 @@ Threads and tasks:
   clients. Between ticks it answers wake-ups (`Reapply` after an API change, `Close`, `Shutdown`).
 * **tokio runtime**: the HTTP API and SSE stream, and the sign-in channel listeners.
 * **network**: watches which network the machine is on (metered, named), updates the engine.
-* **dns** (Linux, root): reads DNS answers from a raw socket into the DNS cache.
+* **dns** (Linux): DNS answers into the DNS cache, read from a raw socket by the root helper
+  and collected from it every half second (or read directly in one-process mode).
 * **domains**: looks up the domains rules name, so domain rules work without watching answers.
 * **resolver-N** (4): reverse lookups for connection host names (off with `--no-resolve`).
 * **fingerprints**: SHA-256 of program files for fingerprints, off the engine thread.
 
 The engine is behind one `Mutex`. API handlers take it briefly to read or change state, then wake
-the engine. **Known issue (A-10):** the engine thread still holds the lock while the enforcer runs
-(`nft`, PowerShell), so an API call can wait for a slow apply. Planned: build the policy under the
-lock, apply it outside, with versioned policies so an older one can't overwrite a newer one.
+the engine. The engine thread copies the policy under the lock and applies it without (`nft`,
+PowerShell, or the helper), with versioned policies so an older one can't overwrite a newer one;
+periodic saves are serialized under the lock and written after it (A-10).
 
 ## Rules and precedence
 

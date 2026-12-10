@@ -75,10 +75,17 @@ directory ACL not set (A-06) · Verified: unit, CI (Linux) · Limits: Windows on
 Evidence: overhaul §4.2 · Components: nwld, packaging · Depends on: B-5.x ·
 Acceptance: a narrow privileged component with validated commands; unprivileged API/UI process;
 service hardening; least-privilege capabilities ·
-Status: not started (design: split the HTTP/UI side into an unprivileged process talking to a
-root enforcement helper over a validated command channel). Until then: no shell, data-only
-scripts (A-01), systemd `ProtectSystem`, `ProtectHome`, `PrivateTmp`, `UMask` ·
-Verified: — · Limits: the API runs in the privileged process. systemd hardening (A-38) added in
+Status: done on Linux: a root helper owns the monitor, enforcer and DNS watcher and answers five
+typed, size-limited commands (`snapshot`, `apply`, `close`, `clear`, `dns`) on a socket pair;
+the API, dashboard, rule engine and state run as the `nwld` account (created by the packages)
+with no capabilities; `apply` uses the helper's own snapshot; the state directory is handed over
+without following links ·
+Verified: unit (framing limits, unknown commands refused, the worker driving the helper's
+backends, ownership hand-over leaving symlinks and hard links alone, as root); end to end as root
+in a private network namespace (two processes, worker CapEff 0, a rule installed in nftables by
+the helper at the worker's request, clean stop removes the table, a killed helper takes the
+worker down); packages CI job checks the installed service · Limits: Windows still runs
+everything as LocalSystem; without the `nwld` account it is one root process (reported). systemd hardening (A-38) added in
 ec2750e: capability bounding set, `NoNewPrivileges`, address families, namespaces,
 `MemoryDenyWriteExecute`, `Protect{Clock,Hostname,KernelLogs,KernelModules}` (`systemd-analyze
 security`: 9.0 → 5.6); CI checks eBPF and nftables still work under it. The set still includes

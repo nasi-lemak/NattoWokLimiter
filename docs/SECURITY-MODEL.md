@@ -1,8 +1,10 @@
 # Security model
 
-`nwld` runs as root (Linux, systemd) or LocalSystem (Windows service). It changes the firewall,
-QoS policies and process cgroups, and it records which program talked to which host. This document
-says who may do what, what is defended against, and what is not.
+`nwld` starts as root (Linux, systemd) or LocalSystem (Windows service). It changes the firewall,
+QoS policies and process cgroups, and it records which program talked to which host. On Linux
+only a small helper keeps root; the API, dashboard and rule engine run as the unprivileged `nwld`
+account ([privilege separation](#privilege-separation-linux)). This document says who may do
+what, what is defended against, and what is not.
 
 For vulnerabilities, see [Reporting a vulnerability](#reporting-a-vulnerability).
 
@@ -13,7 +15,7 @@ For vulnerabilities, see [Reporting a vulnerability](#reporting-a-vulnerability)
 | Enforcement (firewall, QoS, cgroups) | Anyone who controls it can cut the machine off the network or let a blocked app through |
 | Rules and settings | Decide the above |
 | Connection and usage history | Shows which programs talked to which hosts and when: private |
-| The daemon's privileges | A bug that turns input into a command runs it as root / SYSTEM |
+| The daemon's privileges | A bug that turns input into a command runs it as root / SYSTEM (Linux: the input-facing process has no privileges) |
 | Sessions (tokens, browser cookies) | Carry a user's role |
 
 ## Who and what is in scope
@@ -90,9 +92,32 @@ No input ever becomes code or a shell command:
   cgroups it created, firewall rules in the group `NattoWokLimiter`, QoS policies named
   `NattoWokLimiter …`.
 
+## Privilege separation (Linux)
+
+Everything that parses outside input (HTTP requests, JSON, browser sessions, the sign-in sockets,
+imported backups, saved state) runs in a worker process under the `nwld` system account, with no
+capabilities (checked in CI on the installed package). The root process opens the traffic
+monitor, the enforcer and the DNS watcher, hands the state and sign-in directories to `nwld`,
+starts the worker, and from then on only answers five commands on a private socket pair:
+`snapshot`, `apply` (a rule set), `close` (one connection), `clear`, `dns` (answers seen).
+
+* Requests are length-prefixed JSON of at most 16 MiB, parsed into typed values; an unknown
+  command or field, or a malformed message, ends the session and the worker is stopped.
+* `apply` is checked against the helper's own latest snapshot, never one sent by the worker; rule
+  fields reach nftables, cgroups and tc only as typed values or sanitized names (above).
+* Handing over the state directory changes owners through handles opened with `O_NOFOLLOW`, and
+  leaves symbolic links, devices and files with several hard links alone, so links planted by
+  the worker can't make root change files elsewhere (tested as root).
+* The worker can't outlive the helper (`PR_SET_PDEATHSIG`), and the helper exits with the worker.
+
+So a flaw in the API code gives an attacker what an administrator of NattoWok Limiter can do
+(change rules, close connections, read history), not root. Without the `nwld` account (the
+packages create it) or with `--user root`, everything runs as root in one process; a missing
+account is reported as a startup warning in the dashboard and `nwl status`. **Windows** still runs everything as LocalSystem in one service process.
+
 ## Data at rest
 
-* Linux: `/var/lib/nattowok-limiter` is mode `0700` (systemd `StateDirectoryMode`, `UMask=0077`);
+* Linux: `/var/lib/nattowok-limiter` is mode `0700`, owned by `nwld` (systemd `StateDirectoryMode`, `UMask=0077`);
   every file is written `0600`, to a temporary file that is synced and renamed, keeping the
   previous version as `.bak`. A damaged file falls back to its backup, or is set aside as
   `*.corrupt-<time>`; it never stops the daemon from starting.

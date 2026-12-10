@@ -206,6 +206,12 @@ jobs:
           nwl whoami | grep -q '(admin)'
           nwl status
           test "$(sudo stat -c %a /var/lib/nattowok-limiter)" = 700
+          # Privilege separation: the API and rule engine run as nwld with no
+          # capabilities, and own the state; only the helper is root.
+          getent passwd nwld
+          test "$(ps -o user= -C nwld | sort | tr '\n' ' ')" = "nwld root " || { ps -o pid,user,args -C nwld; exit 1; }
+          grep -E 'CapEff:\s+0+$' /proc/$(pgrep -u nwld -x nwld)/status
+          test "$(sudo stat -c %U /var/lib/nattowok-limiter)" = nwld
           # Under the hardened unit, eBPF counting and nftables still work.
           nwl --json status | python3 -c '
           import json, sys

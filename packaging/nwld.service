@@ -10,9 +10,13 @@ ExecStart=/usr/bin/nwld
 ExecStopPost=-/usr/bin/nwld --clear
 Restart=on-failure
 # nwld moves processes of targeted apps into child cgroups and manages its
-# own nftables table; it needs root. The dashboard listens on 127.0.0.1:7657.
+# own nftables table; that part needs root. The rule engine, the API (the
+# dashboard on 127.0.0.1:7657) and the state run as the unprivileged `nwld`
+# account in a second process; the root process only answers its fixed
+# set of commands (see docs/SECURITY-MODEL.md).
 StateDirectory=nattowok-limiter
-# Connection history is private: only root reads the state directory.
+# Connection history is private: only root and nwld read the state directory
+# (nwld hands it to the `nwld` account at start).
 StateDirectoryMode=0700
 UMask=0077
 # The sign-in sockets (/run/nattowok-limiter/*.sock).
@@ -27,8 +31,10 @@ PrivateTmp=true
 # loading eBPF counters (BPF, PERFMON; SYS_ADMIN on kernels before 5.8,
 # also for cgroup moves); naming and hashing other users' programs
 # (SYS_PTRACE for /proc/<pid>/exe, DAC_READ_SEARCH); locking eBPF maps
-# on older kernels (IPC_LOCK, SYS_RESOURCE); DAC_OVERRIDE for cgroup files.
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_IPC_LOCK CAP_SYS_RESOURCE
+# on older kernels (IPC_LOCK, SYS_RESOURCE); DAC_OVERRIDE for cgroup files;
+# starting the unprivileged process and handing it the state directory
+# (SETUID, SETGID, CHOWN). That process has no capabilities at all.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_IPC_LOCK CAP_SYS_RESOURCE CAP_SETUID CAP_SETGID CAP_CHOWN
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
 RestrictNamespaces=yes

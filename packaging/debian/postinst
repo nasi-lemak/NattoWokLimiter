@@ -7,4 +7,10 @@ if [ "$1" = configure ] && ! getent group nattowok-limiter >/dev/null; then
     addgroup --system nattowok-limiter
 fi
 
+# The account the API and rule engine run as (nwld keeps root only for a
+# small helper).
+if [ "$1" = configure ] && ! getent passwd nwld >/dev/null; then
+    adduser --system --group --no-create-home --home /nonexistent --quiet nwld
+fi
+
 #DEBHELPER#

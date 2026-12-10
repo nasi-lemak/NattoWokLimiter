@@ -7,6 +7,8 @@ mod geo;
 mod identity;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod logfile;
+#[cfg(target_os = "linux")]
+mod privsep;
 mod resolver;
 mod store;
 #[cfg(windows)]
@@ -64,6 +66,17 @@ struct Args {
     /// must be stopped first.
     #[arg(long)]
     clear: bool,
+    /// Linux: the account the rule engine, API and dashboard run as. Only a
+    /// small helper keeps root, for the firewall and traffic counters. By
+    /// default `nwld` (created by the packages); without that account, or
+    /// with `--user root`, everything runs as root in one process.
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    user: Option<String>,
+    /// Set by nwld itself for its unprivileged worker process.
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true)]
+    privsep_fd: Option<i32>,
     /// Run under the Windows service manager (set by --install-service).
     #[cfg(windows)]
     #[arg(long, hide = true)]
@@ -76,6 +89,16 @@ struct Args {
     #[cfg(windows)]
     #[arg(long)]
     uninstall_service: bool,
+}
+
+/// How `run` gets its backends: the worker's connection to the root
+/// helper (privilege separation), or none (open them here).
+#[derive(Default)]
+pub struct Setup {
+    #[cfg(target_os = "linux")]
+    worker: Option<(privsep::Hello, privsep::Channel)>,
+    /// Said at startup and shown in the dashboard.
+    warning: Option<String>,
 }
 
 /// The monitor, the enforcer, and a warning when enforcement had to be disabled.
@@ -194,13 +217,43 @@ fn run_engine(
 /// Fills the DNS cache: answers seen on the network (Linux, as root), and
 /// direct lookups of the domains rules name, so domain rules also work
 /// where answers can't be watched. The demo gets its made-up answers.
-fn start_dns(engine: &Arc<Mutex<Engine>>, demo: bool) -> anyhow::Result<()> {
+fn start_dns(engine: &Arc<Mutex<Engine>>, demo: bool, setup: &Setup) -> anyhow::Result<()> {
     let cache = engine.lock().unwrap_or_else(|p| p.into_inner()).dns_cache();
     let now = || chrono::Utc::now().timestamp();
+    #[cfg(target_os = "linux")]
+    let worker = setup.worker.as_ref();
+    #[cfg(not(target_os = "linux"))]
+    let worker: Option<()> = {
+        let _ = setup;
+        None
+    };
     if demo {
         let mut c = cache.lock().unwrap_or_else(|p| p.into_inner());
         for answer in nwl_platform::sim::demo_dns() {
             c.insert(&answer, now());
+        }
+    } else if let Some(_worker) = worker {
+        // The root helper watches; this process collects what it saw.
+        #[cfg(target_os = "linux")]
+        if _worker.0.dns {
+            let (cache, channel) = (cache.clone(), _worker.1.clone());
+            std::thread::Builder::new().name("dns".into()).spawn(move || loop {
+                match privsep::dns_answers(&channel) {
+                    Ok(answers) => {
+                        let mut c = cache.lock().unwrap_or_else(|p| p.into_inner());
+                        for a in &answers {
+                            c.insert(a, now());
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("stopped collecting DNS answers: {e}");
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            })?;
+        } else {
+            tracing::info!("not watching DNS answers; domain names need the DNS watcher");
         }
     } else {
         #[cfg(target_os = "linux")]
@@ -303,11 +356,61 @@ fn main() -> anyhow::Result<()> {
     if args.clear {
         return clear_enforcement(&args);
     }
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut setup = Setup::default();
+    #[cfg(target_os = "linux")]
+    match split(&args)? {
+        Split::Helper(code) => std::process::exit(code),
+        Split::Worker(hello, channel) => setup.worker = Some((hello, channel)),
+        Split::Off(warning) => setup.warning = warning,
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("starting the async runtime")?
-        .block_on(run(args, shutdown_signal()))
+        .block_on(run(args, setup, shutdown_signal()))
+}
+
+#[cfg(target_os = "linux")]
+enum Split {
+    /// This was the root helper; its worker exited with this code.
+    Helper(i32),
+    /// This is the worker.
+    Worker(privsep::Hello, privsep::Channel),
+    /// One process, with a warning when separation was wanted but isn't
+    /// possible.
+    Off(Option<String>),
+}
+
+/// Privilege separation: as root (and not in the demo), becomes the helper
+/// and runs the rest as the `--user` account in a worker process.
+#[cfg(target_os = "linux")]
+fn split(args: &Args) -> anyhow::Result<Split> {
+    if let Some(fd) = args.privsep_fd {
+        let (hello, channel) = privsep::connect(fd)?;
+        return Ok(Split::Worker(hello, channel));
+    }
+    // SAFETY: geteuid has no preconditions.
+    if args.demo || unsafe { libc::geteuid() } != 0 {
+        return Ok(Split::Off(None));
+    }
+    let name = args.user.as_deref().unwrap_or(privsep::DEFAULT_USER);
+    let account = match privsep::Account::lookup(name)? {
+        Some(a) if a.uid == 0 => return Ok(Split::Off(None)), // --user root: asked for one process
+        Some(a) => a,
+        None if args.user.is_some() => bail!("there is no account named {name}"),
+        None => {
+            return Ok(Split::Off(Some(format!(
+                "everything runs as root: there is no `{name}` account for the API and rule engine \
+                 (the packages create it; or pass --user)"
+            ))))
+        }
+    };
+    if args.listen.port() < 1024 {
+        bail!("--listen needs a port of 1024 or more: the API runs as {name}, not root");
+    }
+    let code = privsep::run_helper(&state_dir(args), &account, || backends(args), args.monitor_only)?;
+    Ok(Split::Helper(code))
 }
 
 /// Set when the system is shutting down (Windows service manager): the
@@ -345,17 +448,29 @@ fn place_text(p: &str) -> String {
     p.to_string()
 }
 
-async fn run(args: Args, stop: impl std::future::Future<Output = ()> + Send + 'static) -> anyhow::Result<()> {
+async fn run(
+    args: Args,
+    setup: Setup,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
     if !args.listen.ip().is_loopback() {
         bail!("--listen must be a loopback address: the API is for this computer only");
     }
 
+    #[cfg(target_os = "linux")]
+    let worker = setup.worker.as_ref();
+    #[cfg(not(target_os = "linux"))]
+    let worker: Option<()> = None;
+    #[cfg(target_os = "linux")]
+    let state_dir = worker.map(|w| w.0.state_dir.clone()).unwrap_or_else(|| state_dir(&args));
+    #[cfg(not(target_os = "linux"))]
     let state_dir = state_dir(&args);
     let store = store::Store::open(state_dir.clone())
         .with_context(|| format!("opening state directory {}", state_dir.display()))?;
     // One daemon per state directory, checked before anything touches the
     // firewall: a second one would tear down the first one's enforcement.
-    let _instance = store::lock_instance(&state_dir)?;
+    // (With privilege separation the helper holds it.)
+    let _instance = if worker.is_none() { Some(store::lock_instance(&state_dir)?) } else { None };
     // Bind before starting the backends, for the same reason.
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
@@ -381,7 +496,31 @@ async fn run(args: Args, stop: impl std::future::Future<Output = ()> + Send + 's
         engine.set_resolver(resolver::Resolver::new(4, lookup));
     }
 
-    let (monitor, enforcer, warning) = backends(&args)?;
+    #[cfg(target_os = "linux")]
+    let (monitor, enforcer, warning, enforcing): (Box<dyn Monitor>, Box<dyn Enforcer>, _, _) = match worker {
+        Some((hello, channel)) => {
+            let warnings = hello.warnings.clone();
+            (
+                Box::new(privsep::RemoteMonitor::new(channel.clone(), hello)),
+                Box::new(privsep::RemoteEnforcer::new(channel.clone(), hello)),
+                warnings,
+                hello.enforcing,
+            )
+        }
+        None => {
+            let (monitor, enforcer, warning) = backends(&args)?;
+            let enforcing = !args.monitor_only && warning.is_none();
+            let warnings = monitor.warnings().into_iter().chain(warning).collect::<Vec<_>>();
+            (monitor, enforcer, warnings, enforcing)
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (monitor, enforcer, warning, enforcing) = {
+        let (monitor, enforcer, warning) = backends(&args)?;
+        let enforcing = !args.monitor_only && warning.is_none();
+        let warnings = monitor.warnings().into_iter().chain(warning).collect::<Vec<_>>();
+        (monitor, enforcer, warnings, enforcing)
+    };
     engine.status.monitor = monitor.name().to_string();
     engine.status.enforcer = enforcer.name().to_string();
     engine.capabilities = nwl_core::api::Capabilities {
@@ -390,8 +529,8 @@ async fn run(args: Args, stop: impl std::future::Future<Output = ()> + Send + 's
         monitoring: monitor.capabilities(),
         enforcement: enforcer.capabilities(),
     };
-    engine.status.enforcing = !args.monitor_only && warning.is_none();
-    for w in monitor.warnings().into_iter().chain(warning) {
+    engine.status.enforcing = enforcing;
+    for w in warning.into_iter().chain(setup.warning.clone()) {
         tracing::warn!("{w}");
         engine.add_startup_warning(w);
     }
@@ -425,7 +564,7 @@ async fn run(args: Args, stop: impl std::future::Future<Output = ()> + Send + 's
         let engine = engine.clone();
         std::thread::Builder::new().name("network".into()).spawn(move || watch_network(&engine, network))?;
     }
-    start_dns(&engine, args.demo)?;
+    start_dns(&engine, args.demo, &setup)?;
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let sessions = Arc::new(auth::Sessions::default());

@@ -103,6 +103,7 @@ assets = [
 # The equivalent of %systemd_post / %systemd_preun / %systemd_postun_with_restart.
 post_install_script = """
 getent group nattowok-limiter >/dev/null || groupadd -r nattowok-limiter || :
+getent passwd nwld >/dev/null || useradd -r -U -M -d / -s /sbin/nologin -c "NattoWokLimiter API and rule engine" nwld || :
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || :
     if [ $1 -eq 1 ]; then systemctl enable --now nwld.service || :; fi

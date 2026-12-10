@@ -303,7 +303,9 @@ one from a channel where the operating system says who they are (a Unix socket w
 credentials, or a Windows named pipe); root, Administrators and members of the `nattowok-limiter`
 group (or `sudo`/`wheel`/`admin`) are admins, other users are refused unless read-only access is
 turned on (`nwl access --viewers on`). The browser signs in with a one-time code (`nwl dashboard`).
-Host checks, Fetch-Metadata, a CSRF header and a strict CSP protect against web pages. Details:
+Host checks, Fetch-Metadata, a CSRF header and a strict CSP protect against web pages. On Linux the
+API, dashboard and rule engine run as the unprivileged `nwld` account; only a small helper that
+installs rules and reads traffic counters keeps root. Details:
 [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md). Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ### API
