@@ -163,6 +163,10 @@ impl CgroupManager {
         }
         let mut used = BTreeSet::new();
         let mut per_rule: BTreeMap<RuleId, BTreeSet<String>> = BTreeMap::new();
+        // The firewall table covers our own network namespace. Apps whose
+        // processes all live in another one (a container) aren't controlled.
+        let own_netns = net_namespace(&self.proc_root, "self");
+        let mut netns_seen: BTreeMap<(RuleId, AppId), (bool, bool)> = BTreeMap::new();
 
         for pid in list_pids(&self.proc_root) {
             let Some(current) = read_cgroup(&self.proc_root, pid) else { continue };
@@ -189,6 +193,17 @@ impl CgroupManager {
                 }
                 continue;
             };
+            if let Some(own) = &own_netns {
+                let home = net_namespace(&self.proc_root, &pid.to_string()).is_none_or(|ns| &ns == own);
+                for &id in &matched {
+                    let seen = netns_seen.entry((id, app.clone())).or_default();
+                    if home {
+                        seen.0 = true;
+                    } else {
+                        seen.1 = true;
+                    }
+                }
+            }
             // cgroup paths end up inside the nftables script run as root, and
             // users can name cgroups in their delegated subtree freely, so
             // only well-formed paths are used. The process is never moved out
@@ -223,6 +238,17 @@ impl CgroupManager {
             for id in matched {
                 per_rule.entry(id).or_default().insert(desired.clone());
             }
+        }
+
+        for ((id, app), _) in netns_seen.iter().filter(|(_, (home, away))| !home && *away) {
+            gaps.push(RuleGap {
+                rule: *id,
+                reason: format!(
+                    "{} runs in another network namespace (a container or sandbox); the firewall \
+                     covers this computer's own network, so its traffic isn't controlled",
+                    app.display_name()
+                ),
+            });
         }
 
         let stale: Vec<String> = self.managed.difference(&used).cloned().collect();
@@ -339,6 +365,12 @@ fn list_pids(proc_root: &Path) -> Vec<u32> {
 }
 
 /// The process's cgroup v2 path (the `0::` line of `/proc/<pid>/cgroup`).
+/// A process's network namespace (`net:[4026531840]`); `who` is a pid or
+/// `self`.
+fn net_namespace(proc_root: &Path, who: &str) -> Option<String> {
+    fs::read_link(proc_root.join(who).join("ns/net")).ok().map(|p| p.to_string_lossy().into_owned())
+}
+
 fn read_cgroup(proc_root: &Path, pid: u32) -> Option<String> {
     let text = fs::read_to_string(proc_root.join(pid.to_string()).join("cgroup")).ok()?;
     text.lines().find_map(|l| l.strip_prefix("0::")).map(|s| s.trim().to_string())
@@ -394,6 +426,58 @@ mod tests {
         second.release_stale();
         assert!(!root.join("user/nwl-app-00000001").exists());
         assert!(root.join("user/nwl-mine-1").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apps_only_in_a_container_are_reported() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("nwl-netns-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let proc_root = root.join("proc");
+        let mount = root.join("cgroup");
+        fs::create_dir_all(proc_root.join("self/ns")).unwrap();
+        symlink("net:[1]", proc_root.join("self/ns/net")).unwrap();
+        // pid, program, cgroup, network namespace
+        for (pid, exe, cg, ns) in [
+            (100, "/usr/bin/web", "/user.slice", "net:[1]"),
+            (200, "/usr/bin/boxed", "/docker/abc", "net:[2]"),
+            (300, "/usr/bin/both", "/user.slice", "net:[1]"),
+            (301, "/usr/bin/both", "/sandbox", "net:[3]"),
+        ] {
+            let dir = proc_root.join(pid.to_string());
+            fs::create_dir_all(dir.join("ns")).unwrap();
+            fs::write(dir.join("comm"), exe.rsplit('/').next().unwrap()).unwrap();
+            symlink(exe, dir.join("exe")).unwrap();
+            symlink(ns, dir.join("ns/net")).unwrap();
+            fs::write(dir.join("cgroup"), format!("0::{cg}\n")).unwrap();
+            fs::create_dir_all(mount.join(cg.trim_start_matches('/'))).unwrap();
+        }
+        let rules = RuleSet::new(
+            ["/usr/bin/web", "/usr/bin/boxed", "/usr/bin/both"]
+                .iter()
+                .enumerate()
+                .map(|(i, app)| {
+                    serde_json::from_str(&format!(
+                        r#"{{"id":{},"match":{{"app":"{app}"}},"action":{{"type":"block"}}}}"#,
+                        i + 1
+                    ))
+                    .unwrap()
+                })
+                .collect(),
+        )
+        .unwrap();
+        let mut m = CgroupManager {
+            mount: mount.clone(),
+            nft_prefix: String::new(),
+            proc_root,
+            managed: BTreeSet::new(),
+        };
+        let (mut warnings, mut gaps) = (Vec::new(), Vec::new());
+        m.sync(&rules, &mut warnings, &mut gaps);
+        let reported: Vec<RuleId> =
+            gaps.iter().filter(|g| g.reason.contains("another network namespace")).map(|g| g.rule).collect();
+        assert_eq!(reported, [2], "only the app with no process on this computer's network: {gaps:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
