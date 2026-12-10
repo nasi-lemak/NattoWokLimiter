@@ -37,7 +37,7 @@ keeps the evidence.
 | A-13 | fixed (tested) | fe90f83 | real-kernel harness deletes the table and checks it is reinstalled and reported |
 | A-14 | fixed (tested) | fe90f83 | real-kernel harness blocks a client in a `\x2d`-escaped cgroup; unusable names become per-rule gaps |
 | A-15 | fixed (tested) | dff17a3 | `second_instance_is_refused`; manual run |
-| A-16 | fixed (tested) | fe90f83, 3ccfc74, ced9d81 | essential-traffic safelist (harness checks it loads); `nwld --clear`; ask mode skips system services unless asked to (`system_services_are_not_held_unless_asked`). Windows has no essential-traffic safelist (its rules only cover what they name) |
+| A-16 | fixed (tested) | fe90f83, 3ccfc74, acb5c7c | essential-traffic safelist (harness checks it loads); `nwld --clear`; ask mode skips system services unless asked to (`system_services_are_not_held_unless_asked`). Windows has no essential-traffic safelist (its rules only cover what they name) |
 | A-18 | mitigated | 3ccfc74 | rules whose program hasn't been seen are reported per rule; known programs aren't persisted yet |
 | A-17 | fixed (tested) | 8cf85cf | answers believed only for this host's own queries; `believes_only_answers_to_our_queries` (real kernel) ignores forged and unsolicited answers; names validated and capped |
 | A-20 | fixed (tested) | 51329e4 | `a_missing_reading_does_not_count_the_socket_again`; failed eBPF reads are "no reading" |
