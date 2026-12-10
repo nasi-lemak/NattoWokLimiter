@@ -90,7 +90,7 @@ jobs:
           $marks = [char]0x2018, [char]0x2019, [char]0x201C, [char]0x201D
           $odd = 'C:\Tools\it''s $(exit 7) `x ' + $marks[0] + 'q' + $marks[1] + ' ' + $marks[2] + 'q' + $marks[3] + '\app.exe'
           function Ours { @(Get-NetFirewallRule -Group NattoWokLimiter -ErrorAction SilentlyContinue) }
-          function OurQos { @(Get-NetQosPolicy -ErrorAction SilentlyContinue | Where-Object Name -like 'NattoWokLimiter *') }
+          function OurQos { @(Get-NetQosPolicy -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object Name -like 'NattoWokLimiter *') }
           function WaitFor([scriptblock]$ok, [string]$what) {
             for ($i = 0; $i -lt 30; $i++) { if (& $ok) { return }; Start-Sleep -Seconds 1 }
             target\release\nwl.exe status

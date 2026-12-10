@@ -325,11 +325,14 @@ $ProgressPreference = 'SilentlyContinue'
 $group = 'NattoWokLimiter'
 $d = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())) | ConvertFrom-Json
 $prefix = "$group $($d.generation) "
+# Windows keeps QoS policy names in lower case, so names are compared
+# ignoring case.
+function Has-Prefix([string]$name, [string]$p) { $name.StartsWith($p, [StringComparison]::OrdinalIgnoreCase) }
 function Remove-Generation([scriptblock]$keep) {
   Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue |
     Where-Object { -not (& $keep $_.DisplayName) } | Remove-NetFirewallRule -ErrorAction SilentlyContinue
   Get-NetQosPolicy -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name.StartsWith("$group ") -and -not (& $keep $_.Name) } |
+    Where-Object { (Has-Prefix $_.Name "$group ") -and -not (& $keep $_.Name) } |
     Remove-NetQosPolicy -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue
 }
 try {
@@ -350,27 +353,27 @@ try {
     if ($null -ne $q.port_start) { $p.IPDstPortStartMatchCondition = [uint16]$q.port_start; $p.IPDstPortEndMatchCondition = [uint16]$q.port_end }
     New-NetQosPolicy @p | Out-Null
   }
-  $fw = @(Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName.StartsWith($prefix) }).Count
-  $qs = @(Get-NetQosPolicy -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.Name.StartsWith($prefix) }).Count
+  $fw = @(Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue | Where-Object { Has-Prefix $_.DisplayName $prefix }).Count
+  $qs = @(Get-NetQosPolicy -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { Has-Prefix $_.Name $prefix }).Count
   if ($fw -ne @($d.firewall).Count -or $qs -ne @($d.qos).Count) {
     $active = @(Get-NetQosPolicy -PolicyStore ActiveStore -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join '; '
     throw "installed $fw of $(@($d.firewall).Count) firewall rules and $qs of $(@($d.qos).Count) QoS policies (active QoS policies: $active)"
   }
 } catch {
   # Undo this generation; the previous one stays in force.
-  Remove-Generation { param($n) -not $n.StartsWith($prefix) }
+  Remove-Generation { param($n) -not (Has-Prefix $n $prefix) }
   [Console]::Error.WriteLine("$($_.Exception.Message)")
   exit 1
 }
 # The new generation is complete: remove the older ones.
-Remove-Generation { param($n) $n.StartsWith($prefix) }
+Remove-Generation { param($n) Has-Prefix $n $prefix }
 "#;
 
 /// Removes everything NattoWokLimiter installed (no input).
 pub const CLEAR_SCRIPT: &str = r#"$group = 'NattoWokLimiter'
 Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 Get-NetQosPolicy -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
-  Where-Object { $_.Name.StartsWith("$group ") } | Remove-NetQosPolicy -PolicyStore ActiveStore -Confirm:$false
+  Where-Object { $_.Name.StartsWith("$group ", [StringComparison]::OrdinalIgnoreCase) } | Remove-NetQosPolicy -PolicyStore ActiveStore -Confirm:$false
 "#;
 
 /// A script as `-EncodedCommand` wants it: base64 of UTF-16LE.
@@ -526,6 +529,11 @@ mod tests {
         let input = apply_input(&p, "g1");
         assert!(input.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)), "{input}");
         assert!(APPLY_SCRIPT.is_ascii() && CLEAR_SCRIPT.is_ascii());
+        // Windows lower-cases QoS policy names, so a case-sensitive match
+        // never finds them (and failed generations were left behind).
+        for line in APPLY_SCRIPT.lines().chain(CLEAR_SCRIPT.lines()).filter(|l| l.contains("StartsWith(")) {
+            assert!(line.contains("OrdinalIgnoreCase"), "case-sensitive name match: {line}");
+        }
         // The JSON carries the exact strings (control characters dropped
         // from the name only).
         let payload = p.payload();
