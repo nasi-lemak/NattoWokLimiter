@@ -29,6 +29,41 @@ pub(crate) fn skip_unless_required(why: &str) {
     eprintln!("skipping: {why}");
 }
 
+/// Moves the calling thread (and threads it starts afterwards) into a
+/// network namespace of its own with only loopback, up. Kernel tests that
+/// watch or change interfaces use it so the host's traffic can't reach
+/// them and they can't touch the host's interfaces.
+#[cfg(test)]
+pub(crate) fn private_network() -> std::io::Result<()> {
+    // SAFETY: plain syscalls with a zeroed, correctly sized `ifreq`; a
+    // network namespace is per thread, so other tests are unaffected.
+    unsafe {
+        if libc::unshare(libc::CLONE_NEWNET) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut req: libc::ifreq = std::mem::zeroed();
+        for (i, b) in b"lo".iter().enumerate() {
+            req.ifr_name[i] = *b as libc::c_char;
+        }
+        let mut ok = libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut req) == 0;
+        if ok {
+            req.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+            ok = libc::ioctl(fd, libc::SIOCSIFFLAGS, &mut req) == 0;
+        }
+        let err = std::io::Error::last_os_error();
+        libc::close(fd);
+        if ok {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+}
+
 use crate::{
     EnforceReport, Enforcer, EnforcerOptions, Error, Monitor, MonitorOptions, Policy, Result, RuleGap,
 };

@@ -202,6 +202,11 @@ mod tests {
 
     #[test]
     fn believes_only_answers_to_our_queries() {
+        // Away from the host's own lookups, which the watcher would
+        // rightly believe.
+        if let Err(e) = crate::linux::private_network() {
+            return crate::linux::skip_unless_required(&format!("network namespace: {e}"));
+        }
         let watcher = match DnsWatcher::open() {
             Ok(w) => w,
             Err(e) => return crate::linux::skip_unless_required(&format!("packet socket: {e}")),
