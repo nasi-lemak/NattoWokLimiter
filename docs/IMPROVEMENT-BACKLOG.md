@@ -187,8 +187,8 @@ narrower than written · Status: partial: overlapping blocks not installed and r
 first-match needs WFP (B-7.4) · Verified: unit.
 
 **B-7.3 Unseen programs, per-program QoS rate** · P1 · Evidence: A-18, A-35 · Status: partial:
-reported per rule; known programs not persisted; per-rule shared rate not possible with QoS
-policies · Verified: unit.
+reported per rule; known programs persist across restarts (a773b73); per-rule shared rate
+not possible with QoS policies · Verified: unit.
 
 **B-7.4 Native APIs (WFP, ETW, Firewall COM, QoS)** · P1 · Acceptance: evaluation written;
 UDP/QUIC accounting via ETW; WFP for first-connection authorization and precedence; download limits

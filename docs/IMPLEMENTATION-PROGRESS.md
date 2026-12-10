@@ -116,6 +116,16 @@ do here, decided at start, with limitations and test evidence.
 *Checked*: unit and API tests; Playwright screenshots of both windows against a demo daemon and a
 real monitor-only daemon (which reported eBPF counting and "nothing is enforced").
 
+### Windows state folder, system services, known programs (a26e5c4, acb5c7c, a773b73): A-06, A-16, A-18
+
+- A-06: the service refuses a state folder that is a link or owned by anyone but SYSTEM or
+  Administrators, and gives it a protected ACL (SYSTEM and Administrators only).
+- A-16: ask mode doesn't hold system services (Unix uid < 1000; Windows programs under the
+  system folder) unless "Also ask about system services" is on.
+- A-18: programs seen before a restart stay in the Windows plan, so rules for them are
+  installed before they run again.
+*Checked*: A-16 and A-18 by unit tests; A-06 by the Windows CI job, which inspects the folder ACL.
+
 ## Verification status
 
 | Check | Result |
@@ -129,6 +139,4 @@ real monitor-only daemon (which reported eBPF counting and "nothing is enforced"
 ## Next
 
 1. Windows CI result for the QoS read-back; fix whatever it shows.
-2. A-06: Windows state directory ACL.
-3. A-16 remainder: ask mode exempts system services; A-18: persist known Windows programs.
-4. A-42 (PID reuse), A-51 (own cgroups marked), A-39 remainder (hashing size limit).
+2. A-42 (PID reuse), A-51 (own cgroups marked), A-39 remainder (hashing size limit).
