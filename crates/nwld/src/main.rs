@@ -107,16 +107,30 @@ fn run_engine(
     mut enforcer: Box<dyn Enforcer>,
     updates: broadcast::Sender<Arc<str>>,
     wake: mpsc::Receiver<Wake>,
+    reapply_queued: Arc<std::sync::atomic::AtomicBool>,
     interval: Duration,
 ) {
     let lock = || engine.lock().unwrap_or_else(|p| p.into_inner());
-    let apply = |eng: &mut Engine, enforcer: &mut Box<dyn Enforcer>| {
-        let result = enforcer.apply(&eng.policy()).map_err(|e| e.to_string());
+    // The policy is copied under the lock and installed without it, so the
+    // API stays responsive while `nft` or PowerShell work. Only this thread
+    // installs, so an older policy can never replace a newer one.
+    let apply = |enforcer: &mut Box<dyn Enforcer>, monitor: &mut Box<dyn Monitor>| {
+        let policy = lock().policy_snapshot();
+        let result = enforcer.apply(&policy.policy()).map_err(|e| e.to_string());
         if let Err(e) = &result {
             tracing::error!("enforcement failed: {e}");
         }
-        eng.record_enforcement(result);
-        if let Ok(json) = serde_json::to_string(&eng.overview()) {
+        let mut eng = lock();
+        eng.record_enforcement(&policy.version, result);
+        let cut = eng.connections_to_cut();
+        let overview = serde_json::to_string(&eng.overview());
+        drop(eng);
+        for key in cut {
+            if let Err(e) = monitor.close(&key) {
+                tracing::debug!("closing a blocked connection: {e}");
+            }
+        }
+        if let Ok(json) = overview {
             let _ = updates.send(json.into());
         }
     };
@@ -125,16 +139,10 @@ fn run_engine(
         let started = Instant::now();
         match monitor.snapshot() {
             Ok(snap) => {
-                let mut eng = lock();
-                eng.ingest(snap, chrono::Local::now());
-                apply(&mut eng, &mut enforcer);
-                for key in eng.connections_to_cut() {
-                    if let Err(e) = monitor.close(&key) {
-                        tracing::debug!("closing a blocked connection: {e}");
-                    }
-                }
+                lock().ingest(snap, chrono::Local::now());
+                apply(&mut enforcer, &mut monitor);
                 if last_save.elapsed() > Duration::from_secs(30) {
-                    if let Err(e) = eng.save() {
+                    if let Err(e) = lock().save() {
                         tracing::error!("saving state: {e:#}");
                     }
                     last_save = Instant::now();
@@ -145,7 +153,10 @@ fn run_engine(
         let deadline = started + interval;
         loop {
             match wake.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(Wake::Reapply) => apply(&mut lock(), &mut enforcer),
+                Ok(Wake::Reapply) => {
+                    reapply_queued.store(false, std::sync::atomic::Ordering::SeqCst);
+                    apply(&mut enforcer, &mut monitor);
+                }
                 Ok(Wake::Close(key, reply)) => {
                     let _ = reply.send(monitor.close(&key).map_err(|e| e.to_string()));
                 }
@@ -377,12 +388,13 @@ async fn run(args: Args, stop: impl std::future::Future<Output = ()> + Send + 's
     let engine = Arc::new(Mutex::new(engine));
     let (updates, _) = broadcast::channel(16);
     let (wake_tx, wake_rx) = mpsc::channel();
+    let waker = api::Waker::new(wake_tx);
     let worker = {
-        let (engine, updates) = (engine.clone(), updates.clone());
+        let (engine, updates, queued) = (engine.clone(), updates.clone(), waker.reapply_flag());
         let interval = Duration::from_millis(args.interval_ms.max(100));
         std::thread::Builder::new()
             .name("engine".into())
-            .spawn(move || run_engine(engine, monitor, enforcer, updates, wake_rx, interval))?
+            .spawn(move || run_engine(engine, monitor, enforcer, updates, wake_rx, queued, interval))?
     };
 
     {
@@ -402,7 +414,7 @@ async fn run(args: Args, stop: impl std::future::Future<Output = ()> + Send + 's
     let state = AppState {
         engine,
         updates,
-        wake: wake_tx.clone(),
+        wake: waker.clone(),
         started: Instant::now(),
         shutdown: stop_rx,
         sessions,
@@ -416,7 +428,7 @@ async fn run(args: Args, stop: impl std::future::Future<Output = ()> + Send + 's
         .await?;
 
     tracing::info!("shutting down");
-    let _ = wake_tx.send(Wake::Shutdown);
+    let _ = waker.send(Wake::Shutdown);
     let _ = tokio::task::spawn_blocking(move || worker.join()).await;
     Ok(())
 }

@@ -283,15 +283,21 @@ never reaches your ISP, and throttling it breaks local apps.
   page explains how to add it.
 * **`nwl`**: the CLI.
 
-The API listens on loopback only. It rejects requests whose `Host` isn't a loopback name (to stop DNS
-rebinding), and state-changing requests must carry an `X-NWL-Client` header (to stop CSRF from web
-pages).
+The API listens on loopback only and needs a session for everything but `/api/health`. Clients get
+one from a channel where the operating system says who they are (a Unix socket with peer
+credentials, or a Windows named pipe); root, Administrators and members of the `nattowok-limiter`
+group (or `sudo`/`wheel`/`admin`) are admins, other users are refused unless read-only access is
+turned on (`nwl access --viewers on`). The browser signs in with a one-time code (`nwl dashboard`).
+Host checks, Fetch-Metadata, a CSRF header and a strict CSP protect against web pages. Details:
+[docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md). Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ### API
 
 | Method | Path | |
 |---|---|---|
-| GET | `/api/status` | version, backends, enforcement warnings/errors |
+| GET | `/api/health` | liveness and version (no session needed) |
+| GET/DELETE | `/api/session` | who you are and your role / sign out |
+| GET | `/api/status` | version, backends, last successful enforcement, errors, rules not (fully) enforced |
 | GET | `/api/overview` | system rates, apps, quotas: what the stream sends each tick |
 | GET | `/api/apps` | apps with history |
 | GET | `/api/connections?app=PATH` | sockets with rates and policy decision |
@@ -319,15 +325,24 @@ pages).
 
 ## Known limitations
 
+What each platform enforces, and how that was verified, is in
+[docs/PLATFORM-CAPABILITIES.md](docs/PLATFORM-CAPABILITIES.md). Rules a platform can't enforce
+exactly are reported per rule (`nwl status`, `nwl rules`, and in the app), never silently widened.
+
 * **Linux**: per-app counts of every protocol need root (eBPF). Without it they cover TCP only, and
   the UI says so. With eBPF, counted bytes are IP packet sizes (payload plus headers, including
   retransmissions), which is what an ISP meters; the TCP-only fallback counts payload. A new process
   of a limited app is classified within one tick (1 s by default). Limits police (drop
   above the rate) instead of queueing. That works well for TCP, but the first second of a transfer can
   exceed the limit, because the kernel's bucket holds one second of rate.
+* **Linux**: app rules apply from the next sample (1 s), not the first packet; connections opened
+  before a block are closed when it applies.
 * **Windows**: no download limits yet (they need a packet driver). Windows Firewall applies block
-  rules before allow rules, so an `allow` can't carve an exception out of a later `block`. Both cases
-  show as warnings. Byte counters cover TCP only.
+  rules before allow rules, so a `block` that an earlier `allow` overlaps isn't installed (it's
+  reported). Byte counters cover TCP only. Real-desktop testing is still to do
+  ([docs/TESTING-WINDOWS.md](docs/TESTING-WINDOWS.md)).
+* **Recovery**: `nwl pause` lifts every rule; `sudo nwld --clear` (with the service stopped)
+  removes everything NattoWok Limiter installed.
 * **macOS**: not supported yet (`--demo` works).
 
 ## Roadmap

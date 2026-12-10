@@ -203,7 +203,11 @@ enum Cmd {
         when: When,
     },
     /// Add a rule from JSON, e.g. `nwl add '{"match":{"remote":["10.0.0.0/8"]},"action":{"type":"block"}}'`.
-    Add { json: String },
+    Add {
+        /// The rule as JSON (named `rule`: `json` would clash with `--json`).
+        #[arg(value_name = "JSON")]
+        rule: String,
+    },
     /// Delete a rule.
     Rm { id: u64 },
     /// Enable a rule.
@@ -599,6 +603,18 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     now_secs() - since
                 );
             }
+            let (want, have) =
+                (e["policy_version"].as_str().unwrap_or(""), e["applied_version"].as_str().unwrap_or(""));
+            if !want.is_empty() && e["enforcing"] == true {
+                if want == have {
+                    println!("policy    {want} (installed)");
+                } else {
+                    println!(
+                        "policy    {want} (not installed yet; installed: {})",
+                        if have.is_empty() { "none" } else { have }
+                    );
+                }
+            }
             match e["applied_at"].as_i64() {
                 Some(t) => println!("applied   {}s ago", (now_secs() - t).max(0)),
                 None if e["enforcing"] == true => println!("applied   not yet"),
@@ -757,8 +773,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 )?,
             )?
         }
-        Cmd::Add { json } => {
-            let rule: Value = serde_json::from_str(&json).context("rule must be JSON")?;
+        Cmd::Add { rule } => {
+            let rule: Value = serde_json::from_str(&rule).context("rule must be JSON")?;
             add_rule(&c, rule)?
         }
         Cmd::Rm { id } => {
@@ -1088,6 +1104,18 @@ fn encode(s: &str) -> String {
 #[cfg(test)]
 mod clean_tests {
     use super::*;
+
+    /// Every command parses and its arguments can be read; catches clashes
+    /// such as a subcommand argument named like a global flag (which made
+    /// `nwl add` abort).
+    #[test]
+    fn command_line_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        let cli = Cli::try_parse_from(["nwl", "--json", "add", r#"{"action":{"type":"block"}}"#]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(cli.cmd, Cmd::Add { rule } if rule.starts_with('{')));
+    }
 
     #[test]
     fn control_characters_are_removed() {

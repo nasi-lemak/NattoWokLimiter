@@ -1,0 +1,92 @@
+# Platform capabilities
+
+What each backend actually does, and how we know. A feature counts as **verified** only when a test
+exercised it on that platform's real kernel or OS (CI runners or a named manual test). Code that
+only compiles, or only works in the simulated backend, is not counted.
+
+Legend:
+
+* **✔ verified**: tested on the real platform (where: CI unless noted).
+* **✔ implemented**: in place and unit-tested, not yet exercised end-to-end on the platform.
+* **◐ partial**: works with a stated limitation.
+* **✘ not supported**: reported per rule as "not enforced" (see below), never silently changed.
+* **— n/a**.
+
+The daemon reports, per enabled rule, any part the backend doesn't enforce (`nwl status`,
+`nwl rules` marks them `on*`, the app shows "Not enforced: …" under the rule and in the status
+pill). A rule is never translated into a broader or narrower one without saying so.
+
+## Monitoring
+
+| | Linux (root) | Linux (no root / `--no-ebpf`) | Windows | macOS |
+|---|---|---|---|---|
+| Sockets and owning process | ✔ verified (sock_diag + `/proc`) | ✔ verified | ✔ implemented (IP Helper, TCP + UDP tables, IPv4 + IPv6) | ✘ |
+| Per-app TCP bytes | ✔ verified (eBPF per-socket counters) | ✔ verified (`tcp_info`, payload bytes) | ◐ TCP EStats (needs Administrator; connections seen after start) | ✘ |
+| Per-app UDP / QUIC bytes | ✔ verified (eBPF) | ✘ | ✘ (A-19; needs ETW or WFP) | ✘ |
+| Short-lived sockets (open and close between samples) | ✔ verified (`short_lived_sockets_are_attributed`) | ✘ | ✘ | ✘ |
+| Machine totals per interface | ✔ verified (`/proc/net/dev`) | ✔ | ✔ implemented (`GetIfTable2`) | ✘ |
+| RTT per connection | ✔ (TCP, `tcp_info`) | ✔ | ✘ | ✘ |
+| DNS names for connections | ✔ implemented (answers watched with a raw socket; spoofable, A-17) | lookups only | lookups only | ✘ |
+| App names and icons | ✔ implemented (`.desktop` entries) | ✔ | ✔ implemented (version info, embedded icon) | ✘ |
+| Network / metered detection | ✔ implemented (NetworkManager over D-Bus) | ✔ | ✔ implemented (connection cost) | ✘ |
+
+Counted bytes differ by source: eBPF counts IP packet sizes (headers and retransmissions included,
+what an ISP meters); `tcp_info` and EStats count TCP payload.
+
+## Enforcement
+
+| Rule | Linux | Windows | macOS |
+|---|---|---|---|
+| Block an app | ✔ verified (nftables `socket cgroupv2`, kernel harness) | ◐ Windows Firewall program rule; installation verified in CI, blocking traffic not yet measured; only for programs seen running or given as a full path | ✘ |
+| Block by remote address / port / protocol | ✔ implemented (rendering tested; table loads in the kernel harness) | ✔ implemented (firewall rule) | ✘ |
+| Block by user (`uid`) | ✔ implemented (`meta skuid`) | ✘ | ✘ |
+| `allow` before a later `block` (first match wins) | ✔ implemented (rule order kept in the table) | ✘ Windows Firewall applies blocks first; the block is **not installed** and reported | ✘ |
+| Download limit per app | ✔ verified (policing, 1 MB/s within ±15 % in the kernel harness) | ✘ (needs a packet driver) | ✘ |
+| Upload limit per app | ✔ implemented (policing) | ◐ QoS throttle; installation verified in CI, rate not yet measured; applies per program, so a rule matching N programs allows N × the rate (A-35) | ✘ |
+| Global limit (no app) | ✔ implemented | ✘ upload reported; download ✘ | ✘ |
+| Quota (block when used up) | ✔ implemented (engine tested; enforcement = block) | ✔ implemented (enforcement = block both directions) | ✘ |
+| Domain rule | ◐ addresses from DNS answers and lookups (see limits) | ◐ addresses from lookups only | ✘ |
+| Schedules, metered / named networks | ✔ implemented (engine; platform-independent) | ✔ implemented | — |
+| Ask before a new app connects | ◐ held from the next sample (≤ 1 s); the connection that triggered it is closed | ◐ same; only IPv4 TCP connections can be closed | ✘ |
+| Already-open connections when a block applies | ✔ implemented (closed via sock_diag destroy) | ◐ IPv4 TCP closed; IPv6 and UDP flows continue until they end | ✘ |
+| Already-open connections when a limit applies | ✘ sockets created before the process was placed aren't limited | ✘ | ✘ |
+| New process of a limited/blocked app | ◐ classified at the next sample (≤ 1 s) | ◐ firewall applies by program path at connect time once the rule is installed | ✘ |
+| Essential traffic never blocked | ✔ verified (DHCP, DHCPv6, ND/RA, MLD, PMTU; API port on loopback) | ✘ (Windows Firewall rules are scoped to programs/addresses the user named) | — |
+| Loopback | excluded unless `--include-loopback` | excluded by Windows Firewall rules' scope | — |
+| Containers / other network namespaces | ✘ not covered (A-32) | — | — |
+| Forwarded (router) traffic | ✘ host traffic only | ✘ | ✘ |
+
+### Policing, not shaping
+
+Linux limits are *policing*: packets above the rate are dropped, which TCP answers by slowing down.
+It works in both directions without extra devices, but it is rougher than a queue: the first
+second can overshoot (the kernel's bucket holds one second of rate), UDP senders see drops, and
+very low rates (below about 1 Mbit/s) are uneven. True shaping (EDT pacing with `fq`, or HTB/IFB)
+is planned; see the backlog (B-6.2). Download "limits" act on packets that have already crossed the
+link; they slow the sender down, they can't prevent the bytes from arriving.
+
+## Safety and recovery
+
+| | Linux | Windows |
+|---|---|---|
+| Atomic policy update | ✔ verified (nftables transaction) | ✔ verified in CI (staged generations: new installed and checked before old removed) |
+| Previous policy kept when an update fails | ✔ (transaction) | ✔ implemented (new generation removed, old kept) |
+| Detects and repairs external changes | ✔ verified (table checked every 10 s, reinstalled, reported) | ✘ |
+| Cleanup after a crash | ✔ (`ExecStopPost=nwld --clear`) | ◐ service restarts and reinstalls; `nwld --clear` by hand |
+| Cleanup on uninstall | ✔ (prerm / rpm script) | ✔ verified in CI |
+| Emergency off switch | `nwl pause`, `nwld --clear` | `nwl pause`, `nwld --clear` |
+| Single daemon per state directory | ✔ verified | ✔ implemented |
+
+## macOS
+
+Only the simulated backend (`nwld --demo`) runs. Monitoring and enforcement need a Network
+Extension (content filter) signed with Apple's entitlements, and notarization; that requires an
+Apple developer account and Apple's approval, which this project doesn't have. Nothing on macOS is
+claimed as supported.
+
+## Requirements
+
+* **Linux**: cgroup v2; nftables with `socket cgroupv2` (Linux 5.13+) for app rules (probed at
+  start; without it app rules are reported as not enforced); root for enforcement and eBPF
+  counters.
+* **Windows**: Windows 10 or 11, run as the service (LocalSystem) for enforcement and EStats.

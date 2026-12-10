@@ -1,0 +1,149 @@
+# Security model
+
+`nwld` runs as root (Linux, systemd) or LocalSystem (Windows service). It changes the firewall,
+QoS policies and process cgroups, and it records which program talked to which host. This document
+says who may do what, what is defended against, and what is not.
+
+For vulnerabilities, see [Reporting a vulnerability](#reporting-a-vulnerability).
+
+## Assets
+
+| Asset | Why it matters |
+|-------|----------------|
+| Enforcement (firewall, QoS, cgroups) | Anyone who controls it can cut the machine off the network or let a blocked app through |
+| Rules and settings | Decide the above |
+| Connection and usage history | Shows which programs talked to which hosts and when: private |
+| The daemon's privileges | A bug that turns input into a command runs it as root / SYSTEM |
+| Sessions (tokens, browser cookies) | Carry a user's role |
+
+## Who and what is in scope
+
+| Actor | Trusted? | Notes |
+|-------|----------|-------|
+| root / Administrators | yes | They own the machine; they can always stop the service or run `nwld --clear` |
+| Members of the admin groups | yes, for NattoWok Limiter | Default groups: `nattowok-limiter`, `sudo`, `wheel`, `admin` (Linux); the Administrators group (Windows) |
+| Other local users | no | Refused by default; read-only ("viewer") if the owner turns that on |
+| Web pages in the user's browser | no | Can send requests to `127.0.0.1` |
+| Devices on the local network | no | Can send packets, including DNS answers |
+| Programs being monitored and limited | no, but see [Limits](#limits-of-the-model) | Their names, paths, icons and `.desktop` files are untrusted input |
+| Imported backups | no | Validated like rules from the API |
+
+## Authentication and roles
+
+The API listens on loopback only (`nwld` refuses a non-loopback `--listen`). Every `/api/` route
+except `/api/health` needs a session. A session is a 256-bit random token, sent as
+`Authorization: Bearer` (CLI, desktop app) or as an `HttpOnly; SameSite=Strict` cookie (browser).
+
+Sessions are only issued over channels where the operating system tells the daemon who the client
+is:
+
+* **Linux / Unix**: Unix sockets in `/run/nattowok-limiter/` (`session.sock`, `login.sock`). The
+  socket files are world-writable so any local user can ask; the daemon reads the caller's uid
+  with `SO_PEERCRED` and looks up their groups. The directory is made mode `0755`; if it belongs
+  to another account (someone prepared it to intercept clients), the daemon refuses to start.
+* **Windows**: named pipes `\\.\pipe\nattowok-limiter-session` and `-login`, created by the
+  service as the first instance (a squatting process makes startup fail instead of impersonating
+  the service) and outbound-only. The daemon identifies the client from its process token
+  (`GetNamedPipeClientProcessId` → `OpenProcessToken`). Membership of Administrators counts even
+  when the token is filtered by UAC, since the user can always elevate.
+
+| Role | Who | Can |
+|------|-----|-----|
+| admin | root / SYSTEM, the daemon's own account, members of the admin groups, Windows Administrators | everything: rules, pause, settings, access control, close connections, import |
+| viewer | any other local user, **only if** `local_viewers` is on (`nwl access --viewers on`) | read status, apps, connections, history, rules; nothing that changes state |
+| (refused) | everyone else | gets a message naming the group to join |
+
+Changing who has access (`admin_groups`, `local_viewers`) signs out every other user's sessions.
+Sessions expire after 12 hours idle; at most 256 exist (the oldest is dropped).
+
+**Browser sign-in.** `nwl dashboard` (or "Open in browser" in the app) asks the login channel for a
+one-time code valid for 60 seconds and opens `http://127.0.0.1:7657/login?code=…`. Redeeming it
+sets the cookie and redirects; the code can't be used twice. The dashboard itself never sees the
+token.
+
+## Browser protections
+
+* `Host` must be a loopback name (DNS rebinding).
+* Requests with `Sec-Fetch-Site: cross-site` are refused (except the page itself).
+* State-changing requests need the `X-NWL-Client` header (a cross-site form can't send it).
+* `SameSite=Strict` cookie; `Content-Security-Policy` without inline script; `X-Frame-Options: DENY`;
+  `X-Content-Type-Options: nosniff`; `Referrer-Policy: no-referrer`;
+  `Cross-Origin-Resource-Policy: same-origin`; `Cache-Control: no-store` on the API.
+* Icons (which may be SVG from user-writable places) are served with `CSP: sandbox`.
+* Request bodies are limited to 1 MiB.
+
+## Privileged operations and untrusted data
+
+No input ever becomes code or a shell command:
+
+* **Linux**: the nftables script is rendered from typed values; rule names in comments are
+  stripped of quotes, backslashes and control characters; cgroup paths are checked against an
+  allow-list (with systemd's `\xNN` escapes) and a process in a cgroup that fails it is left alone
+  and reported. `nft` gets the script on stdin, never through a shell.
+* **Windows**: firewall rules and QoS policies are installed by one fixed ASCII PowerShell script
+  (`-EncodedCommand`). Rule data travels separately, as base64 UTF-8 JSON on stdin, and is only ever
+  passed as parameter values. Program paths with any quote mark or `$(…)` are data (tested in CI).
+* `.desktop` files and icons from users' homes are read with limits (regular files only, no
+  FIFOs, size caps, `O_NOFOLLOW`), only for that user's own apps, and icons must live in a real icon
+  directory.
+* Only NattoWok Limiter's own objects are touched: the nftables table `inet nattowok`, `nwl-*`
+  cgroups it created, firewall rules in the group `NattoWokLimiter`, QoS policies named
+  `NattoWokLimiter …`.
+
+## Data at rest
+
+* Linux: `/var/lib/nattowok-limiter` is mode `0700` (systemd `StateDirectoryMode`, `UMask=0077`);
+  every file is written `0600`, to a temporary file that is synced and renamed, keeping the
+  previous version as `.bak`. A damaged file falls back to its backup, or is set aside as
+  `*.corrupt-<time>`; it never stops the daemon from starting.
+* Windows: `%ProgramData%\NattoWokLimiter`. **Open issue (A-06):** the directory inherits the
+  ProgramData ACL, so other users may be able to read it or plant files. Until fixed, treat
+  history on a shared Windows machine as readable by its users.
+* Only one daemon can own a state directory (an exclusive lock), so two can't fight over the
+  firewall.
+
+## Availability and recovery
+
+A firewall tool must never leave someone stranded:
+
+* **Essential traffic is always allowed** (Linux): DHCP, DHCPv6, IPv6 neighbour/router discovery
+  and MLD, path-MTU messages; and the API port over loopback.
+* **Pause**: `nwl pause` (or the button) lifts every rule at once; traffic is still counted. A
+  pause doesn't survive a restart, so it can't be forgotten.
+* **`nwld --clear`** removes everything enforcement installed, without starting the daemon (it
+  refuses while a daemon runs). systemd runs it after every stop, including crashes
+  (`ExecStopPost`); package removal runs it; the Windows uninstaller removes the service and
+  everything it installed.
+* **Failed updates keep the previous policy**: nftables applies a script as one transaction;
+  Windows installs a new generation of rules beside the old one and removes the old one only after
+  checking the new one, otherwise it removes the new one.
+* **The status never claims more than is true**: `nwl status`, the API and the app show the last
+  successful application, since when it has been failing, and every rule (or part) the platform
+  doesn't enforce.
+* Windows: the service restarts after a crash (5 s, 30 s, 30 s) and keeps its rules over a system
+  shutdown so the machine isn't unprotected while starting again.
+
+## Limits of the model
+
+Stated plainly, so nobody relies on what isn't there:
+
+* **Not a sandbox against hostile programs running as the same user.** App rules identify programs
+  by path. A program can copy itself elsewhere, or (Linux) move itself back to a cgroup the user
+  controls for up to one sampling interval; sockets it creates there aren't matched by app limits
+  until it is placed again. Blocks close such connections at the next sample.
+* **Not a first-packet firewall yet.** A new process is classified at the next sample (1 s by
+  default). Its first packets may leave before an app rule applies. Address, port and protocol
+  rules apply from the first packet.
+* **Domain rules match addresses**, learned from DNS answers seen on the machine. **Open issue
+  (A-17):** answers aren't yet matched to queries, so a device on the local network could forge
+  answers and steer which addresses a domain rule covers. DNS over HTTPS/TLS is invisible.
+* No rate limiting on the API beyond the session and code caps (local callers only).
+* A user with an admin role can do anything the daemon can do to the network; that is the point of
+  the role.
+
+## Reporting a vulnerability
+
+Please report security issues privately through GitHub's "Report a vulnerability" (Security tab of
+the repository) rather than in a public issue. Include the version (`nwld --version`), platform,
+and steps to reproduce. You'll get an acknowledgement, and a fix or a documented mitigation, as
+soon as practical.

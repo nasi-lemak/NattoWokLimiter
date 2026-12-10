@@ -18,6 +18,43 @@ proposed fix, acceptance criteria, and status. Status values:
 Progress on each item is tracked in [IMPROVEMENT-BACKLOG.md](IMPROVEMENT-BACKLOG.md); this file
 keeps the evidence.
 
+## Status (updated as fixes land)
+
+| ID | Status | Commit | How it was checked |
+|----|--------|--------|--------------------|
+| A-01 | fixed (CI) | 3ccfc74 | unit test `data_never_reaches_script_code`; Windows CI installs a block and a QoS limit for a path holding every PowerShell quote mark and `$(…)`, and reads them back unchanged |
+| A-02 | fixed (CI) | dff17a3 | API tests (every route needs a session; viewers can't mutate; cross-site refused); Linux and Windows CI: 401 without a session, `nwl whoami` |
+| A-03 | mitigated | fe90f83 | blocks, exhausted quotas and "ask" now close already-open connections (engine test). Limits still don't apply to sockets opened before the app's process was placed; documented |
+| A-04 | fixed (tested) | dff17a3 | `untrusted_entries_are_contained` |
+| A-05 | fixed (tested) | dff17a3 | CSP, `nosniff`, `X-Frame-Options`, icon `sandbox` CSP; Playwright check that the dashboard still loads |
+| A-07 | fixed (tested) | dff17a3 | FIFO and oversized entries in `untrusted_entries_are_contained` |
+| A-08 | fixed (CI) | 3ccfc74 | staged generations; Windows CI checks that deleting one rule removes only its objects |
+| A-09 | mitigated | 3ccfc74 | a block an earlier allow may overlap is not installed and reported per rule (no lockout, no silent broadening). Allow-then-block still can't be expressed with Windows Firewall alone |
+| A-10 | mitigated | this commit | the enforcer runs outside the engine lock on an owned policy copy; re-apply requests coalesced (unit test). Saves still hold the lock |
+| A-11 | fixed (tested) | fe90f83 | shared runner with deadline and kill |
+| A-12 | fixed (tested) | dff17a3 | `damaged_file_falls_back_to_backup`, `unreadable_without_backup_starts_empty` |
+| A-13 | fixed (tested) | fe90f83 | real-kernel harness deletes the table and checks it is reinstalled and reported |
+| A-14 | fixed (tested) | fe90f83 | real-kernel harness blocks a client in a `\x2d`-escaped cgroup; unusable names become per-rule gaps |
+| A-15 | fixed (tested) | dff17a3 | `second_instance_is_refused`; manual run |
+| A-16 | mitigated | fe90f83, 3ccfc74 | essential-traffic safelist (harness checks it loads); `nwld --clear`; ask mode still holds system services |
+| A-18 | mitigated | 3ccfc74 | rules whose program hasn't been seen are reported per rule; known programs aren't persisted yet |
+| A-31 | fixed (tested) | fe90f83 | probe at start; without support app rules are gaps |
+| A-33 | fixed (tested) | 3ccfc74 | `ExecStopPost`, prerm, rpm script; manual: `kill -9` then `nwld --clear` removes the table |
+| A-34 | fixed (CI) | 3ccfc74 | failure actions; uninstall leaves no rules (Windows CI); rules kept over shutdown (needs a real machine to observe) |
+| A-36 | fixed (CI) | 3ccfc74 | non-ASCII quote marks in the Windows CI path |
+| A-37 | fixed (CI) | dff17a3 | files `0600`; `.deb` CI checks the state directory is `700` |
+| A-40 | fixed (tested) | dff17a3 | entries are scoped to their owner's home |
+| A-43 | fixed | 3ccfc74 | `panic = "abort"` in release builds |
+| A-45 | fixed (tested) | dff17a3 | `control_characters_are_removed` |
+| A-47 | fixed (tested) | dff17a3 | `browser_login_and_cross_site` |
+| A-56 | fixed (tested) | this commit | `command_line_is_consistent` fails on the old code |
+| A-55 | mitigated | 3ccfc74 | Windows firewall/QoS output is now checked in CI; Linux with an existing connection isn't |
+| G-01 | open | | capability matrix: [PLATFORM-CAPABILITIES.md](PLATFORM-CAPABILITIES.md) written; not yet in the API/UI |
+| G-03 | fixed | | [SECURITY-MODEL.md](SECURITY-MODEL.md) |
+| G-04 | fixed | e8ee4a6 | renamed to `nattowok-limiter` (binary, launcher, icons, packages) |
+
+Every other finding is **open**. "(CI)" results are confirmed once the commit's CI run is green.
+
 ## Critical
 
 ### A-01 PowerShell injection in Windows enforcement (local privilege escalation)
@@ -128,6 +165,7 @@ keeps the evidence.
 | A-52 | Windows metered detection ignores roaming/over-limit; VPN profile decides | `windows/netcost.rs:12-24` | read all cost flags |
 | A-53 | Overflow in quota/rate arithmetic on extreme user values | `engine.rs:519,619` | saturating arithmetic, value caps |
 | A-54 | Waiting/quick-block rules built from raw app ids (glob characters; name-only ids match any process with that name) | `engine.rs:344,386-390` | escape glob characters; flag name-only identities |
+| A-56 | `nwl add '<json>'` aborts: its argument is named `json`, clashing with the global `--json` flag (found while benchmarking) | `nwl/src/main.rs` `Cmd::Add` | rename; `debug_assert` the CLI in a test |
 | A-55 | CI never exercises Windows firewall/QoS output or Linux enforcement with an existing connection | `.github/workflows/ci.yml` | add both |
 
 ## Product and documentation gaps (not bugs)

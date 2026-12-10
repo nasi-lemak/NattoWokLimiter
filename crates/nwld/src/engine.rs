@@ -117,6 +117,20 @@ pub struct Engine {
     dirty: bool,
 }
 
+/// An owned copy of [`Engine::policy`].
+pub struct PolicySnapshot {
+    pub rules: RuleSet,
+    pub exhausted: Vec<RuleId>,
+    pub snapshot: Snapshot,
+    pub version: String,
+}
+
+impl PolicySnapshot {
+    pub fn policy(&self) -> Policy<'_> {
+        Policy { rules: &self.rules, exhausted_quotas: &self.exhausted, snapshot: &self.snapshot }
+    }
+}
+
 pub fn period_key(period: Period, now: &DateTime<Local>) -> String {
     match period {
         Period::Day => now.format("%Y-%m-%d").to_string(),
@@ -650,6 +664,29 @@ impl Engine {
         self.exhausted = exhausted;
     }
 
+    /// A copy of what to enforce, so the enforcer can run without holding
+    /// the engine lock (installing rules can take seconds).
+    pub fn policy_snapshot(&self) -> PolicySnapshot {
+        let p = self.policy();
+        PolicySnapshot {
+            rules: p.rules.clone(),
+            exhausted: p.exhausted_quotas.to_vec(),
+            snapshot: self.snapshot.clone(),
+            version: self.policy_version(),
+        }
+    }
+
+    /// A fingerprint of the policy the rules ask for now: what is enforced,
+    /// not how it was configured, so it changes exactly when enforcement must.
+    pub fn policy_version(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let p = self.policy();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        serde_json::to_string(&p.rules.rules).unwrap_or_default().hash(&mut h);
+        p.exhausted_quotas.hash(&mut h);
+        format!("{:016x}", h.finish())
+    }
+
     pub fn policy(&self) -> Policy<'_> {
         if self.status.paused {
             return Policy { rules: &self.no_rules, exhausted_quotas: &[], snapshot: &self.snapshot };
@@ -695,9 +732,10 @@ impl Engine {
         }
     }
 
-    pub fn record_enforcement(&mut self, result: Result<EnforceReport, String>) {
+    pub fn record_enforcement(&mut self, version: &str, result: Result<EnforceReport, String>) {
         match result {
             Ok(report) => {
+                self.status.applied_version = version.to_string();
                 if self.status.error.take().is_some() {
                     self.push_event(EventKind::EnforcementRecovered);
                 }
@@ -1206,13 +1244,12 @@ mod tests {
     fn startup_warnings_survive_enforcement_reports() {
         let mut e = Engine::new(temp_store("warn"), 10).unwrap();
         e.add_startup_warning("eBPF unavailable".into());
-        e.record_enforcement(Ok(EnforceReport {
-            changed: false,
-            warnings: vec!["rule 3: x".into()],
-            ..Default::default()
-        }));
+        e.record_enforcement(
+            "v",
+            Ok(EnforceReport { changed: false, warnings: vec!["rule 3: x".into()], ..Default::default() }),
+        );
         assert_eq!(e.status.warnings, vec!["eBPF unavailable".to_string(), "rule 3: x".to_string()]);
-        e.record_enforcement(Ok(EnforceReport::default()));
+        e.record_enforcement("v", Ok(EnforceReport::default()));
         assert_eq!(e.status.warnings, vec!["eBPF unavailable".to_string()]);
     }
 
@@ -1240,16 +1277,16 @@ mod tests {
         let mut e = Engine::new(temp_store("gaps"), 10).unwrap();
         assert_eq!(e.status.applied_at, None);
         let gap = RuleGap { rule: 4, reason: "download limits aren't supported".into() };
-        e.record_enforcement(Ok(EnforceReport { gaps: vec![gap.clone()], ..Default::default() }));
+        e.record_enforcement("v", Ok(EnforceReport { gaps: vec![gap.clone()], ..Default::default() }));
         let applied = e.status.applied_at.expect("applied");
         assert_eq!(e.status.gaps, vec![gap.clone()]);
-        e.record_enforcement(Err("netsh failed".into()));
-        e.record_enforcement(Err("netsh failed".into()));
+        e.record_enforcement("v", Err("netsh failed".into()));
+        e.record_enforcement("v", Err("netsh failed".into()));
         let since = e.status.failing_since.expect("failing");
         // The last success and what it couldn't do are still reported.
         assert_eq!((e.status.applied_at, e.status.gaps.len()), (Some(applied), 1));
         assert!(since >= applied);
-        e.record_enforcement(Ok(EnforceReport::default()));
+        e.record_enforcement("v", Ok(EnforceReport::default()));
         assert_eq!((e.status.error.clone(), e.status.failing_since), (None, None));
         assert!(e.status.gaps.is_empty());
     }

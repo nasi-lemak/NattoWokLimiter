@@ -1,0 +1,424 @@
+# Improvement backlog
+
+Every substantive requirement of the architecture, enforcement, security, product and UX
+overhaul, with its state. IDs follow the overhaul's sections (B-4.1 = section 4.1). Findings with
+evidence live in [AUDIT.md](AUDIT.md) (A-xx); this file tracks the work.
+
+**Priority**: P0 safety/security (phase 1) · P1 competitive enforcement (phase 2) · P2 product
+experience (phase 3) · P3 ecosystem (phase 4).
+**Status**: done · partial · not started · declined (with the reason).
+**Verified**: how it was checked. "unit" = automated test on any OS; "kernel" = real-kernel
+harness (root, CI and local); "CI-Win" = Windows runner; "manual" = named manual run; "none".
+Compilation alone never counts.
+
+Each entry: *Evidence · Components · Depends on · Acceptance · Status · Verified · Limits*.
+
+---
+
+## 3. Audit and baseline (phase 0)
+
+**B-3.1 Repository audit** · P0
+Evidence: overhaul §3 · Components: all · Depends on: — ·
+Acceptance: every crate, backend, API, UI, packaging, CI and doc reviewed; findings with ID,
+severity, evidence, components, fix, acceptance, status ·
+Status: done ([AUDIT.md](AUDIT.md), A-01…A-55, G-01…G-09) · Verified: findings re-checked against
+code before fixing · Limits: kept current as fixes land; a final repository-wide re-audit is B-37.1.
+
+**B-3.2 Threat model and security model** · P0 · Evidence: G-03 · Components: docs ·
+Acceptance: assets, actors, roles, protections, limits written down ·
+Status: done ([SECURITY-MODEL.md](SECURITY-MODEL.md)) · Verified: claims checked against code ·
+Limits: —.
+
+**B-3.3 Capability inventory** · P0 · Evidence: G-01 · Components: docs, API, UI ·
+Acceptance: matrix per platform with verification level; per-rule gaps in API/CLI/UI ·
+Status: partial: matrix written ([PLATFORM-CAPABILITIES.md](PLATFORM-CAPABILITIES.md)); per-rule
+gaps shown; a machine-readable `/api/capabilities` is not done · Verified: unit (gaps), CI-Win
+(gap reported for a download limit) · Limits: see B-27.2.
+
+**B-3.4 Performance baseline** · P0 · Components: docs/BENCHMARKS.md · Depends on: — ·
+Acceptance: idle CPU, memory, startup, policy-update latency measured and recorded with method ·
+Status: partial (idle CPU/RSS and limit accuracy recorded) · Verified: manual (this container) ·
+Limits: not on desktop hardware; see B-28.1.
+
+**B-3.5 Prioritized backlog** · P0 · Status: done (this file).
+
+## 4. Daemon security (phase 1)
+
+**B-4.1 Authenticated local IPC** · P0
+Evidence: A-02 · Components: `nwld/auth.rs`, `nwld/api.rs`, `nwl-core/local_auth.rs`, `nwl`,
+`nwl-gui` · Depends on: — ·
+Acceptance: every API route but health needs a session; sessions only from an OS-identified
+channel (Unix socket peer credentials, named pipe client token); CLI and app work without running
+as root/Administrator for admin-group members ·
+Status: done (dff17a3) · Verified: unit (every route, viewer can't mutate, cross-site), CI (Linux
+`.deb`: 401 without session, admin via group; Windows service: 401, `nwl whoami`), manual (Linux
+multi-user run) · Limits: Windows viewer role not yet exercised on a real multi-user machine.
+
+**B-4.2 Roles: monitoring vs policy vs administration** · P0
+Evidence: overhaul §4.1 · Components: auth, API · Depends on: B-4.1 ·
+Acceptance: read-only role; admin role; access settings changeable by admins only; changing them
+signs others out ·
+Status: partial: viewer and admin exist; "normal user policy management" (a user managing rules
+for their own apps only) and a separate service-management role are not implemented ·
+Verified: unit · Limits: an admin can change everything.
+
+**B-4.3 Protect connection history** · P0 · Evidence: A-02, A-37, A-06 ·
+Acceptance: history readable only by authorized roles over the API and only by root on disk ·
+Status: partial: API done; Linux files `0600` in a `0700` directory (done, CI); Windows state
+directory ACL not set (A-06) · Verified: unit, CI (Linux) · Limits: Windows on shared machines.
+
+**B-4.4 Privilege separation** · P0
+Evidence: overhaul §4.2 · Components: nwld, packaging · Depends on: B-5.x ·
+Acceptance: a narrow privileged component with validated commands; unprivileged API/UI process;
+service hardening; least-privilege capabilities ·
+Status: not started (design: split the HTTP/UI side into an unprivileged process talking to a
+root enforcement helper over a validated command channel). Until then: no shell, data-only
+scripts (A-01), systemd `ProtectSystem`, `ProtectHome`, `PrivateTmp`, `UMask` ·
+Verified: — · Limits: the API runs in the privileged process. systemd hardening beyond the above
+(A-38: `NoNewPrivileges`, capability bounding set, address families) is open.
+
+**B-4.5 Browser protections** · P0 · Evidence: A-05, A-47 ·
+Acceptance: Host check, DNS-rebinding, CSRF, session cookie, CSP, Origin/Fetch-Metadata check,
+size limits, security headers ·
+Status: done except rate limiting · Verified: unit, manual (Playwright: dashboard loads under CSP)
+· Limits: no request rate limiting (local callers only).
+
+**B-4.6 Untrusted input hardening** · P0
+Evidence: A-01, A-04, A-07, A-17, A-39, A-42, A-44, A-46, A-49, A-53, A-54 ·
+Acceptance: each listed finding fixed with a test ·
+Status: partial: A-01, A-04, A-07, A-45 done; A-17, A-39, A-42, A-44, A-46, A-49, A-53, A-54
+open · Verified: unit, CI-Win (A-01) · Limits: see AUDIT.md.
+
+**B-4.7 Remote access off by default** · P0 · Status: done (loopback only, enforced at start) ·
+Verified: unit · Limits: remote management is B-26.
+
+## 5. Safe enforcement and recovery (phase 1)
+
+**B-5.1 Truthful status: desired vs installed** · P0
+Evidence: overhaul §5 ("never report Enforcing on failure") · Components: engine, API, CLI, GUI ·
+Acceptance: per-rule gaps; last successful apply time; failing-since; error state; UI never shows
+"Enforcing" while applying fails ·
+Status: done (3ccfc74) · Verified: unit (engine), CI-Win (download gap reported) ·
+Limits: no explicit policy *version* numbers yet (B-20.3).
+
+**B-5.2 Atomic / staged policy updates with rollback** · P0 · Evidence: A-08 ·
+Acceptance: an update either fully applies or leaves the previous policy ·
+Status: done (Linux: nftables transaction; Windows: staged generations, 3ccfc74) ·
+Verified: kernel; CI-Win (deleting one rule removes only its objects) · Limits: Windows rollback
+on a *failed* install is unit-reasoned, not yet forced in CI.
+
+**B-5.3 Reconciliation and drift repair** · P0 · Evidence: A-13 ·
+Acceptance: external removal or change of installed policy detected and repaired, and reported ·
+Status: done for Linux (fe90f83); not started for Windows · Verified: kernel ·
+Limits: Windows: a rule deleted by hand returns only after the next rule change.
+
+**B-5.4 Crash recovery and cleanup** · P0 · Evidence: A-33, A-34, A-43 ·
+Acceptance: crash, SIGKILL, package removal, uninstall leave nothing behind (or the service
+restarts and reconciles) ·
+Status: done (3ccfc74) · Verified: manual (kill -9 then `nwld --clear`), CI-Win (uninstall
+leaves no rules) · Limits: Windows crash without restart leaves rules until `nwld --clear`.
+
+**B-5.5 Emergency pause and recovery CLI** · P0 ·
+Acceptance: one command lifts everything; works without the daemon ·
+Status: done (`nwl pause`; `nwld --clear`, refuses while a daemon runs) · Verified: manual ·
+Limits: no tray "emergency" entry yet (B-21.6).
+
+**B-5.6 Essential traffic safelist** · P0 · Evidence: A-16 ·
+Acceptance: DHCP, DHCPv6, ND/RA, MLD, PMTU, management channel can't be blocked ·
+Status: done for Linux (fe90f83); Windows rules are scoped to what the user named, so not needed
+in the same way · Verified: kernel (table loads with it), unit (order) · Limits: DNS, VPN, OS
+updates and LAN services are *not* exempt: a user's block-all blocks them, by design, with the
+pause and clear paths as recovery.
+
+**B-5.7 Policy validation, dry run, preview, conflict detection** · P0/P2
+Acceptance: validate before applying (done: invalid rules rejected; invalid stored rules skipped
+with a warning); dry-run of a rule set; preview of what changes; conflict and redundancy
+detection · Status: partial (validation only) · Depends on: B-11.2 · Verified: unit.
+
+**B-5.8 Last-known-good snapshots** · P1 · Status: partial (`.bak` of every state file; import
+can restore a backup) · Limits: no named snapshots or one-click rollback of rules.
+
+**B-5.9 Temporary rules and timed confirmation** · P1 · Acceptance: rules that expire; a
+high-impact rule reverts unless confirmed (like display-settings dialogs) · Status: not started.
+
+**B-5.10 Linux lifecycle** · P0 · Evidence: A-14, A-15, A-31, A-51 ·
+Acceptance: only own resources touched; single instance; systemd semantics preserved; no move to
+the root cgroup; old kernels reported · Status: done except A-51 (marking own cgroups) ·
+Verified: kernel, unit.
+
+## 6. Linux traffic engine
+
+**B-6.0 Attribution edge cases** · P1 · Evidence: A-42, overhaul §6 ·
+Acceptance: PID reuse, short-lived processes, fork/exec, inherited and passed sockets, namespaces,
+containers, Flatpak, Snap, Wine/Proton, systemd services handled or reported · Status: partial:
+eBPF records the creating process per socket (short-lived and inherited sockets attributed);
+systemd/Flatpak/Snap scopes preserved by in-place cgroups; network namespaces and containers not
+covered (A-32); PID reuse open · Verified: kernel (short-lived) · Limits: listed.
+
+**B-6.1 First-packet (kernel-level) enforcement** · P1 · Evidence: overhaul §6.1, §12 ·
+Components: `linux/ebpf.rs`, new cgroup `connect`/`sendmsg` and `cgroup_skb` programs ·
+Acceptance: app rules decided in the kernel at socket creation/connect, TCP and UDP, v4/v6, first
+datagram; nftables kept as fallback; UI reports which is active ·
+Status: not started (today: next sample, ≤ 1 s; blocks close earlier connections) ·
+Limits: until then the docs and UI say "not a first-packet firewall".
+
+**B-6.2 True shaping** · P1 · Evidence: A-30 · Acceptance: queue-based upload and download
+shaping (EDT/`fq` or HTB+IFB), no changes to unrelated qdiscs, TCP and UDP benchmarked ·
+Status: not started (policing today, documented) · Limits: ingress shaping only slows senders.
+
+**B-6.3 eBPF loader evaluation** · P1 · Status: decided: keep the dependency-free raw loader
+(no toolchain or BTF needed); revisit if programs grow · Verified: kernel.
+
+## 7. Windows traffic engine
+
+**B-7.1 Safe rule installation** · P0 · Evidence: A-01, A-08, A-36 · Status: done (3ccfc74) ·
+Verified: unit, CI-Win.
+
+**B-7.2 Precedence (allow before block)** · P0 · Evidence: A-09 · Acceptance: never broader or
+narrower than written · Status: partial: overlapping blocks not installed and reported; true
+first-match needs WFP (B-7.4) · Verified: unit.
+
+**B-7.3 Unseen programs, per-program QoS rate** · P1 · Evidence: A-18, A-35 · Status: partial:
+reported per rule; known programs not persisted; per-rule shared rate not possible with QoS
+policies · Verified: unit.
+
+**B-7.4 Native APIs (WFP, ETW, Firewall COM, QoS)** · P1 · Acceptance: evaluation written;
+UDP/QUIC accounting via ETW; WFP for first-connection authorization and precedence; download limits
+(WinDivert or a signed WFP callout, only if justified) · Status: not started · Limits: a driver
+needs EV signing and Microsoft attestation, which the project can't do without the owner.
+
+**B-7.5 Close connections over IPv6** · P2 · Status: not started (`SetTcpEntry` is IPv4 only).
+
+**B-7.6 RTT** · P2 · Status: not started (EStats path exists).
+
+**B-7.7 Real desktop validation** · P0 · Acceptance: [TESTING-WINDOWS.md](TESTING-WINDOWS.md)
+checklist run on Windows 10 and 11 desktops (blocking traffic, upload rate, tray, notifications,
+multiple users, sleep/resume, VPN) · Status: not started · Needs: the owner or a tester with real
+machines.
+
+## 8. macOS
+
+**B-8.1 Native backend** · P3 · Acceptance: Network Extension content filter for monitoring and
+blocking; bundle identity and code signature; documented entitlement, signing, notarization ·
+Status: not started; not claimed · Needs: an Apple developer account and the Network Extension
+entitlement.
+
+## 9. Accounting
+
+**B-9.1 Accounting model and coverage** · P1 · Acceptance: app/process/connection/interface bytes
+distinguished; loopback, LAN, Internet, VPN; unattributed traffic shown; coverage and quality shown
+· Status: partial: per-app and interface totals; loopback excluded by default; eBPF vs `tcp_info`
+noted in the UI; no LAN/WAN/VPN split; unattributed not shown · Verified: kernel.
+
+**B-9.2 Counter edge cases** · P0 · Evidence: A-20, A-21 · Acceptance: no double counting after
+transient read failures or late sockets · Status: not started.
+
+**B-9.3 Suspend, resume, clock changes** · P0 · Evidence: A-41 · Status: not started (rates use
+monotonic time already).
+
+**B-9.4 Accuracy benchmark** · P1 · Acceptance: counted bytes vs a known transfer, per protocol ·
+Status: partial (limit accuracy measured in the kernel harness) · See BENCHMARKS.md.
+
+## 10. Application identity
+
+**B-10.1 Identity and grouping** · P2 · Acceptance: helper processes grouped (browsers, Steam,
+Electron); user groups; history kept across updates where identity is established · Status: not
+started (identity = executable path; names/icons from `.desktop`/version info).
+
+**B-10.2 Integrity** · P2 · Acceptance: tell update from replacement (package manager, code
+signature); pinned rules · Status: partial: SHA-256 fingerprints and a change alert exist;
+package/signature checks and pinning not started.
+
+## 11. Rule engine
+
+**B-11.1 Matchers and actions** · P1/P2 · Acceptance: overhaul §11 list · Status: partial:
+app, user, protocol, direction, remote CIDR, local/remote ports, schedule, metered/named network,
+domain; allow, block, limit, quota; ask (global mode). Not started: app groups, publisher,
+interface, local address, country/ASN rules, priority, warn/log actions, temporary rules,
+idle-only.
+
+**B-11.2 Rule simulator ("why")** · P2 · Acceptance: for a given connection: matching rules,
+order, winning access rule, limits, quotas, schedule/network conditions, platform gaps, installed
+policy; CLI, API and UI · Status: not started (the connection list already shows the deciding
+rule and limits).
+
+**B-11.3 Directional quota semantics** · P1 · Evidence: overhaul §11 · Status: partial: an
+exhausted quota blocks both directions on every platform (documented); counting respects the
+quota's direction.
+
+**B-11.4 Domain + remote in one rule** · P1 · Evidence: A-28 · Status: not started.
+
+**B-11.5 One-click block inserted first** · P1 · Evidence: A-23 · Status: not started.
+
+## 12. Ask before connecting
+
+**B-12.1 Hold new connections until answered** · P1 · Depends on: B-6.1, B-7.4 · Status: partial:
+sample-based; the triggering connection is now closed (fe90f83). Documented as not first-packet.
+
+**B-12.2 More answers and context** · P2 · Acceptance: once / session / always / this network /
+for a period / block once / block always / advanced; publisher, destination, port, network,
+previous decisions; grouping; storm limits; timeout default; GUI disconnect safe · Status:
+partial: allow, allow once, block; "allow once" is remembered permanently (A-22, open).
+
+**B-12.3 System services exempt** · P0 · Evidence: A-16 · Status: not started.
+
+## 13. Bandwidth management
+
+**B-13.1 Priorities and fair sharing** · P1 · Depends on: B-6.2 · Status: not started.
+**B-13.2 Global, group, per-connection limits; bursts; guarantees** · P1 · Status: partial
+(global and per-app limits on Linux).
+**B-13.3 Adaptive capacity and presets** · P2 · Status: partial: rule presets exist (static);
+capacity estimation and automatic modes not started.
+
+## 14. Quotas and budgets
+
+**B-14.1 Quota scopes and cycles** · P2 · Status: partial: app/remote quotas, day/week/month,
+direction; not: group, machine-wide, per-network, session, custom billing day, temporary
+allowance.
+**B-14.2 Threshold actions** · P2 · Status: partial: warn at 80 %, block at 100 %; not: reduce
+bandwidth, ask, switch profile; thresholds not configurable.
+**B-14.3 Rollover robustness** · P0 · Evidence: A-41 · Acceptance: DST, time zone, restart,
+interrupted save tested · Status: partial (period keys tested; crash-safe saves done).
+**B-14.4 Forecasts** · P2 · Status: not started.
+
+## 15. DNS and destinations
+
+**B-15.1 Trust DNS answers only for own queries** · P0 · Evidence: A-17 · Status: not started.
+**B-15.2 TCP DNS, CNAME chains, TTL, IDN** · P2 · Status: partial (UDP answers with TTL and CNAMEs;
+TCP DNS and IDN display not done).
+**B-15.3 Limits documented** · P1 · Status: partial: README and capability matrix say domain rules
+match addresses; DoH/DoT, CDN and shared-IP limits need their own section.
+
+## 16–17. Connections and communication map
+
+**B-16.1 Inspector fields and actions** · P2 · Status: partial: app, process, addresses, ports,
+protocol, state, rate, host name, country, ASN/owner, deciding rule, limits; close, block
+remote, limit; local GeoIP only. Not: search/filters/grouping, per-connection history, RTT column,
+copy details.
+**B-17.1 Communication map** · P2 · Status: not started (per-app remote host list exists).
+
+## 18. Alerts
+
+**B-18.1 Alert coverage** · P2 · Status: partial: new app, program changed, traffic spike,
+quota 80/100 %, enforcement errors, desktop notifications (buttons on Linux). Not: new
+destinations, repeated blocks, metered transitions, policy-change alerts, severity, quiet hours,
+webhooks/MQTT.
+
+## 19. Persistence
+
+**B-19.1 Crash-safe JSON** · P0 · Evidence: A-12, A-25 · Status: done for safety (fsync, `.bak`,
+recovery; dff17a3) · Verified: unit.
+**B-19.2 SQLite (WAL) for history/usage** · P2 · Acceptance: migrations from JSON, retention,
+pagination, deletion · Status: not started (evaluated; rules and settings stay JSON).
+**B-19.3 Single owner** · P0 · Status: done (lock file, dff17a3) · Verified: unit.
+
+## 20. Concurrency
+
+**B-20.1 No slow work under the engine lock** · P0 · Evidence: A-10 · Status: partial: policy
+installation runs outside the lock on an owned copy; `/proc` scanning inside the monitor and
+statistics saves still run on the engine thread (saves under the lock) · Verified: unit, manual
+(rule-to-kernel latency, BENCHMARKS.md).
+**B-20.2 Bounded wake-ups, coalesced reapply** · P1 · Evidence: A-10, A-39 · Status: partial:
+re-apply requests coalesced to one queued (unit test: 20 changes → 1 wake-up); close requests
+still unbounded (admins only, each waits ≤ 5 s).
+**B-20.3 Policy versions; health and last-success times** · P1 · Status: partial: desired and
+installed policy fingerprints, last success and failing-since in status and `nwl status`;
+monitoring health separate from enforcement not done · Verified: unit.
+**B-20.4 Snapshot failure handling** · P1 · Evidence: A-24 · Status: not started.
+
+## 21–23. UI, accessibility, localization
+
+**B-21.1 Navigation and overview** · P2 · Status: partial: overview, apps, connections, rules,
+usage/history, events exist; freshness/coverage indicators, budget summary not done.
+**B-21.2 Apps view** · P2 · Status: partial: names, icons, live speed, sparklines, limit/block
+status, quick actions, stable rows; not: groups, multi-select bulk actions, inline limit editing.
+**B-21.3 App detail with "why"** · P2 · Depends on: B-11.2 · Status: partial.
+**B-21.4 Rule editor** · P2 · Status: partial: builder, reorder, enable/disable, import/export,
+undo of deletes, per-rule "not enforced" notes (3ccfc74); not: simulation, duplicates, conflict
+warnings.
+**B-21.5 Tray** · P2 · Status: partial (Linux tray with quick actions); emergency entry, profiles,
+quota not done.
+**B-21.6 Onboarding** · P2 · Status: not started.
+**B-22.1 Design system and themes** · P2 · Status: partial (several themes, light/dark).
+**B-22.2 Accessibility** · P2 · Evidence: G-08 · Acceptance: keyboard, focus, labels, scaling,
+non-color status; screen-reader workflow tested · Status: not started; the canvas dashboard has
+no screen-reader access (egui AccessKit on desktop is untested).
+**B-23.1 Localization** · P2 · Evidence: G-09 · Acceptance: message ids, locale formatting, EN
+first, ms/zh-Hans/id/ta candidates, completeness checks; no claimed native review · Status: not
+started.
+
+## 24. Network profiles
+
+**B-24.1 Detection beyond NetworkManager** · P2 · Status: not started (NetworkManager and Windows
+connection cost today).
+**B-24.2 Profiles** · P2 · Status: partial: rules conditioned on metered or named networks;
+named profiles (home/office/…) not started.
+
+## 25. NattoWokScanner
+
+**B-25.1 Name conflicts** · P0 · Evidence: G-04 · Status: done (e8ee4a6): `nattowok-limiter`
+binary, launcher, icons, packages; state directory migrated · Verified: CI (package names);
+installing both side by side not yet run · Limits: old `nattowok` desktop entry name kept nowhere.
+**B-25.2 Optional integration** · P3 · Depends on: B-26 · Status: not started.
+
+## 26. Remote management
+
+**B-26.1 Secure remote administration** · P3 · Acceptance: off by default; enrollment, per-device
+identity, mTLS, rotation, revocation, roles, audit · Status: not started.
+
+## 27. CLI and API
+
+**B-27.1 CLI quality** · P2 · Status: partial: `--json` everywhere, consistent errors, new
+`whoami`, `access`, `dashboard`; `nwl add` crashed on every use (A-56, fixed, with a test that
+checks the whole command line definition); completions and documented exit codes not done.
+**B-27.2 New commands** · P2 · Status: partial: emergency recovery (`nwld --clear`), backup and
+restore, history exist; capabilities, validate, simulate, verify, priorities, profiles, groups not.
+**B-27.3 Versioned API and schemas** · P2 · Status: not started.
+
+## 28. Performance
+
+**B-28.1 Benchmarks** · P1 · Status: partial (see BENCHMARKS.md) · Limits: no desktop hardware,
+no multi-gigabit links available here.
+
+## 29. Testing
+
+**B-29.1 Security regression tests** · P0 · Status: partial: unauthorized changes, history
+access, rebinding, CSRF, malicious rule names (Windows), unsafe paths, corrupted state, second
+instance, external flush; not: PID reuse, failed rollback, malformed network data fuzzing.
+**B-29.2 Linux namespace-isolated tests** · P1 · Status: partial (kernel harness on loopback in
+CI); IPv6 and UDP limits not covered.
+**B-29.3 Windows real-machine tests** · P0 · Same as B-7.7.
+**B-29.4 UI tests** · P2 · Status: partial (Playwright check of sign-in; egui unit tests).
+
+## 30. CI and release security
+
+**B-30.1 CI coverage** · P1 · Status: partial: fmt, clippy, tests, kernel tests, wasm, Windows
+service/installer/firewall checks, macOS build, packages; not: `cargo audit`/`deny`, licenses,
+secret scanning, SBOM, checksums, provenance, signing, MSRV job.
+
+## 31. Installation
+
+**B-31.1 Packages** · P2 · Status: partial: deb, rpm, Windows installer (service, uninstall
+cleanup); not: AUR, WinGet, signing, repair, keep/delete user data choice.
+
+## 32. Diagnostics
+
+**B-32.1 Diagnostics** · P2 · Status: partial: status shows backends, warnings, gaps, last
+success; not: diagnostic bundle with redaction, log rotation on Windows (A-48), resource usage.
+
+## 33. Documentation
+
+**B-33.1 Docs set** · P1 · Status: partial: README, getting started, Windows testing, audit,
+architecture, security model, capabilities, benchmarks, this backlog, progress; not: CLI/API
+reference pages, troubleshooting, privacy statement, updated screenshots.
+
+## 34. Further opportunities
+
+**B-34.1 Evaluate** temporary boosts, background sync pause, LAN/WAN split, per-user bandwidth,
+categories, widgets, forecasts, competitor import, gateway mode, Home Assistant · P3 · Status:
+not started · Limits: host-level enforcement can't control other devices; any gateway mode
+would be a separate mode.
+
+## 37. Final acceptance
+
+**B-37.1 Final audit and report** · Status: not started (at the end of the overhaul).

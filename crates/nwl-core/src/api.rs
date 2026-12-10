@@ -169,6 +169,13 @@ pub struct EnforcementStatus {
     /// in force.
     #[serde(default)]
     pub failing_since: Option<i64>,
+    /// Fingerprint of the policy the rules currently ask for.
+    #[serde(default)]
+    pub policy_version: String,
+    /// Fingerprint of the policy last installed successfully. Differs from
+    /// `policy_version` while a change is being applied or failing.
+    #[serde(default)]
+    pub applied_version: String,
 }
 
 /// A rule, or part of it, that isn't enforced.

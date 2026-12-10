@@ -51,11 +51,40 @@ pub enum Wake {
     Shutdown,
 }
 
+/// Wakes the engine thread. Re-apply requests are coalesced: at most one
+/// is queued however fast rules change.
+#[derive(Clone)]
+pub struct Waker {
+    tx: mpsc::Sender<Wake>,
+    reapply_queued: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Waker {
+    pub fn new(tx: mpsc::Sender<Wake>) -> Self {
+        Self { tx, reapply_queued: Default::default() }
+    }
+
+    /// The flag the engine thread clears when it takes a re-apply request.
+    pub fn reapply_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.reapply_queued.clone()
+    }
+
+    pub fn reapply(&self) {
+        if !self.reapply_queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = self.tx.send(Wake::Reapply);
+        }
+    }
+
+    pub fn send(&self, wake: Wake) -> Result<(), mpsc::SendError<Wake>> {
+        self.tx.send(wake)
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<Mutex<Engine>>,
     pub updates: broadcast::Sender<Arc<str>>,
-    pub wake: mpsc::Sender<Wake>,
+    pub wake: Waker,
     pub started: Instant,
     /// Flips to `true` on shutdown so long-lived streams end and graceful
     /// shutdown can complete.
@@ -328,17 +357,19 @@ impl AppState {
     }
 
     fn reapply(&self) {
-        let _ = self.wake.send(Wake::Reapply);
+        self.wake.reapply();
     }
 }
 
 async fn status(State(s): State<AppState>) -> impl IntoResponse {
     // One lock: a second `s.engine()` in the same expression would deadlock.
     let engine = s.engine();
+    let mut enforcement = engine.status.clone();
+    enforcement.policy_version = engine.policy_version();
     Json(nwl_core::api::Status {
         version: env!("CARGO_PKG_VERSION").to_string(),
         uptime_secs: s.started.elapsed().as_secs(),
-        enforcement: engine.status.clone(),
+        enforcement,
         geoip: engine.geo_sources(),
     })
 }
@@ -715,7 +746,29 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    fn app() -> (Router, mpsc::Receiver<Wake>) {
+    /// The engine thread's end of the wake channel: taking a re-apply clears
+    /// the coalescing flag, as `run_engine` does.
+    struct EngineEnd {
+        rx: mpsc::Receiver<Wake>,
+        queued: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl EngineEnd {
+        fn take(&self, msg: Result<Wake, ()>) -> Result<Wake, ()> {
+            if matches!(msg, Ok(Wake::Reapply)) {
+                self.queued.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            msg
+        }
+        fn try_recv(&self) -> Result<Wake, ()> {
+            self.take(self.rx.try_recv().map_err(|_| ()))
+        }
+        fn recv(&self) -> Result<Wake, ()> {
+            self.take(self.rx.recv().map_err(|_| ()))
+        }
+    }
+
+    fn app() -> (Router, EngineEnd) {
         let dir = std::env::temp_dir().join(format!(
             "nwld-api-{}-{:?}",
             std::process::id(),
@@ -724,6 +777,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let engine = Engine::new(Store::open(dir).unwrap(), 10).unwrap();
         let (wake, rx) = mpsc::channel();
+        let wake = Waker::new(wake);
+        let queued = wake.reapply_flag();
         let state = AppState {
             engine: Arc::new(Mutex::new(engine)),
             updates: broadcast::channel(4).0,
@@ -735,7 +790,7 @@ mod tests {
         let admin = state.sessions.issue(Role::Admin, "test");
         TOKEN.with(|t| *t.borrow_mut() = admin);
         VIEWER.with(|t| *t.borrow_mut() = state.sessions.issue(Role::Viewer, "viewer"));
-        (router(state), rx)
+        (router(state), EngineEnd { rx, queued })
     }
 
     thread_local! {
@@ -841,6 +896,24 @@ mod tests {
         assert!(matches!(wake.try_recv(), Ok(Wake::Reapply)), "rules are re-applied at once");
         let (_, view) = call(&app, "PUT", "/api/network", "localhost", true, r#"{"metered":null}"#).await;
         assert_eq!((view["metered"].clone(), view.get("overridden")), (json!(false), None));
+    }
+
+    #[tokio::test]
+    async fn reapply_requests_are_coalesced_and_versions_reported() {
+        let (app, wake) = app();
+        let (_, before) = call(&app, "GET", "/api/status", "localhost", false, "").await;
+        let rule = r#"{"match":{"remote":["10.0.0.0/8"]},"action":{"type":"block"}}"#;
+        for _ in 0..20 {
+            let (code, _) = call(&app, "POST", "/api/rules", "localhost", true, rule).await;
+            assert_eq!(code, StatusCode::CREATED);
+        }
+        assert!(matches!(wake.try_recv(), Ok(Wake::Reapply)));
+        assert!(wake.try_recv().is_err(), "twenty changes, one queued re-apply");
+        let (_, after) = call(&app, "GET", "/api/status", "localhost", false, "").await;
+        let version =
+            |s: &serde_json::Value| s["enforcement"]["policy_version"].as_str().unwrap().to_string();
+        assert_ne!(version(&before), version(&after), "the desired policy changed");
+        assert_eq!(after["enforcement"]["applied_version"], "", "nothing installed yet");
     }
 
     #[tokio::test]
@@ -1034,7 +1107,7 @@ mod tests {
         let state = AppState {
             engine: Arc::new(Mutex::new(engine)),
             updates: broadcast::channel(4).0,
-            wake: mpsc::channel().0,
+            wake: Waker::new(mpsc::channel().0),
             started: Instant::now(),
             shutdown: tokio::sync::watch::channel(false).1,
             sessions: Arc::new(Sessions::default()),
