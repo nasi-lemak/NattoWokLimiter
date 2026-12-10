@@ -50,7 +50,7 @@ There are three front ends over the same daemon:
 | Connection list: owner, state, rates, RTT, which rule applies | ✅ | ✅ (no RTT yet) |
 | Block an app / network / port (in, out or both) | ✅ nftables | ✅ Windows Firewall |
 | Bandwidth limits per app or network, download **and** upload | ✅ uploads queued (tc), downloads policed (nftables) | ⚠️ upload only (QoS policy) |
-| Data quotas per day/week/month, warning at 80%, auto-block when reached | ✅ | ✅ |
+| Data quotas per day/week/month, warning at 80%, block or slow down when reached | ✅ | ✅ |
 | Schedules: rules active on chosen days and times (overnight windows too) | ✅ | ✅ |
 | Network rules: apply only on metered networks (phone hotspots, mobile data) or on named networks; mark any network metered | ✅ via NetworkManager | ✅ connection cost (untested) |
 | Host names of remote addresses (reverse DNS, cached, in the background) | ✅ | ✅ |
@@ -151,13 +151,14 @@ nwl capabilities                 what blocking, limiting and monitoring can do h
 nwl block APP [--direction in|out|both]          [WHEN]
 nwl block-domain DOMAIN… [--app APP]            [WHEN]
 nwl limit APP [--down RATE] [--up RATE]          [WHEN]
-nwl quota APP SIZE [--per day|week|month] [--direction in|out|both] [WHEN]
+nwl quota APP SIZE [--per day|week|month] [--direction in|out|both] [--then RATE] [WHEN]
       WHEN: --days mon,tue,…|weekdays|weekends  --from HH:MM --until HH:MM
             --metered | --unmetered  --network NAME
             --for 30m|2h|1h30m|3d   temporary: removed when the time is up
             --confirm 30s|5m        undone unless `nwl confirm ID` keeps it in time
-nwl add '<rule json>' [--confirm D]  any rule, see below
-nwl rm ID | enable ID | disable ID [--confirm D]
+            --dry-run               show what it would do to the connections open now; change nothing
+nwl add '<rule json>' [--confirm D] [--dry-run]  any rule, see below
+nwl rm ID [--dry-run] | enable ID | disable ID [--confirm D] [--dry-run]
 nwl confirm ID                   keep a change made with --confirm
 nwl pause | resume               stop / restart all blocking and limiting
 nwl network [metered|unmetered|auto]
@@ -217,7 +218,7 @@ Every `match` field is optional, and an empty match covers all traffic. Actions:
   limits can stack (per app plus a global cap).
 * `{"type": "quota", "limit": SIZE, "period": "day" | "week" | "month", "direction": ...}` counts the
   traffic it matches in local calendar periods. Once the cap is reached, that traffic is blocked until
-  the next period.
+  the next period, or, with `"then_limit": RATE`, slowed to that rate instead (in the quota's direction).
 
 A `schedule` makes a rule apply only inside a weekly window, in local time. Without `days` it applies
 every day; without `from`/`until` it applies all day. A window that ends before it starts runs
@@ -318,6 +319,7 @@ installs rules and reads traffic counters keeps root. Details:
 | GET | `/api/status` | version, backends, last successful enforcement, errors, rules not (fully) enforced |
 | GET | `/api/capabilities` | what the running backends can do here, with limitations and test evidence |
 | POST | `/api/simulate` | `{"app", "remote" or "domain", "port", "protocol"}` → verdict and each rule's outcome (viewers allowed) |
+| POST | `/api/preview` | `{"op": "add", "rule", "index"?}`, `{"op": "replace", "id", "rule"}`, `{"op": "remove", "id"}`, `{"op": "move", "id", "index"}` or `{"op": "all", "rules"}` → per program, open connections whose verdict would change (before and after), and rules the change would leave without effect; nothing is changed (viewers allowed) |
 | GET | `/api/overview` | system rates, apps, quotas: what the stream sends each tick |
 | GET | `/api/apps` | apps with history |
 | GET | `/api/connections?app=PATH` | sockets with rates and policy decision |

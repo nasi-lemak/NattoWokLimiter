@@ -161,9 +161,14 @@ detection · Status: partial: validation; the simulator (`nwl simulate`, GUI) an
 current rules decide for one connection; redundancy detection (9595bf0): an allow/block rule
 whose every direction an earlier, always-applying, at-least-as-broad rule already decides is
 flagged in `nwl rules` and the GUI with the rule that takes its traffic (conservative: globs,
-schedules and network conditions never count as covering). Open: dry run of a whole rule set
-and a before/after preview of an edit; overlap between limits · Depends on: B-11.2 ·
-Verified: unit (`rules_that_never_decide_are_found`), CLI against the demo daemon.
+schedules and network conditions never count as covering); preview (e3bd094): `POST
+/api/preview` takes an add, edit, removal, move or a whole rule set and answers, per program, how
+the open connections' verdicts would change and which rules would stop deciding anything,
+without changing anything (`--dry-run` on the CLI's rule commands, a Preview button in the rule
+form). Open: programs not running now aren't previewed; overlap between limits · Depends on:
+B-11.2 · Verified: unit (`rules_that_never_decide_are_found`, `rule_changes_are_previewed`), API
+permissions (viewers may preview, members only their own changes), CLI and the web dashboard
+against the demo daemon (screenshot: steam's 2 connections, allowed → blocked by rule 2).
 
 **B-5.8 Last-known-good snapshots** · P1 · Status: partial (`.bak` of every state file; import
 can restore a backup) · Limits: no named snapshots or one-click rollback of rules.
@@ -356,8 +361,10 @@ capacity estimation and automatic modes not started.
 **B-14.1 Quota scopes and cycles** · P2 · Status: partial: app/remote quotas, day/week/month,
 direction; not: group, machine-wide, per-network, session, custom billing day, temporary
 allowance.
-**B-14.2 Threshold actions** · P2 · Status: partial: warn at 80 %, block at 100 %; not: reduce
-bandwidth, ask, switch profile; thresholds not configurable.
+**B-14.2 Threshold actions** · P2 · Status: partial: warn at 80 %; at 100 % block, or slow to a
+chosen rate (`then_limit`, f946be3: engine test, kernel measurement of the stand-in limit, end to
+end with the daemon in a private network namespace); not: ask, switch profile; thresholds not
+configurable.
 **B-14.3 Rollover robustness** · P0 · Evidence: A-41 · Acceptance: DST, time zone, restart,
 interrupted save tested · Status: partial: period keys tested, including clock steps back;
 crash-safe saves done; period boundaries tested against real zone rules (`chrono-tz`, tests

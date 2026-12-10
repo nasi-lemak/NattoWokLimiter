@@ -67,7 +67,9 @@ One semantic model on every platform (`nwl_core::rules`):
 2. **Access rules** (`allow`, `block`): the first one that matches a connection decides it.
 3. **Limits**: every matching limit applies (they don't stop evaluation).
 4. **Quotas** count every matching connection; once used up, the quota blocks matching traffic,
-   unless an earlier access rule already decided it.
+   unless an earlier access rule already decided it. A quota with `then_limit` blocks nothing:
+   once used up, the engine adds a limit with the quota's match (id 2^49 + the quota's id), which
+   like every limit applies whatever access rule matched. Enforcers only ever see a limit.
 5. Rules waiting for an answer in ask mode are placed first, as blocks.
 
 A backend that can't express part of a rule doesn't approximate it: it reports a *gap* for that

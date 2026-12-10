@@ -205,6 +205,79 @@ in a private network namespace (two processes, worker CapEff 0, an address rule 
 nftables by the helper at the worker's request, a clean stop removes the table, a killed helper
 takes the worker down); the packages CI job (result below).
 
+### Programs placed when they start (b61f2ca): B-6.1
+
+The Linux enforcer listens to the kernel's process events (netlink connector) and places a newly
+started program named by an app rule in its cgroup at once, instead of at the next 1 s sample.
+*Checked*: unit tests for the event parser; a real program reported by the kernel (as root); the
+kernel harness check "blocked from its start, without waiting for a sample", which fails with the
+watcher turned off (the client got 2 GB through) and passes with it. Needs the initial network
+namespace; elsewhere placement falls back to the sample.
+
+### Malformed outside data (87271e1): B-29.1
+
+Every parser of outside data (DNS answers, captured packets, sock_diag messages, process events,
+ETW records, the root helper's frames) gets 20,000–40,000 damaged and random inputs from a fixed
+seed: no panic or loop, and anything accepted is well formed. *Checked*: the tests, on every CI
+platform.
+
+### Per-program state bounded (e7673ef, db3d652): A-39
+
+Known programs and fingerprints (50,000; missing programs forgotten first), apps waiting for an
+answer (500), programs per history bucket and usage day (1000, the rest added up), caches pruned;
+each limit reported once. *Checked*: `per_app_state_is_bounded`,
+`programs_past_the_limit_are_added_up`. The first Windows run failed on the test itself (a path
+that isn't absolute on Windows), fixed in db3d652.
+
+### Member role (db3d652): B-4.2
+
+Optional (`nwl access --members on`, Unix): other accounts may add, change and remove blocks,
+limits and quotas on their own uid's traffic, owned and checked by the daemon (no allow rules, no
+other uid, at most 20 each). *Checked*: unit and API tests (`roles`,
+`members_manage_only_their_own_rules`, cgroup placement by uid, shown to fail without the uid
+check); the real daemon in a private network namespace with privilege separation: `nobody` is
+refused, then a member after `--members on`; its block is installed with `meta skuid 65534`;
+allow rules, uid 0 and removing the admin's rule are refused with their reasons.
+
+### Preview a rule change (e3bd094): B-5.7
+
+`POST /api/preview`, `--dry-run` and a Preview button in the rule form show what an add, edit,
+removal, move or whole rule set would do to the connections open now, per program, before and
+after, plus rules it would leave without effect; nothing is changed. *Checked*:
+`rule_changes_are_previewed` (blocks, limits, allow placement, direction, shadowing, invalid
+changes refused, rules untouched); API permissions; the CLI and the web dashboard against the
+demo daemon.
+
+### Test fixes found by CI (af0116d, 9707a80)
+
+The new cgroup check needed root to place anything (CI runs unprivileged): the match is now a
+function tested directly. `short_lived_sockets_are_attributed` counted any closed socket of the
+test process, so a socket closed by a parallel test could fail it: it now checks its own
+sockets by kernel cookie; five repeated runs of the kernel suite passed.
+
+### Slow down after a quota (f946be3): B-14.2
+
+A quota takes `then_limit`. Once it is used up the engine adds a limit rule with the quota's match
+(id 2^49 + the quota's id), so every platform enforces it as a limit. Status gaps, connection
+limits, `simulate` and previews name the quota rather than the stand-in id. CLI `nwl quota … --then
+RATE`; dashboard "Then" field; the event, notification and quota table say what traffic is slowed
+to. Verified:
+
+* engine test `used_up_quota_can_slow_instead_of_block`: stand-in rule, not blocked, connection
+  limits, event, trace, preview of switching to block, switching back, gaps mapped, new period;
+* kernel harness: a limit under a reserved id measured like any other;
+* the daemon in `unshare -n` with loopback counting: a 20 MB/day quota on curl with `--then
+  500kB/s`: full speed (~1.3 GB/s) before, 567 kB/s once used up, full speed after removing the
+  rule; no tables, queues or processes left. Only a socket created after curl was placed slows
+  down: inside a private network namespace there are no process events, so the measured request
+  starts 2 s after a first one (see "Already-open connections when a limit applies");
+* dashboard (demo daemon): the field shows, a quota saved with it reads "quota 1.00 GB per
+  month, then 100.00 kB/s".
+
+The kernel harness's systemd-escaped cgroup check made its cgroup under `/sys/fs/cgroup`, which on
+hybrid hierarchies (this container) is tmpfs: it was a plain directory and the check passed without
+testing what it named. It now uses the cgroup2 mount, and so does the leftover check.
+
 ## Verification status
 
 | Check | Result |
@@ -214,7 +287,10 @@ takes the worker down); the packages CI job (result below).
 | macOS build | green at d768fea |
 | Windows service, firewall and QoS checks | green at d768fea (QoS policy read back with its rate and program) |
 | Windows UDP counting (ETW, real loopback traffic) | green at 6d7906f (029ef9c failed and found the receive-port mix-up) |
-| Privilege separation in the installed package | pending at 1f9c4fb |
+| Privilege separation in the installed package | green at 1f9c4fb and since (worker runs as `nwld` with no capabilities, state owned by `nwld`) |
+| Exec-time placement (kernel harness, CI) | green at b61f2ca, all four jobs |
+| Member role, A-39 bounds, malformed-input tests, preview | green at e3bd094 on linux, packages and windows; the macOS job got no runner (cancelled after 15 min queued, no steps ran); last macOS pass b61f2ca |
+| Slow down after a quota (B-14.2) | local: engine test, kernel harness (a limit with a reserved id, 1.11 MB/s for 1 MB/s), daemon end to end (below); CI pending at f946be3 |
 | Windows real desktop (TESTING-WINDOWS.md) | not run: needs a real machine |
 
 ## Next

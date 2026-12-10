@@ -50,6 +50,7 @@ what an ISP meters); `tcp_info` and EStats count TCP payload.
 | Upload limit per app | ✔ verified (queued with tc HTB; TCP and UDP 1 MB/s within ±15 %, no send errors, in the kernel harness; policing on interfaces with their own queueing) | ◐ QoS throttle; installation verified in CI, rate not yet measured; applies per program, so a rule matching N programs allows N × the rate (A-35) | ✘ |
 | Global limit (no app) | ✔ implemented | ✘ upload reported; download ✘ | ✘ |
 | Quota (block when used up) | ✔ implemented (engine tested; enforcement = block) | ✔ implemented (enforcement = block both directions) | ✘ |
+| Quota (slow down when used up) | ✔ verified: becomes a limit rule; end to end with the daemon in a private network namespace, a 500 kB/s `then` measured 567 kB/s, full speed again once removed. Only sockets opened after the app was placed slow down (see the limit row below) | ◐ becomes a QoS throttle: uploads only, per program (A-35); a download `then` is reported as not enforced | ✘ |
 | Domain rule | ◐ addresses from DNS answers and lookups (see limits) | ◐ addresses from lookups only | ✘ |
 | Schedules, metered / named networks | ✔ implemented (engine; platform-independent) | ✔ implemented | — |
 | Ask before a new app connects | ◐ held from the next sample (≤ 1 s); the connection that triggered it is closed | ◐ same; only IPv4 TCP connections can be closed | ✘ |
