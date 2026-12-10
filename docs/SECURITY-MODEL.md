@@ -24,7 +24,7 @@ For vulnerabilities, see [Reporting a vulnerability](#reporting-a-vulnerability)
 |-------|----------|-------|
 | root / Administrators | yes | They own the machine; they can always stop the service or run `nwld --clear` |
 | Members of the admin groups | yes, for NattoWok Limiter | Default groups: `nattowok-limiter`, `sudo`, `wheel`, `admin` (Linux); the Administrators group (Windows) |
-| Other local users | no | Refused by default; read-only ("viewer") if the owner turns that on |
+| Other local users | no | Refused by default; read-only ("viewer"), or "member" (rules on their own traffic only), if the owner turns that on |
 | Web pages in the user's browser | no | Can send requests to `127.0.0.1` |
 | Devices on the local network | no | Can send packets, including DNS answers |
 | Programs being monitored and limited | no, but see [Limits](#limits-of-the-model) | Their names, paths, icons and `.desktop` files are untrusted input |
@@ -52,10 +52,24 @@ is:
 | Role | Who | Can |
 |------|-----|-----|
 | admin | root / SYSTEM, the daemon's own account, members of the admin groups, Windows Administrators | everything: rules, pause, settings, access control, close connections, import |
+| member | any other local user (Unix), **only if** `local_members` is on (`nwl access --members on`) | what a viewer can, plus add, change, move, confirm and remove blocks, limits and quotas that cover their own account's traffic (below) |
 | viewer | any other local user, **only if** `local_viewers` is on (`nwl access --viewers on`) | read status, apps, connections, history, rules; nothing that changes state |
 | (refused) | everyone else | gets a message naming the group to join |
 
-Changing who has access (`admin_groups`, `local_viewers`) signs out every other user's sessions.
+**Members** (B-4.2) manage limits on themselves, say a shared family or lab computer where each
+account may cap or block its own apps. The daemon decides what a member's rule is, whatever the
+client sent: its `uid` condition is the member's own (another uid is refused), it is marked as theirs
+(`owner`), and it can't be an allow rule. A member can change or remove only rules they own (an
+administrator can change any; the rule stays the member's), and own at most 20. Since such a rule
+allows nothing and only matches the member's own traffic, its place in the list can't weaken another
+rule: limits and quotas always apply, and a block decides only that account's traffic. On Linux the
+firewall rule carries `meta skuid`, and app rules for one account never move other accounts'
+processes (`members_manage_only_their_own_rules`, `apps_only_in_a_container_are_reported`). Members
+can't pause, change settings or access, import, answer prompts or close connections. Windows has no
+member role: its firewall rules can't be limited to one account.
+
+Changing who has access (`admin_groups`, `local_viewers`, `local_members`) signs out every other
+user's sessions.
 Sessions expire after 12 hours idle; at most 256 exist (the oldest is dropped).
 
 **Browser sign-in.** `nwl dashboard` (or "Open in browser" in the app) asks the login channel for a

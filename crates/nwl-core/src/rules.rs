@@ -58,6 +58,10 @@ pub struct Rule {
     /// confirmed. Set by the daemon only, never taken from clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconfirmed: Option<Unconfirmed>,
+    /// The account (uid) of the member who added it; `None` for an
+    /// administrator's. Set by the daemon only, never taken from clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<u32>,
 }
 
 /// How an unconfirmed change is undone.

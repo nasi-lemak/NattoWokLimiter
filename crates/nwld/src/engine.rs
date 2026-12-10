@@ -46,6 +46,8 @@ const IDENTITY_CHECK_SECS: i64 = 60;
 /// above any user rule's.
 const WAITING_RULE_BASE: RuleId = nwl_core::rules::RESERVED_RULE_IDS;
 const MAX_EVENTS: usize = 500;
+/// Most rules one member may own.
+pub const MAX_MEMBER_RULES: usize = 20;
 /// Apps held while waiting for an answer; past this, newer apps aren't
 /// held until some are answered (each waiting app is a firewall rule).
 const MAX_WAITING: usize = 500;
@@ -510,6 +512,7 @@ impl Engine {
             network: None,
             expires_at: None,
             unconfirmed: None,
+            owner: None,
         });
         self.effective.rules.splice(0..0, waiting);
     }
@@ -1175,6 +1178,44 @@ impl Engine {
         self.store.save(RULES, &self.rules.rules)
     }
 
+    /// What a member (`uid`) may do with a rule: add one (`id` `None`) or
+    /// change or remove their own. Returns the rule as it will be stored:
+    /// limited to their account's traffic and marked as theirs. Blocks,
+    /// limits and quotas only: they can't allow anything, so wherever they
+    /// sit in the list they can't weaken another rule (limits and quotas
+    /// always apply; a block only decides the member's own traffic).
+    pub fn member_rule(
+        &self,
+        uid: u32,
+        id: Option<RuleId>,
+        rule: Option<Rule>,
+    ) -> Result<Option<Rule>, String> {
+        match id {
+            Some(id) => match self.rules.get(id) {
+                Some(r) if r.owner == Some(uid) => {}
+                Some(_) => return Err("members can change only the rules they added".into()),
+                None => return Err(format!("no rule {id}")),
+            },
+            None => {
+                let owned = self.rules.rules.iter().filter(|r| r.owner == Some(uid)).count();
+                if owned >= MAX_MEMBER_RULES {
+                    return Err(format!("a member can have at most {MAX_MEMBER_RULES} rules"));
+                }
+            }
+        }
+        let Some(mut rule) = rule else { return Ok(None) };
+        if matches!(rule.action, Action::Allow) {
+            return Err("members can add blocks, limits and quotas, not allow rules".into());
+        }
+        match rule.matcher.uid {
+            None => rule.matcher.uid = Some(uid),
+            Some(u) if u == uid => {}
+            Some(_) => return Err("a member's rules can cover only their own account's traffic".into()),
+        }
+        rule.owner = Some(uid);
+        Ok(Some(rule))
+    }
+
     pub fn add_rule(&mut self, mut rule: Rule) -> Result<RuleId, RuleError> {
         rule.unconfirmed = None;
         // The same quota rule coming back (an undo) gets its usage back.
@@ -1198,6 +1239,8 @@ impl Engine {
 
     pub fn replace_rule(&mut self, id: RuleId, mut rule: Rule) -> Result<(), RuleError> {
         rule.unconfirmed = None;
+        // Whoever edits it, a member's rule stays theirs.
+        rule.owner = self.rules.get(id).and_then(|r| r.owner);
         let name = rule.name.clone();
         let old = self.rules.clone();
         self.rules.replace(id, rule)?;
@@ -2385,7 +2428,8 @@ mod tests {
         // A full list: programs that no longer exist make room...
         let mut e = Engine::new(temp_store("bounded-known"), 10).unwrap();
         e.ingest(Snapshot::default(), at(12));
-        let gone = (0..MAX_PROGRAMS).map(|i| AppId(format!("/nonexistent/old{i}")));
+        let gone_dir = std::env::temp_dir().join("nwl-no-such-dir");
+        let gone = (0..MAX_PROGRAMS).map(|i| AppId(gone_dir.join(format!("old{i}")).display().to_string()));
         e.known_apps = Arc::new(gone.collect());
         e.ingest(snap(1000, 0, 0), at(12));
         assert!(e.known_apps.contains(&AppId("/opt/steam/steam".into())));

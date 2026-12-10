@@ -161,6 +161,9 @@ fn required_role(method: &Method, path: &str) -> Role {
     // changes nothing) are allowed to every session.
     if safe || path == "/api/session" || path == "/api/simulate" {
         Role::Viewer
+    } else if path == "/api/rules" || path.starts_with("/api/rules/") {
+        // Members manage their own rules; each handler checks which.
+        Role::Member
     } else {
         Role::Admin
     }
@@ -188,7 +191,13 @@ async fn guard(State(s): State<AppState>, mut req: Request, next: Next) -> Respo
         return error(StatusCode::UNAUTHORIZED, SIGN_IN);
     };
     if session.role < required_role(req.method(), &path) {
-        return error(StatusCode::FORBIDDEN, "this account can watch but not change anything");
+        return error(
+            StatusCode::FORBIDDEN,
+            match session.role {
+                Role::Member => "this account can change only its own blocks, limits and quotas",
+                _ => "this account can watch but not change anything",
+            },
+        );
     }
     req.extensions_mut().insert(session);
     next.run(req).await
@@ -439,13 +448,45 @@ async fn capabilities(State(s): State<AppState>) -> Response {
     Json(s.engine().capabilities.clone()).into_response()
 }
 
-async fn add_rule(State(s): State<AppState>, Query(q): Query<AddQuery>, Json(rule): Json<Rule>) -> Response {
+/// For a member, whether they may do this with rule `id` (`None`: add one),
+/// and the rule as it will be stored (a refusal says why); for an administrator, the rule as sent
+/// (a new one owned by nobody).
+fn checked(
+    engine: &crate::engine::Engine,
+    caller: &auth::Session,
+    id: Option<nwl_core::rules::RuleId>,
+    rule: Option<Rule>,
+) -> Result<Option<Rule>, String> {
+    if caller.role >= Role::Admin {
+        return Ok(rule.map(|mut r| {
+            if id.is_none() {
+                r.owner = None;
+            }
+            r
+        }));
+    }
+    let Some(uid) = caller.uid else {
+        return Err("this account can watch but not change anything".into());
+    };
+    engine.member_rule(uid, id, rule)
+}
+
+async fn add_rule(
+    State(s): State<AppState>,
+    axum::Extension(caller): axum::Extension<auth::Session>,
+    Query(q): Query<AddQuery>,
+    Json(rule): Json<Rule>,
+) -> Response {
     let confirm = match confirm_window(q.confirm) {
         Ok(c) => c,
         Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
     };
     let result = {
         let mut engine = s.engine();
+        let rule = match checked(&engine, &caller, None, Some(rule)) {
+            Ok(rule) => rule.expect("a rule was given"),
+            Err(refused) => return error(StatusCode::FORBIDDEN, &refused),
+        };
         engine
             .add_rule(rule)
             .and_then(|id| match q.index {
@@ -469,6 +510,7 @@ async fn add_rule(State(s): State<AppState>, Query(q): Query<AddQuery>, Json(rul
 
 async fn replace_rule(
     State(s): State<AppState>,
+    axum::Extension(caller): axum::Extension<auth::Session>,
     Path(id): Path<u64>,
     Query(q): Query<ConfirmQuery>,
     Json(rule): Json<Rule>,
@@ -479,6 +521,10 @@ async fn replace_rule(
     };
     let result = {
         let mut engine = s.engine();
+        let rule = match checked(&engine, &caller, Some(id), Some(rule)) {
+            Ok(rule) => rule.expect("a rule was given"),
+            Err(refused) => return error(StatusCode::FORBIDDEN, &refused),
+        };
         let before = engine.rules.get(id).cloned();
         engine.replace_rule(id, rule).and_then(|()| match confirm {
             Some(secs) => engine.require_confirmation(id, secs, before),
@@ -494,16 +540,36 @@ async fn replace_rule(
     }
 }
 
-async fn confirm_rule(State(s): State<AppState>, Path(id): Path<u64>) -> Response {
-    let result = s.engine().confirm_rule(id);
+async fn confirm_rule(
+    State(s): State<AppState>,
+    axum::Extension(caller): axum::Extension<auth::Session>,
+    Path(id): Path<u64>,
+) -> Response {
+    let result = {
+        let mut engine = s.engine();
+        if let Err(refused) = checked(&engine, &caller, Some(id), None) {
+            return error(StatusCode::FORBIDDEN, &refused);
+        }
+        engine.confirm_rule(id)
+    };
     match result {
         Ok(_) => Json(s.engine().rules.get(id).cloned()).into_response(),
         Err(e) => rule_error(e),
     }
 }
 
-async fn remove_rule(State(s): State<AppState>, Path(id): Path<u64>) -> Response {
-    let result = s.engine().remove_rule(id);
+async fn remove_rule(
+    State(s): State<AppState>,
+    axum::Extension(caller): axum::Extension<auth::Session>,
+    Path(id): Path<u64>,
+) -> Response {
+    let result = {
+        let mut engine = s.engine();
+        if let Err(refused) = checked(&engine, &caller, Some(id), None) {
+            return error(StatusCode::FORBIDDEN, &refused);
+        }
+        engine.remove_rule(id)
+    };
     match result {
         Ok(rule) => {
             s.reapply();
@@ -541,8 +607,9 @@ async fn set_settings(
         return error(StatusCode::UNPROCESSABLE_ENTITY, "admin groups must be up to 32 plain group names");
     }
     let before = s.engine().settings();
-    let access_changed =
-        before.admin_groups != settings.admin_groups || before.local_viewers != settings.local_viewers;
+    let access_changed = before.admin_groups != settings.admin_groups
+        || before.local_viewers != settings.local_viewers
+        || before.local_members != settings.local_members;
     let result = s.engine().set_settings(settings);
     match result {
         Ok(()) => {
@@ -693,8 +760,19 @@ struct MoveBody {
     index: usize,
 }
 
-async fn move_rule(State(s): State<AppState>, Path(id): Path<u64>, Json(body): Json<MoveBody>) -> Response {
-    let result = s.engine().move_rule(id, body.index);
+async fn move_rule(
+    State(s): State<AppState>,
+    axum::Extension(caller): axum::Extension<auth::Session>,
+    Path(id): Path<u64>,
+    Json(body): Json<MoveBody>,
+) -> Response {
+    let result = {
+        let mut engine = s.engine();
+        if let Err(refused) = checked(&engine, &caller, Some(id), None) {
+            return error(StatusCode::FORBIDDEN, &refused);
+        }
+        engine.move_rule(id, body.index)
+    };
     match result {
         Ok(()) => {
             s.reapply();
@@ -855,9 +933,10 @@ mod tests {
             shutdown: tokio::sync::watch::channel(false).1,
             sessions: Arc::new(Sessions::default()),
         };
-        let admin = state.sessions.issue(Role::Admin, "test");
+        let admin = state.sessions.issue(Role::Admin, "test", None);
         TOKEN.with(|t| *t.borrow_mut() = admin);
-        VIEWER.with(|t| *t.borrow_mut() = state.sessions.issue(Role::Viewer, "viewer"));
+        VIEWER.with(|t| *t.borrow_mut() = state.sessions.issue(Role::Viewer, "viewer", None));
+        MEMBER.with(|t| *t.borrow_mut() = state.sessions.issue(Role::Member, "ann", Some(1000)));
         (router(state), EngineEnd { rx, queued })
     }
 
@@ -865,6 +944,7 @@ mod tests {
         /// The admin and viewer tokens of the last `app()` on this thread.
         static TOKEN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
         static VIEWER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+        static MEMBER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     }
 
     async fn call(
@@ -1194,12 +1274,80 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "signed out");
     }
 
+    /// Members add blocks, limits and quotas on their own traffic, and
+    /// change only those.
+    #[tokio::test]
+    async fn members_manage_only_their_own_rules() {
+        let (app, _) = app();
+        let admin = TOKEN.with(|t| t.borrow().clone());
+        let member = MEMBER.with(|t| t.borrow().clone());
+        let sign_in = |token: &String| TOKEN.with(|t| *t.borrow_mut() = token.clone());
+        let post = |body: &'static str| {
+            let app = app.clone();
+            async move { call(&app, "POST", "/api/rules?index=0", "localhost", true, body).await }
+        };
+        let (st, theirs) = post(r#"{"name":"cap","action":{"type":"limit","download":"1MB/s"}}"#).await;
+        assert_eq!(st, StatusCode::CREATED);
+        let theirs = theirs["id"].as_u64().unwrap();
+
+        sign_in(&member);
+        let (st, mine) =
+            post(r#"{"name":"no steam","match":{"app":"steam"},"action":{"type":"block"}}"#).await;
+        assert_eq!(st, StatusCode::CREATED, "{mine}");
+        assert_eq!((mine["owner"].as_u64(), mine["match"]["uid"].as_u64()), (Some(1000), Some(1000)));
+        let id = mine["id"].as_u64().unwrap();
+        for refused in [
+            r#"{"action":{"type":"allow"}}"#,
+            r#"{"match":{"uid":0},"action":{"type":"block"}}"#,
+            r#"{"match":{"uid":0},"action":{"type":"limit","upload":"1KB/s"}}"#,
+        ] {
+            assert_eq!(post(refused).await.0, StatusCode::FORBIDDEN, "{refused}");
+        }
+        let block = r#"{"action":{"type":"block"}}"#;
+        for (method, uri, body) in [
+            ("PUT", format!("/api/rules/{theirs}"), block),
+            ("DELETE", format!("/api/rules/{theirs}"), ""),
+            ("POST", format!("/api/rules/{theirs}/move"), r#"{"index":0}"#),
+            ("POST", format!("/api/rules/{theirs}/confirm"), ""),
+            ("PUT", format!("/api/rules/{id}"), r#"{"match":{"uid":0},"action":{"type":"block"}}"#),
+            ("PUT", "/api/settings".into(), "{}"),
+            ("POST", "/api/pause".into(), r#"{"paused":true}"#),
+            ("POST", "/api/import".into(), "{}"),
+            ("POST", "/api/connections/close".into(), "{}"),
+        ] {
+            let (st, _) = call(&app, method, &uri, "localhost", true, body).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "member {method} {uri}");
+        }
+        let limit = r#"{"name":"slow","action":{"type":"limit","download":"2MB/s"}}"#;
+        let (st, changed) = call(&app, "PUT", &format!("/api/rules/{id}"), "localhost", true, limit).await;
+        assert_eq!(st, StatusCode::OK, "{changed}");
+        assert_eq!((changed["owner"].as_u64(), changed["match"]["uid"].as_u64()), (Some(1000), Some(1000)));
+        let (st, _) =
+            call(&app, "POST", &format!("/api/rules/{id}/move"), "localhost", true, r#"{"index":1}"#).await;
+        assert_eq!(st, StatusCode::OK);
+        for _ in 1..crate::engine::MAX_MEMBER_RULES {
+            assert_eq!(post(block).await.0, StatusCode::CREATED);
+        }
+        assert_eq!(post(block).await.0, StatusCode::FORBIDDEN, "at most MAX_MEMBER_RULES each");
+
+        // An administrator may change it; it stays the member's.
+        sign_in(&admin);
+        let (st, edited) = call(&app, "PUT", &format!("/api/rules/{id}"), "localhost", true, block).await;
+        assert_eq!((st, edited["owner"].as_u64()), (StatusCode::OK, Some(1000)));
+        // An administrator's new rule is never a member's, whatever it says.
+        let (_, forged) = post(r#"{"owner":1000,"action":{"type":"block"}}"#).await;
+        assert!(forged["owner"].is_null(), "{forged}");
+        sign_in(&member);
+        let (st, _) = call(&app, "DELETE", &format!("/api/rules/{id}"), "localhost", true, "").await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn browser_login_and_cross_site() {
         let sessions = Arc::new(Sessions::default());
         let (app, _) = app();
         // A code from another Sessions instance is unknown here.
-        let bad = sessions.issue_code(Role::Admin, "x");
+        let bad = sessions.issue_code(Role::Admin, "x", None);
         let resp = raw(&app, "GET", &format!("/login?code={bad}"), &[]).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         assert!(resp.headers().get(header::SET_COOKIE).is_none());
@@ -1235,7 +1383,7 @@ mod tests {
             shutdown: tokio::sync::watch::channel(false).1,
             sessions: Arc::new(Sessions::default()),
         };
-        let code = state.sessions.issue_code(Role::Viewer, "ann");
+        let code = state.sessions.issue_code(Role::Viewer, "ann", None);
         let app = router(state);
         let resp = raw(&app, "GET", &format!("/login?code={code}"), &[]).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);

@@ -183,6 +183,8 @@ impl CgroupManager {
                     scoped
                         .iter()
                         .filter(|r| r.matcher.app.as_ref().is_some_and(|a| a.matches_process(p)))
+                        // A rule for one account leaves other accounts' processes alone.
+                        .filter(|r| r.matcher.uid.is_none_or(|u| p.uid == Some(u)))
                         .map(|r| r.id)
                         .collect()
                 })
@@ -478,6 +480,24 @@ mod tests {
         let reported: Vec<RuleId> =
             gaps.iter().filter(|g| g.reason.contains("another network namespace")).map(|g| g.rule).collect();
         assert_eq!(reported, [2], "only the app with no process on this computer's network: {gaps:?}");
+
+        // A rule limited to one account covers only that account's processes.
+        let me =
+            fs::metadata(m.proc_root.join("100")).map(|d| std::os::unix::fs::MetadataExt::uid(&d)).unwrap();
+        let rules = RuleSet::new(
+            [(8, me), (9, me.wrapping_add(1))]
+                .iter()
+                .map(|(id, uid)| {
+                    serde_json::from_str(&format!(
+                        r#"{{"id":{id},"match":{{"app":"/usr/bin/web","uid":{uid}}},"action":{{"type":"block"}}}}"#
+                    ))
+                    .unwrap()
+                })
+                .collect(),
+        )
+        .unwrap();
+        let placed = m.sync(&rules, &mut warnings, &mut gaps);
+        assert!(placed.contains_key(&8) && !placed.contains_key(&9), "{placed:?}");
         let _ = fs::remove_dir_all(&root);
     }
 

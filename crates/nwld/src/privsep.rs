@@ -606,6 +606,7 @@ mod tests {
             network: None,
             expires_at: None,
             unconfirmed: None,
+            owner: None,
         };
         let valid = vec![
             frame(&Request::Close { key: key() }),
@@ -668,6 +669,7 @@ mod tests {
             network: None,
             expires_at: None,
             unconfirmed: None,
+            owner: None,
         };
         let rules = RuleSet::new(vec![rule]).unwrap();
         let policy =

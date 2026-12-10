@@ -391,6 +391,10 @@ enum Cmd {
         /// Let every local account watch (read-only).
         #[arg(long, value_enum)]
         viewers: Option<OnOff>,
+        /// Let every local account watch and add blocks, limits and quotas
+        /// on its own traffic only (Unix).
+        #[arg(long, value_enum)]
+        members: Option<OnOff>,
         /// Groups whose members may change rules (Unix), comma-separated.
         #[arg(long, value_delimiter = ',')]
         admin_groups: Option<Vec<String>>,
@@ -1275,11 +1279,14 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 );
             }
         }
-        Cmd::Access { viewers, admin_groups } => {
+        Cmd::Access { viewers, members, admin_groups } => {
             let mut settings = c.get("/api/settings")?;
-            if viewers.is_some() || admin_groups.is_some() {
+            if viewers.is_some() || members.is_some() || admin_groups.is_some() {
                 if let Some(v) = viewers {
                     settings["local_viewers"] = json!(matches!(v, OnOff::On));
+                }
+                if let Some(v) = members {
+                    settings["local_members"] = json!(matches!(v, OnOff::On));
                 }
                 if let Some(g) = admin_groups {
                     settings["admin_groups"] = json!(g);
@@ -1297,9 +1304,16 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     .collect();
                 println!("may change rules: root, administrators and members of: {}", groups.join(", "));
                 let viewers = settings["local_viewers"] == true;
+                let members = settings["local_members"] == true && cfg!(unix);
                 println!(
                     "other local accounts: {}",
-                    if viewers { "may watch (read-only)" } else { "no access" }
+                    if members {
+                        "may watch, and block, limit or set quotas on their own traffic"
+                    } else if viewers {
+                        "may watch (read-only)"
+                    } else {
+                        "no access"
+                    }
                 );
             }
         }

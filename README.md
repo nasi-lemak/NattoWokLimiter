@@ -302,7 +302,8 @@ The API listens on loopback only and needs a session for everything but `/api/he
 one from a channel where the operating system says who they are (a Unix socket with peer
 credentials, or a Windows named pipe); root, Administrators and members of the `nattowok-limiter`
 group (or `sudo`/`wheel`/`admin`) are admins, other users are refused unless read-only access is
-turned on (`nwl access --viewers on`). The browser signs in with a one-time code (`nwl dashboard`).
+turned on (`nwl access --viewers on`), or, on Linux, access to blocks, limits and quotas on their own
+traffic only (`nwl access --members on`). The browser signs in with a one-time code (`nwl dashboard`).
 Host checks, Fetch-Metadata, a CSRF header and a strict CSP protect against web pages. On Linux the
 API, dashboard and rule engine run as the unprivileged `nwld` account; only a small helper that
 installs rules and reads traffic counters keeps root. Details:

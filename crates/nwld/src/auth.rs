@@ -11,8 +11,9 @@
 //!
 //! Roles: root/SYSTEM, the daemon's own account, and members of the
 //! configured admin groups (Unix) or of Administrators (Windows) get
-//! [`Role::Admin`]. Other local accounts get [`Role::Viewer`] only when
-//! `local_viewers` is on, and nothing otherwise.
+//! [`Role::Admin`]. Other local accounts get [`Role::Member`] when
+//! `local_members` is on (Unix), else [`Role::Viewer`] when `local_viewers`
+//! is on, and nothing otherwise.
 //!
 //! The `session` endpoint returns a bearer token; the `login` endpoint a
 //! one-time code that `/login?code=...` exchanges for an `HttpOnly`,
@@ -40,6 +41,8 @@ pub const COOKIE: &str = "nwl_session";
 pub struct Session {
     pub role: Role,
     pub user: String,
+    /// The account's uid (Unix): whose traffic a member's rules may cover.
+    pub uid: Option<u32>,
     last_used: Instant,
 }
 
@@ -67,7 +70,7 @@ impl Sessions {
     }
 
     /// A new bearer token.
-    pub fn issue(&self, role: Role, user: &str) -> String {
+    pub fn issue(&self, role: Role, user: &str, uid: Option<u32>) -> String {
         let now = Instant::now();
         let mut inner = self.lock();
         inner.sessions.retain(|_, s| now.duration_since(s.last_used) < IDLE);
@@ -80,12 +83,12 @@ impl Sessions {
             };
         }
         let token = secret();
-        inner.sessions.insert(token.clone(), Session { role, user: user.to_string(), last_used: now });
+        inner.sessions.insert(token.clone(), Session { role, user: user.to_string(), uid, last_used: now });
         token
     }
 
     /// A one-time browser login code.
-    pub fn issue_code(&self, role: Role, user: &str) -> String {
+    pub fn issue_code(&self, role: Role, user: &str, uid: Option<u32>) -> String {
         let now = Instant::now();
         let mut inner = self.lock();
         inner.codes.retain(|_, (_, at)| now.duration_since(*at) < CODE_TTL);
@@ -93,7 +96,7 @@ impl Sessions {
             inner.codes.clear();
         }
         let code = secret();
-        let session = Session { role, user: user.to_string(), last_used: now };
+        let session = Session { role, user: user.to_string(), uid, last_used: now };
         inner.codes.insert(code.clone(), (session, now));
         code
     }
@@ -105,7 +108,7 @@ impl Sessions {
         if at.elapsed() >= CODE_TTL {
             return None;
         }
-        Some(self.issue(session.role, &session.user))
+        Some(self.issue(session.role, &session.user, session.uid))
     }
 
     /// The live session for a token.
@@ -135,6 +138,8 @@ impl Sessions {
 #[derive(Debug, Clone, Default)]
 pub struct Identity {
     pub user: String,
+    /// The account's uid (Unix).
+    pub uid: Option<u32>,
     /// Group names (Unix).
     pub groups: Vec<String>,
     /// root, SYSTEM, or the account nwld itself runs as.
@@ -147,6 +152,9 @@ pub struct Identity {
 pub fn role_for(id: &Identity, settings: &DaemonSettings) -> Result<Role, String> {
     if id.owner || id.windows_admin || id.groups.iter().any(|g| settings.admin_groups.contains(g)) {
         return Ok(Role::Admin);
+    }
+    if settings.local_members && id.uid.is_some() {
+        return Ok(Role::Member);
     }
     if settings.local_viewers {
         return Ok(Role::Viewer);
@@ -172,8 +180,8 @@ pub fn reply(sessions: &Sessions, kind: Kind, id: &Identity, settings: &DaemonSe
     let line = match role_for(id, settings) {
         Ok(role) => {
             let secret = match kind {
-                Kind::Session => sessions.issue(role, &id.user),
-                Kind::Login => sessions.issue_code(role, &id.user),
+                Kind::Session => sessions.issue(role, &id.user, id.uid),
+                Kind::Login => sessions.issue_code(role, &id.user, id.uid),
             };
             tracing::info!("{} for {} ({role:?})", kind.name(), id.user);
             serde_json::to_string(&Grant { secret, role, user: id.user.clone() })
@@ -288,7 +296,7 @@ mod unix {
         // SAFETY: geteuid has no preconditions.
         let me = unsafe { libc::geteuid() };
         let (user, groups) = account(uid).unwrap_or_else(|| (format!("uid {uid}"), Vec::new()));
-        Identity { user, groups, owner: uid == 0 || uid == me, windows_admin: false }
+        Identity { user, uid: Some(uid), groups, owner: uid == 0 || uid == me, windows_admin: false }
     }
 
     /// The account name and group names of `uid`.
@@ -536,7 +544,7 @@ mod windows {
                 unsafe { std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize) };
             list.iter().any(|g| unsafe { EqualSid(g.Sid, admins.as_mut_ptr().cast()) } != 0)
         });
-        Some(Identity { user, groups: Vec::new(), owner, windows_admin })
+        Some(Identity { user, uid: None, groups: Vec::new(), owner, windows_admin })
     }
 }
 
@@ -566,6 +574,16 @@ mod tests {
         assert_eq!(role_for(&owner, &settings), Ok(Role::Admin));
         let viewers = DaemonSettings { local_viewers: true, ..DaemonSettings::default() };
         assert_eq!(role_for(&id(&["users"]), &viewers), Ok(Role::Viewer));
+        // Members need a uid (Unix accounts), and members' sessions remember it.
+        let members = DaemonSettings { local_members: true, ..viewers };
+        assert_eq!(role_for(&id(&["users"]), &members), Ok(Role::Viewer), "no uid: watch only");
+        let ann = Identity { uid: Some(1000), ..id(&["users"]) };
+        assert_eq!(role_for(&ann, &members), Ok(Role::Member));
+        assert_eq!(role_for(&Identity { uid: Some(1000), ..id(&["sudo"]) }, &members), Ok(Role::Admin));
+        let s = Sessions::default();
+        let c = s.issue_code(Role::Member, "ann", Some(1000));
+        let t = s.redeem(&c).unwrap();
+        assert_eq!(s.check(&t).map(|s| (s.role, s.uid)), Some((Role::Member, Some(1000))));
         let custom = DaemonSettings { admin_groups: vec!["netadmin".into()], ..DaemonSettings::default() };
         assert!(role_for(&id(&["sudo"]), &custom).is_err());
     }
@@ -573,19 +591,19 @@ mod tests {
     #[test]
     fn sessions_and_codes() {
         let s = Sessions::default();
-        let t = s.issue(Role::Viewer, "ann");
+        let t = s.issue(Role::Viewer, "ann", None);
         assert_eq!(t.len(), 64);
         assert_eq!(s.check(&t).unwrap().role, Role::Viewer);
         assert!(s.check("nope").is_none());
         s.revoke(&t);
         assert!(s.check(&t).is_none());
-        let c = s.issue_code(Role::Admin, "ann");
+        let c = s.issue_code(Role::Admin, "ann", None);
         assert!(s.check(&c).is_none());
         let t2 = s.redeem(&c).unwrap();
         assert_eq!(s.check(&t2).unwrap().user, "ann");
         assert!(s.redeem(&c).is_none());
         for _ in 0..(MAX_SESSIONS + 10) {
-            s.issue(Role::Viewer, "x");
+            s.issue(Role::Viewer, "x", None);
         }
         assert!(s.lock().sessions.len() <= MAX_SESSIONS);
     }

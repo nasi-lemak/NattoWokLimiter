@@ -314,6 +314,11 @@ pub struct DaemonSettings {
     /// apps connect to is private.
     #[serde(default)]
     pub local_viewers: bool,
+    /// Let every other local account watch and manage blocks, limits and
+    /// quotas on its own traffic ([`Role::Member`]). Unix only: Windows
+    /// rules can't be limited to one account.
+    #[serde(default)]
+    pub local_members: bool,
 }
 
 impl Default for DaemonSettings {
@@ -323,6 +328,7 @@ impl Default for DaemonSettings {
             ask_system_services: false,
             admin_groups: default_admin_groups(),
             local_viewers: false,
+            local_members: false,
         }
     }
 }
@@ -339,6 +345,10 @@ pub fn default_admin_groups() -> Vec<String> {
 pub enum Role {
     /// Read the overview, apps, connections, history and rules.
     Viewer,
+    /// A viewer who may also add, change and remove blocks, limits and
+    /// quotas on their own account's traffic (rules they own; Unix only).
+    /// Such a rule can't allow anything, so it can't weaken anyone else's.
+    Member,
     /// Everything, including changing rules and settings.
     Admin,
 }

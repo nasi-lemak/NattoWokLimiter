@@ -62,9 +62,14 @@ multi-user run) · Limits: Windows viewer role not yet exercised on a real multi
 Evidence: overhaul §4.1 · Components: auth, API · Depends on: B-4.1 ·
 Acceptance: read-only role; admin role; access settings changeable by admins only; changing them
 signs others out ·
-Status: partial: viewer and admin exist; "normal user policy management" (a user managing rules
-for their own apps only) and a separate service-management role are not implemented ·
-Verified: unit · Limits: an admin can change everything.
+Status: partial: viewer, member and admin. Members (`local_members`, `nwl access --members on`,
+Unix) add, change and remove blocks, limits and quotas on their own uid's traffic: the daemon sets
+the uid condition and owner, refuses allow rules and other accounts' rules, and caps them at 20 each;
+app rules for one uid leave other accounts' processes alone. A separate service-management role is
+not implemented, nor a GUI switch for `local_members` (CLI only); the GUI shows the server's refusal
+when a member edits a rule that isn't theirs · Verified: unit (`roles`,
+`members_manage_only_their_own_rules`, cgroup placement by uid) · Limits: an admin can change
+everything; no member role on Windows.
 
 **B-4.3 Protect connection history** · P0 · Evidence: A-02, A-37, A-06 ·
 Acceptance: history readable only by authorized roles over the API and only by root on disk ·

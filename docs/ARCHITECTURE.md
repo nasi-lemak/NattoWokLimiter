@@ -91,7 +91,8 @@ rule, which the API, CLI and app show (see the capability matrix).
 
 See [SECURITY-MODEL.md](SECURITY-MODEL.md#authentication-and-roles). In short: clients get a
 session token from a channel where the OS identifies them (Unix socket peer credentials, named
-pipe client token); the browser gets a one-time code and a cookie. Roles are viewer and admin.
+pipe client token); the browser gets a one-time code and a cookie. Roles are viewer, member (blocks, limits and quotas on the caller's own uid, owned and
+checked by the daemon; Unix) and admin.
 
 ## Persistence
 
