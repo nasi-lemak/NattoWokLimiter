@@ -646,6 +646,18 @@ impl Engine {
         let system = self.accountant.system();
         let system_delta = [system.total_up - system_before.0, system.total_down - system_before.1];
         let mut app_deltas: HashMap<AppId, [u64; 2]> = HashMap::new();
+        let quota_periods: Vec<(RuleId, Period)> = self
+            .rules
+            .enabled()
+            .filter_map(|r| match r.action {
+                Action::Quota { period, .. } => Some((r.id, period)),
+                _ => None,
+            })
+            .collect();
+        for (id, period) in quota_periods {
+            let key = self.key_for(period);
+            self.quotas.begin(id, &key, now.timestamp());
+        }
 
         let conns: HashMap<&ConnKey, &Connection> = snap.connections.iter().map(|c| (&c.key, c)).collect();
         self.conn_rates.clear();
@@ -1372,7 +1384,15 @@ impl Engine {
 
     pub fn quota_status(&self) -> Vec<QuotaStatus> {
         let keys = &self.period_keys;
-        self.quotas.status(&self.rules, |p| keys.get(period_name(p)).cloned().unwrap_or_default())
+        let now = chrono::Local::now();
+        let mut status =
+            self.quotas.status(&self.rules, |p| keys.get(period_name(p)).cloned().unwrap_or_default());
+        for q in &mut status {
+            let bounds = nwl_core::quota::period_bounds(q.period, &now);
+            q.forecast =
+                nwl_core::quota::forecast(q.used, q.limit, bounds, q.counting_since, now.timestamp());
+        }
+        status
     }
 
     pub fn events_since(&self, after: u64) -> Vec<Event> {

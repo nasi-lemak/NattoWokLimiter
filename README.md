@@ -163,6 +163,7 @@ nwl pause | resume               stop / restart all blocking and limiting
 nwl network [metered|unmetered|auto]
                                  the current network; mark it metered or not (remembered)
 nwl usage [--days N]             data used per app
+nwl quotas                       data quotas: used, cap, and when they run out at this pace
 nwl history [--range R] [--app PATH] [--csv]
                                  traffic over hour|day|week|month|quarter, as a chart or CSV
 nwl remotes [--app PATH] [-n N]  remote hosts by traffic, per app or overall

@@ -191,7 +191,9 @@ shaping (EDT/`fq` or HTB+IFB), no changes to unrelated qdiscs, TCP and UDP bench
 Status: partial: uploads are queued (tc HTB, one class per limit rule, classified by nftables
 `meta priority`), only on interfaces still on the kernel's default queueing; others keep policing
 and say so. Removed on clear, at start after a crash and by `ExecStopPost`. Open: download
-shaping (IFB), and limits below the HTB timer's resolution · Limits: ingress shaping only slows
+shaping (IFB; classifying downloads by app needs the connmark or ctinfo tc action, or eBPF
+conntrack lookups, before the socket is known: the kernels here lack both actions), and limits
+below the HTB timer's resolution · Limits: ingress shaping only slows
 senders · Verified: kernel harness in its own network namespace (TCP 1.00–1.04 MB/s and UDP
 0.97 MB/s for 1 MB/s, no send errors; someone else's qdisc untouched; nothing left after
 clear); packages CI checks the tree appears under the hardened unit and goes with the package.
@@ -331,7 +333,14 @@ bandwidth, ask, switch profile; thresholds not configurable.
 **B-14.3 Rollover robustness** · P0 · Evidence: A-41 · Acceptance: DST, time zone, restart,
 interrupted save tested · Status: partial (period keys tested, including clock steps back;
 crash-safe saves done; DST and time-zone changes not tested).
-**B-14.4 Forecasts** · P2 · Status: not started.
+**B-14.4 Forecasts** · P2 · Status: done for quotas: each quota reports when it starts over,
+its use by the end of the period at the pace so far, and when it runs out if sooner
+(`/api/quotas`, `nwl quotas`, the rules list). The pace counts only the time the quota was
+actually counted (a new rule, a mid-month install), and nothing is projected in the first hour
+or twentieth of the period · Limits: a straight-line pace, no weekday pattern; midnight skipped
+by a DST change is handled but not tested against a real zone database · Verified: unit
+(`periods_and_forecasts`: month and year ends, leap February, ISO weeks, counting started
+mid-period), CLI against the demo daemon.
 
 ## 15. DNS and destinations
 

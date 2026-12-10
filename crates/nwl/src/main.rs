@@ -219,6 +219,8 @@ enum Cmd {
         #[arg(short, long)]
         all: bool,
     },
+    /// Data quotas: use so far, and where each is heading at this pace.
+    Quotas,
     /// List rules in evaluation order.
     Rules,
     /// Block an application (name, path or glob).
@@ -811,6 +813,52 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 &rows,
                 &[1, 8, 9, 10],
             );
+        }
+        Cmd::Quotas if cli.json => raw("/api/quotas")?,
+        Cmd::Quotas => {
+            let quotas = c.get("/api/quotas")?;
+            let rules = c.get("/api/rules")?;
+            let name = |id: &Value| {
+                rules.as_array().into_iter().flatten().find(|r| r["id"] == *id).map_or(String::new(), |r| {
+                    clean(r["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&describe_rule(r)))
+                })
+            };
+            let when = |t: &Value| {
+                t.as_i64()
+                    .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+                    .map(|t| t.with_timezone(&chrono::Local).format("%a %d %b %H:%M").to_string())
+                    .unwrap_or_default()
+            };
+            let rows: Vec<Vec<String>> = quotas
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|q| {
+                    let bytes = |v: &Value| format_bytes(v.as_u64().unwrap_or(0));
+                    let outlook = if q["exhausted"] == true {
+                        format!("used up; starts over {}", when(&q["resets_at"]))
+                    } else if !q["runs_out_at"].is_null() {
+                        format!("runs out {} at this pace", when(&q["runs_out_at"]))
+                    } else if !q["projected"].is_null() {
+                        format!("on pace for {}", bytes(&q["projected"]))
+                    } else {
+                        "too early to tell".into()
+                    };
+                    vec![
+                        format!("#{}", q["rule"]),
+                        name(&q["rule"]),
+                        bytes(&q["used"]),
+                        bytes(&q["limit"]),
+                        q["period"].as_str().unwrap_or("").to_string(),
+                        outlook,
+                    ]
+                })
+                .collect();
+            if rows.is_empty() {
+                println!("no quotas");
+            } else {
+                table(&["RULE", "NAME", "USED", "CAP", "PER", "OUTLOOK"], &rows, &[2, 3]);
+            }
         }
         Cmd::Rules if cli.json => raw("/api/rules")?,
         Cmd::Rules => {

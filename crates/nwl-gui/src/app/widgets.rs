@@ -161,6 +161,25 @@ pub(super) fn quota_text(q: &nwl_core::quota::QuotaStatus) -> String {
     }
 }
 
+/// Where the quota is heading: "on pace for 30 GB", "runs out Tue 14:00".
+pub(super) fn quota_forecast(q: &nwl_core::quota::QuotaStatus) -> Option<String> {
+    let local = |t: i64, fmt: &str| {
+        chrono::DateTime::from_timestamp(t, 0)
+            .map(|t| t.with_timezone(&chrono::Local).format(fmt).to_string())
+    };
+    if q.exhausted {
+        return q
+            .forecast
+            .resets_at
+            .and_then(|t| local(t, "%a %d %b %H:%M"))
+            .map(|t| format!("starts over {t}"));
+    }
+    if let Some(t) = q.forecast.runs_out_at.and_then(|t| local(t, "%a %d %b %H:%M")) {
+        return Some(format!("at this pace, runs out {t}"));
+    }
+    q.forecast.projected.map(|p| format!("on pace for {}", format_bytes(p)))
+}
+
 /// An app's icon, name and path; `tag` adds a colored note after the name,
 /// with a small progress bar when it has a fraction (quotas).
 pub(super) fn app_cell(

@@ -396,6 +396,9 @@ impl NwlApp {
                                     let color = quota_color(q);
                                     quota_bar(ui, 220.0, frac, color);
                                     ui.label(RichText::new(quota_text(q)).small().color(color));
+                                    if let Some(f) = quota_forecast(q) {
+                                        ui.weak(RichText::new(format!("· {f}")).small());
+                                    }
                                 });
                             }
                         });
