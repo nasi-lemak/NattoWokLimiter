@@ -112,7 +112,14 @@ impl NwlApp {
 }
 
 /// The connections table; returns what was chosen from a row's menu.
-pub(super) fn conn_table(ui: &mut Ui, id: &str, conns: &[ConnView], with_app: bool) -> Option<ConnAction> {
+/// Closing and blocking are offered to an administrator (`admin`) only.
+pub(super) fn conn_table(
+    ui: &mut Ui,
+    id: &str,
+    conns: &[ConnView],
+    with_app: bool,
+    admin: bool,
+) -> Option<ConnAction> {
     let mut action = None;
     let mut t = TableBuilder::new(ui)
         .id_salt(id)
@@ -221,18 +228,18 @@ pub(super) fn conn_table(ui: &mut Ui, id: &str, conns: &[ConnView], with_app: bo
                             ui.menu_button("⋯", |ui| {
                                 ui.label(RichText::new(&host).strong());
                                 ui.separator();
-                                if ui.button("Close this connection").clicked() {
+                                if admin && ui.button("Close this connection").clicked() {
                                     action = Some(ConnAction::Close(c.clone()));
                                     ui.close();
                                 }
-                                if c.app.is_some() {
+                                if admin && c.app.is_some() {
                                     let app = c.name.as_deref().unwrap_or("this app");
                                     if ui.button(format!("Block {host} for {app}")).clicked() {
                                         action = Some(ConnAction::BlockHost(c.clone(), true));
                                         ui.close();
                                     }
                                 }
-                                if ui.button(format!("Block {host} for all apps")).clicked() {
+                                if admin && ui.button(format!("Block {host} for all apps")).clicked() {
                                     action = Some(ConnAction::BlockHost(c.clone(), false));
                                     ui.close();
                                 }
@@ -283,6 +290,7 @@ impl NwlApp {
             .take(1000)
             .cloned()
             .collect();
+        let admin = d.is_admin();
         drop(d);
         if self.freeze_conns {
             let pos =
@@ -295,7 +303,7 @@ impl NwlApp {
             ui.vertical_centered(|ui| ui.weak("No connections."));
             return;
         }
-        let table = ui.scope(|ui| conn_table(ui, "conns", &conns, true));
+        let table = ui.scope(|ui| conn_table(ui, "conns", &conns, true, admin));
         self.freeze_conns = ui.rect_contains_pointer(table.response.rect) || ui.ctx().any_popup_open();
         if let Some(action) = table.inner {
             self.conn_action(action);

@@ -271,8 +271,13 @@ impl ImportDialog {
 
 impl NwlApp {
     pub(super) fn rules_tab(&mut self, ui: &mut Ui) {
-        // Asking about new apps: a daemon setting.
-        let settings = lock(&self.data).settings.clone();
+        let (admin, may_add, unix_accounts) = {
+            let d = lock(&self.data);
+            (d.is_admin(), d.may_add_rules(), d.session.as_ref().is_some_and(|s| s.uid.is_some()))
+        };
+        // Asking about new apps, and who else may use the dashboard: daemon
+        // settings, an administrator's.
+        let settings = lock(&self.data).settings.clone().filter(|_| admin);
         if let Some(mut s) = settings {
             let before = s.ask_new_apps;
             ui.checkbox(&mut s.ask_new_apps, RichText::new("Ask before new apps use the network").strong())
@@ -305,6 +310,31 @@ impl NwlApp {
                 };
                 self.act("PUT", "/api/settings", serde_json::to_value(&s).ok(), done);
             }
+            let (viewers, members) = (s.local_viewers, s.local_members);
+            ui.horizontal(|ui| {
+                ui.label("Other accounts on this computer may");
+                ui.checkbox(&mut s.local_viewers, "watch").on_hover_text(
+                    "See apps, connections, traffic and rules, without changing anything. \
+                     What apps connect to is private: off unless you turn it on.",
+                );
+                // Per-account rules need accounts the firewall can tell apart
+                // (Unix: the session has a uid).
+                if unix_accounts {
+                    ui.checkbox(&mut s.local_members, "manage their own traffic").on_hover_text(
+                        "Watch, and add or change blocks, limits and quotas that cover only their own \
+                         account's traffic (at most 20 rules each). They can't allow anything or change \
+                         your rules.",
+                    );
+                }
+            });
+            if (s.local_viewers, s.local_members) != (viewers, members) {
+                let done = match (s.local_viewers, s.local_members) {
+                    (_, true) => "Other accounts can manage their own traffic",
+                    (true, false) => "Other accounts can watch",
+                    (false, false) => "Only administrators can use the dashboard",
+                };
+                self.act("PUT", "/api/settings", serde_json::to_value(&s).ok(), done);
+            }
             ui.add_space(4.0);
         }
         let mut export = false;
@@ -312,19 +342,23 @@ impl NwlApp {
             ui.weak("Access rules: first match wins. Limits and quotas always apply.");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if self.form.open { "Close form" } else { "New rule" };
-                if ui
-                    .add(egui::Button::new(RichText::new(label).color(col_on_accent())).fill(col_accent()))
-                    .clicked()
+                if may_add
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new(label).color(col_on_accent())).fill(col_accent()),
+                        )
+                        .clicked()
                 {
                     self.form = RuleForm { open: !self.form.open, ..RuleForm::default() };
                 }
                 if ui.button("Test…").on_hover_text("See which rule decides for a connection").clicked() {
                     self.tester = Some(check::Tester::default());
                 }
-                if ui.button("Presets…").on_hover_text("Ready-made rule sets").clicked() {
+                if admin && ui.button("Presets…").on_hover_text("Ready-made rule sets").clicked() {
                     self.show_presets = !self.show_presets;
                 }
-                if ui.button("Import…").on_hover_text("Restore rules from a backup file").clicked() {
+                if admin && ui.button("Import…").on_hover_text("Restore rules from a backup file").clicked()
+                {
                     self.import = Some(ImportDialog::default());
                 }
                 if ui.button("Export").on_hover_text("Save all rules and network choices to a file").clicked()
@@ -344,6 +378,8 @@ impl NwlApp {
         let rules = d.rules.clone();
         let quotas = d.overview.as_ref().map(|o| o.quotas.clone()).unwrap_or_default();
         let gaps = d.status.as_ref().map(|s| s.enforcement.gaps.clone()).unwrap_or_default();
+        let mine: Vec<bool> = rules.iter().map(|r| d.may_change(r)).collect();
+        let member = d.role() == nwl_core::api::Role::Member;
         drop(d);
         if rules.is_empty() {
             ui.add_space(30.0);
@@ -360,7 +396,11 @@ impl NwlApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         let mut enabled = r.enabled;
-                        if ui.checkbox(&mut enabled, "").on_hover_text("Enabled").changed() {
+                        if ui
+                            .add_enabled(mine[i], egui::Checkbox::without_text(&mut enabled))
+                            .on_hover_text("Enabled")
+                            .changed()
+                        {
                             op = Some((r.id, if enabled { "enable" } else { "disable" }, i));
                         }
                         ui.vertical(|ui| {
@@ -370,13 +410,19 @@ impl NwlApp {
                                 t = t.weak();
                             }
                             ui.label(t);
-                            ui.weak(format!("{} · {}", r.action_summary(), r.scope_summary()));
+                            let whose = match r.owner {
+                                Some(_) if member && mine[i] => " · yours",
+                                Some(_) if !member => " · a member's",
+                                _ => "",
+                            };
+                            ui.weak(format!("{} · {}{whose}", r.action_summary(), r.scope_summary()));
                             if r.unconfirmed.is_some() {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new("⏳ Waiting for confirmation").small().color(col_accent()),
                                     );
-                                    if ui
+                                    if mine[i]
+                                        && ui
                                         .small_button("Keep")
                                         .on_hover_text("Keep this change; otherwise it is undone at the time shown")
                                         .clicked()
@@ -418,6 +464,9 @@ impl NwlApp {
                             }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !mine[i] {
+                                return;
+                            }
                             if ui.small_button("×").on_hover_text("Delete").clicked() {
                                 op = Some((r.id, "delete", i));
                             }
@@ -461,8 +510,13 @@ impl NwlApp {
     }
 
     pub(super) fn rule_form(&mut self, ui: &mut Ui) {
-        let app_names: Vec<(String, String)> =
-            lock(&self.data).apps().iter().map(|a| (a.app.0.clone(), a.name.clone())).collect();
+        let (app_names, member): (Vec<(String, String)>, bool) = {
+            let d = lock(&self.data);
+            (
+                d.apps().iter().map(|a| (a.app.0.clone(), a.name.clone())).collect(),
+                d.role() == nwl_core::api::Role::Member,
+            )
+        };
         let f = &mut self.form;
         let (mut save, mut preview) = (false, false);
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -483,7 +537,11 @@ impl NwlApp {
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut f.action, FormAction::Block, "Block");
-                        ui.selectable_value(&mut f.action, FormAction::Allow, "Allow");
+                        // A member's rules can't allow anything (they could
+                        // undo someone else's block).
+                        if !member {
+                            ui.selectable_value(&mut f.action, FormAction::Allow, "Allow");
+                        }
                         ui.selectable_value(&mut f.action, FormAction::Limit, "Limit bandwidth");
                         ui.selectable_value(&mut f.action, FormAction::Quota, "Data quota");
                     });
@@ -598,6 +656,9 @@ impl NwlApp {
                 "No days and no time means always active. Metered networks are phone hotspots and mobile \
                  data, or any network you mark as metered.",
             );
+            if member {
+                ui.weak("Your rules cover only your own account's traffic.");
+            }
             if let Some(e) = &f.error {
                 ui.colored_label(col_bad(), e);
             }

@@ -41,6 +41,11 @@ impl NwlApp {
             apps.iter().map(|a| d.app_history.get(&a.app).cloned().unwrap_or_default()).collect();
         let quotas = d.overview.as_ref().map(|o| o.quotas.clone()).unwrap_or_default();
         let limit_rules: Vec<Option<Rule>> = apps.iter().map(|a| d.rule(a.limit_rule).cloned()).collect();
+        // One-click blocks and limits are rules for every account: an
+        // administrator's. A member makes its own in the Rules tab.
+        let admin = d.is_admin();
+        const NOT_ADMIN: &str = "Only an administrator can block or limit an app for everyone; \
+            your own blocks and limits are in the Rules tab";
         let detail: Vec<ConnView> = match &self.expanded {
             Some(app) => d
                 .connections
@@ -113,7 +118,7 @@ impl NwlApp {
                             } else {
                                 RichText::new(limit_text)
                             });
-                            if ui.add(limit_btn).clicked() {
+                            if ui.add_enabled(admin, limit_btn).on_disabled_hover_text(NOT_ADMIN).clicked() {
                                 clicked = Some((i, "limit"));
                             }
                             let block = if a.block_rule.is_some() {
@@ -124,7 +129,8 @@ impl NwlApp {
                             } else {
                                 egui::Button::new("Block")
                             };
-                            let block = ui.add(block).on_hover_text(if a.block_rule.is_some() {
+                            let block = ui.add_enabled(admin, block).on_disabled_hover_text(NOT_ADMIN);
+                            let block = block.on_hover_text(if a.block_rule.is_some() {
                                 "Click to unblock"
                             } else {
                                 "Block all traffic of this app (right-click: for a while)"
@@ -132,7 +138,7 @@ impl NwlApp {
                             if block.clicked() {
                                 clicked = Some((i, "block"));
                             }
-                            if a.block_rule.is_none() {
+                            if admin && a.block_rule.is_none() {
                                 block.context_menu(|ui| {
                                     for (label, what) in [
                                         ("Block for 15 minutes", "block-900"),
@@ -239,7 +245,7 @@ impl NwlApp {
             remotes_table(ui, &remotes);
             ui.add_space(8.0);
             ui.strong("Open connections");
-            if let Some(action) = conn_table(ui, "detail", &detail, false) {
+            if let Some(action) = conn_table(ui, "detail", &detail, false, admin) {
                 self.conn_action(action);
             }
         }

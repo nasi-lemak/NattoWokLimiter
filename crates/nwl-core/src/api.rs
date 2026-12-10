@@ -342,6 +342,16 @@ pub fn default_admin_groups() -> Vec<String> {
     ["nattowok-limiter", "sudo", "wheel", "admin"].map(String::from).to_vec()
 }
 
+/// Who is signed in (`GET /api/session`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub role: Role,
+    pub user: String,
+    /// The account's uid (Unix): a member's rules cover only its traffic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+}
+
 /// What a session may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

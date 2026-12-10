@@ -62,6 +62,8 @@ pub struct Data {
     pub preview: Option<Result<nwl_core::api::Preview, String>>,
     /// The answer to the last "Test a connection".
     pub simulation: Option<Result<nwl_core::api::SimulateResult, String>>,
+    /// Who is signed in; `None` until known.
+    pub session: Option<nwl_core::api::SessionInfo>,
     /// What the backends can do (fetched when the window opens).
     pub capabilities: Option<Result<nwl_core::api::Capabilities, String>>,
     last_mono: u64,
@@ -70,6 +72,33 @@ pub struct Data {
 }
 
 impl Data {
+    /// The signed-in role. While it isn't known, admin: controls stay as
+    /// they were, and the daemon checks every call anyway.
+    pub fn role(&self) -> nwl_core::api::Role {
+        self.session.as_ref().map_or(nwl_core::api::Role::Admin, |s| s.role)
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.role() == nwl_core::api::Role::Admin
+    }
+
+    /// Whether this session may change `rule`: an admin any, a member only
+    /// its own, a viewer none.
+    pub fn may_change(&self, rule: &Rule) -> bool {
+        use nwl_core::api::Role;
+        match self.role() {
+            Role::Admin => true,
+            Role::Member => rule.owner.is_some() && rule.owner == self.session.as_ref().and_then(|s| s.uid),
+            Role::Viewer => false,
+        }
+    }
+
+    /// Whether this session may add rules (admins, and members for their own
+    /// traffic).
+    pub fn may_add_rules(&self) -> bool {
+        self.role() >= nwl_core::api::Role::Member
+    }
+
     /// Empty state with the user's saved notification settings.
     pub fn new() -> Self {
         Self { notify: crate::notify::Settings::load(), ..Self::default() }
@@ -293,6 +322,9 @@ async fn poll(client: &Client, data: &Shared, timers: &mut Timers) {
         let apps: Vec<AppView> = client.get("/api/apps").await.unwrap_or_default();
         Some((system, apps))
     };
+    // Who is signed in: asked once (a new sign-in starts a new session).
+    let session: Option<nwl_core::api::SessionInfo> =
+        if !primed || lock(data).session.is_none() { client.get("/api/session").await.ok() } else { None };
     let status: Option<Status> = client.get("/api/status").await.ok();
     let settings: Option<nwl_core::api::DaemonSettings> = client.get("/api/settings").await.ok();
     let rules: Option<Vec<Rule>> = client.get("/api/rules").await.ok();
@@ -339,6 +371,9 @@ async fn poll(client: &Client, data: &Shared, timers: &mut Timers) {
         let mut d = lock(data);
         d.connected = true;
         d.error = None;
+        if session.is_some() {
+            d.session = session;
+        }
         if let Some((system, apps)) = initial {
             d.system = system.into_iter().rev().take(HISTORY).rev().collect();
             for a in apps {
@@ -431,5 +466,34 @@ async fn poll(client: &Client, data: &Shared, timers: &mut Timers) {
                 },
             );
         lock(data).icons.insert(app, icon);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nwl_core::api::{Role, SessionInfo};
+
+    #[test]
+    fn controls_follow_the_signed_in_role() {
+        let rule = |owner: Option<u32>| -> Rule {
+            let mut r: Rule = serde_json::from_str(r#"{"action":{"type":"block"}}"#).unwrap();
+            r.owner = owner;
+            r
+        };
+        let (admins, mine, someone_elses) = (rule(None), rule(Some(1000)), rule(Some(1001)));
+        let mut d = Data::default();
+        assert!(d.is_admin() && d.may_change(&admins), "unknown: as before (the daemon checks)");
+
+        d.session = Some(SessionInfo { role: Role::Member, user: "ana".into(), uid: Some(1000) });
+        assert!(!d.is_admin() && d.may_add_rules());
+        assert!(d.may_change(&mine));
+        assert!(!d.may_change(&admins) && !d.may_change(&someone_elses));
+
+        d.session = Some(SessionInfo { role: Role::Viewer, user: "bo".into(), uid: Some(1002) });
+        assert!(!d.may_add_rules() && !d.may_change(&mine) && !d.may_change(&admins));
+
+        d.session = Some(SessionInfo { role: Role::Admin, user: "root".into(), uid: Some(0) });
+        assert!(d.may_change(&mine) && d.may_change(&someone_elses) && d.may_change(&admins));
     }
 }

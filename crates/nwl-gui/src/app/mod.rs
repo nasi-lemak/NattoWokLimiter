@@ -16,7 +16,7 @@ use crate::data::{lock, Call, Request, Shared, HISTORY, SPARK};
 use eframe::egui::{self, Color32, RichText, Stroke, Ui};
 use egui_extras::{Column, TableBuilder};
 use egui_plot::{Bar, BarChart, Line, Plot};
-use nwl_core::api::{AppView, ConnView, EventKind};
+use nwl_core::api::{AppView, ConnView, EventKind, Role};
 use nwl_core::history::Range;
 use nwl_core::model::{AppId, Direction, Protocol};
 use nwl_core::rate::{format_bytes, ByteSize, Rate};
@@ -225,7 +225,16 @@ impl NwlApp {
             if pill.clicked() && d.connected {
                 open_capabilities = true;
             }
-            if let Some(s) = d.status.as_ref().filter(|s| d.connected && s.enforcement.enforcing) {
+            if let Some(s) = d.session.as_ref().filter(|s| d.connected && s.role != Role::Admin) {
+                let (what, hint) = if s.role == Role::Member {
+                    ("member", "You can watch, and add or change blocks, limits and quotas on your own account's traffic")
+                } else {
+                    ("watching only", "You can watch; an administrator can let your account do more")
+                };
+                crate::theme::pill(ui, format!("{} · {what}", s.user), col_accent(), false).on_hover_text(hint);
+            }
+            let admin = d.is_admin();
+            if let Some(s) = d.status.as_ref().filter(|s| admin && d.connected && s.enforcement.enforcing) {
                 let paused = s.enforcement.paused;
                 let (label, hint) = if paused {
                     ("Resume rules", "Apply all blocks, limits and quotas again")
@@ -236,7 +245,7 @@ impl NwlApp {
                     toggle_pause = Some(!paused);
                 }
             }
-            if let Some(net) = d.overview.as_ref().map(|o| &o.network).filter(|_| d.connected) {
+            if let Some(net) = d.overview.as_ref().map(|o| &o.network).filter(|_| admin && d.connected) {
                 if let Some(choice) = network_menu(ui, net) {
                     set_metered = Some((choice, net.name.clone().unwrap_or_else(|| "this network".into())));
                 }
@@ -561,6 +570,11 @@ fn tray_apps(d: &crate::data::Data) -> Vec<crate::tray::TrayApp> {
 impl NwlApp {
     /// Runs a one-click action (block, limit, ...) on an app.
     fn quick_action(&self, target: &crate::actions::Target, action: &crate::actions::QuickAction) {
+        if !lock(&self.data).is_admin() {
+            let note = "Only an administrator can do this; your own rules are in the Rules tab";
+            lock(&self.data).toast = Some((note.into(), false, Instant::now()));
+            return;
+        }
         if let Some(r) = crate::actions::request(target, action) {
             self.act(r.method, &r.path, r.body, &r.done);
         }

@@ -242,7 +242,8 @@ async fn health(State(s): State<AppState>) -> Response {
 
 /// The caller's session (`GET /api/session`).
 async fn whoami(axum::Extension(session): axum::Extension<auth::Session>) -> Response {
-    Json(json!({ "role": session.role, "user": session.user })).into_response()
+    Json(nwl_core::api::SessionInfo { role: session.role, user: session.user, uid: session.uid })
+        .into_response()
 }
 
 /// Signs this session out (`DELETE /api/session`).
@@ -1327,6 +1328,14 @@ mod tests {
         let theirs = theirs["id"].as_u64().unwrap();
 
         sign_in(&member);
+        let (st, me) = call(&app, "GET", "/api/session", "localhost", false, "").await;
+        assert_eq!(st, StatusCode::OK);
+        let me: nwl_core::api::SessionInfo = serde_json::from_value(me).unwrap();
+        assert_eq!(
+            (me.role, me.uid),
+            (Role::Member, Some(1000)),
+            "the dashboard tells whose rules are whose"
+        );
         let (st, mine) =
             post(r#"{"name":"no steam","match":{"app":"steam"},"action":{"type":"block"}}"#).await;
         assert_eq!(st, StatusCode::CREATED, "{mine}");

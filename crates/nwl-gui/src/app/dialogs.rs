@@ -111,6 +111,8 @@ impl NwlApp {
         let (prompt, more) = {
             let d = lock(&self.data);
             let prompts = d.overview.as_ref().map(|o| o.prompts.clone()).unwrap_or_default();
+            // Only an administrator can answer.
+            let prompts = if d.is_admin() { prompts } else { vec![] };
             (prompts.first().cloned(), prompts.len().saturating_sub(1))
         };
         let Some(p) = prompt else { return };
