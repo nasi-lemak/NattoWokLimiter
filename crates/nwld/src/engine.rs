@@ -530,6 +530,7 @@ impl Engine {
         } else {
             let rules = RuleSet::new(backup.rules).map_err(|e| e.to_string())?;
             let count = rules.rules.len();
+            self.quotas.forget_changed(&self.rules, &rules);
             self.rules = rules;
             self.overrides = backup.network;
             ImportResult { rules: count, skipped: 0, replaced: true }
@@ -1010,7 +1011,9 @@ impl Engine {
 
     pub fn replace_rule(&mut self, id: RuleId, rule: Rule) -> Result<(), RuleError> {
         let name = rule.name.clone();
+        let old = self.rules.clone();
         self.rules.replace(id, rule)?;
+        self.quotas.forget_changed(&old, &self.rules);
         self.rules_changed();
         self.push_event(EventKind::RuleChanged { rule: id, name });
         Ok(())

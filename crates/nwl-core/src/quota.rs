@@ -73,6 +73,21 @@ impl QuotaTracker {
         self.usage.retain(|id, _| rules.get(*id).is_some());
     }
 
+    /// Drops usage whose rule now counts different traffic: under the same
+    /// id (an edit, or a backup replacing the rules) the rule matches other
+    /// connections, has another period, or is no longer a quota. Changing
+    /// only the cap or the name keeps the usage.
+    pub fn forget_changed(&mut self, old: &RuleSet, new: &RuleSet) {
+        let period = |r: &crate::rules::Rule| match r.action {
+            Action::Quota { period, .. } => Some(period),
+            _ => None,
+        };
+        self.usage.retain(|id, _| match (old.get(*id), new.get(*id)) {
+            (Some(a), Some(b)) => a.matcher == b.matcher && period(a).is_some() && period(a) == period(b),
+            _ => true,
+        });
+    }
+
     /// Removes and returns a rule's usage (to restore it if the rule comes back).
     pub fn take(&mut self, rule: RuleId) -> Option<QuotaUsage> {
         self.usage.remove(&rule)
@@ -112,5 +127,32 @@ mod tests {
         let s = q.status(&rules, |_| "2026-10".into());
         assert!(s[0].exhausted);
         assert!(!q.status(&rules, |_| "2026-11".into())[0].exhausted);
+    }
+
+    #[test]
+    fn usage_stays_with_the_traffic_it_counted() {
+        let set = |json: &str| RuleSet::new(vec![serde_json::from_str(json).unwrap()]).unwrap();
+        let steam = set(
+            r#"{"id":3,"match":{"app":"steam"},"action":{"type":"quota","limit":1000,"period":"month"}}"#,
+        );
+        let mut q = QuotaTracker::default();
+        let reset = |q: &mut QuotaTracker, new: &RuleSet| {
+            q.record(3, "2026-10", 500);
+            q.forget_changed(&steam, new);
+            q.used(3, "2026-10") == 0
+        };
+        let higher_cap = set(
+            r#"{"id":3,"name":"x","match":{"app":"steam"},"action":{"type":"quota","limit":9000,"period":"month"}}"#,
+        );
+        assert!(!reset(&mut q, &higher_cap), "a new cap or name keeps the usage");
+        let other_app = set(
+            r#"{"id":3,"match":{"app":"discord"},"action":{"type":"quota","limit":1000,"period":"month"}}"#,
+        );
+        assert!(reset(&mut q, &other_app), "another app under the same id starts at zero");
+        let weekly =
+            set(r#"{"id":3,"match":{"app":"steam"},"action":{"type":"quota","limit":1000,"period":"week"}}"#);
+        assert!(reset(&mut q, &weekly));
+        let block = set(r#"{"id":3,"match":{"app":"steam"},"action":{"type":"block"}}"#);
+        assert!(reset(&mut q, &block));
     }
 }
