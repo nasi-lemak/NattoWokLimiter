@@ -278,6 +278,19 @@ The kernel harness's systemd-escaped cgroup check made its cgroup under `/sys/fs
 hybrid hierarchies (this container) is tmpfs: it was a plain directory and the check passed without
 testing what it named. It now uses the cgroup2 mount, and so does the leftover check.
 
+### Dashboard follows the signed-in role (36849a1): B-4.2
+
+`GET /api/session` also returns the uid. The dashboard asks once and shows a badge for a viewer
+("watching only") or member; it hides or disables what the role can't do: pause, network marking,
+prompts, one-click app and connection actions (they act for every account) for anyone but an
+administrator; for a member, New rule without Allow, and edit, delete, move, enable and keep only on
+the rules they own ("yours"). Administrators get "Other accounts on this computer may [watch]
+[manage their own traffic]"; the second only where sessions carry a uid (Unix), since elsewhere it
+would do nothing. Verified with `controls_follow_the_signed_in_role`, the member API test reading
+`/api/session`, and screenshots on the demo daemon as root, as `nobody` with members on (own quota
+editable, the admin's block read-only, no Allow in the form) and as `nobody` with viewers on (every
+Limit/Block disabled).
+
 ## Verification status
 
 | Check | Result |
@@ -290,7 +303,8 @@ testing what it named. It now uses the cgroup2 mount, and so does the leftover c
 | Privilege separation in the installed package | green at 1f9c4fb and since (worker runs as `nwld` with no capabilities, state owned by `nwld`) |
 | Exec-time placement (kernel harness, CI) | green at b61f2ca, all four jobs |
 | Member role, A-39 bounds, malformed-input tests, preview | green at e3bd094 on linux, packages and windows; the macOS job got no runner (cancelled after 15 min queued, no steps ran); last macOS pass b61f2ca |
-| Slow down after a quota (B-14.2) | local: engine test, kernel harness (a limit with a reserved id, 1.11 MB/s for 1 MB/s), daemon end to end (below); CI pending at f946be3 |
+| Slow down after a quota (B-14.2) | green at e969e40 on all four jobs (macOS included); kernel and daemon checks run locally (below) |
+| Dashboard follows the signed-in role | local: unit tests, screenshots as admin, member and viewer; CI pending at 36849a1 |
 | Windows real desktop (TESTING-WINDOWS.md) | not run: needs a real machine |
 
 ## Next

@@ -66,8 +66,10 @@ Status: partial: viewer, member and admin. Members (`local_members`, `nwl access
 Unix) add, change and remove blocks, limits and quotas on their own uid's traffic: the daemon sets
 the uid condition and owner, refuses allow rules and other accounts' rules, and caps them at 20 each;
 app rules for one uid leave other accounts' processes alone. A separate service-management role is
-not implemented, nor a GUI switch for `local_members` (CLI only); the GUI shows the server's refusal
-when a member edits a rule that isn't theirs · Verified: unit (`roles`,
+not implemented. The dashboard follows the signed-in role (36849a1): admins get "watch" and "manage
+their own traffic" switches (the second only on Unix), members edit only rules they own and can't pick
+Allow, viewers get no controls; checked by screenshot as each role on the demo daemon · Verified:
+unit (`controls_follow_the_signed_in_role`, `roles`,
 `members_manage_only_their_own_rules`, cgroup placement by uid) · Limits: an admin can change
 everything; no member role on Windows.
 

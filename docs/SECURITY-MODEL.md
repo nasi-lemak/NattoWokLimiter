@@ -68,6 +68,10 @@ processes (`members_manage_only_their_own_rules`, `apps_only_in_a_container_are_
 can't pause, change settings or access, import, answer prompts or close connections. Windows has no
 member role: its firewall rules can't be limited to one account.
 
+The dashboard reads its own role (`GET /api/session`: role, user, uid) and offers only what that
+role may do, so a viewer or member doesn't meet controls that would be refused. This is for
+clarity, not protection: the daemon checks every call whatever the client shows (36849a1).
+
 Changing who has access (`admin_groups`, `local_viewers`, `local_members`) signs out every other
 user's sessions.
 Sessions expire after 12 hours idle; at most 256 exist (the oldest is dropped).
