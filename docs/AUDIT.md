@@ -52,6 +52,7 @@ keeps the evidence.
 | A-31 | fixed (tested) | fe90f83 | probe at start; without support app rules are gaps |
 | A-33 | fixed (tested) | 3ccfc74 | `ExecStopPost`, prerm, rpm script; manual: `kill -9` then `nwld --clear` removes the table |
 | A-34 | fixed (CI pending) | 3ccfc74, 53ff081 | failure actions; uninstall leaves no rules (Windows CI); rules kept over shutdown (needs a real machine to observe) |
+| A-35 | mitigated | 3ccfc74, 352a9d2 | a limit matching several programs is reported per rule ("applies to each of its N programs separately"; `a_limit_on_several_programs_says_each_gets_the_rate`). Splitting the rate isn't done |
 | A-36 | fixed (CI pending) | 3ccfc74, 53ff081 | non-ASCII quote marks in the Windows CI path |
 | A-38 | fixed (CI) | ec2750e | `systemd-analyze security` 9.0 → 5.6; the packages CI job checks eBPF and nftables work under the unit (green at ec2750e) |
 | A-39 | mitigated | d06165a, ed668e4 | `ids_and_sizes_are_bounded`: 2000 rules, 256-byte texts, 256-entry lists; fingerprints only for regular files up to 2 GiB, pipes refused without blocking (`hashes_and_rehashes_on_change`). Per-app maps not yet bounded |
