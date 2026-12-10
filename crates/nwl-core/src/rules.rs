@@ -535,11 +535,18 @@ impl Rule {
 }
 
 /// Outcome of evaluating the rule set against one socket.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Decision {
-    /// `None` means allowed by default (no access rule matched).
+    /// `None` means allowed by default (no access rule matched). When the
+    /// traffic is blocked in some direction, the rule that blocks it.
     pub access_rule: Option<RuleId>,
+    /// Blocked in at least one direction.
     pub blocked: bool,
+    /// The rule deciding each direction (an allow or block rule, or a used-up
+    /// quota), as the firewall evaluates them: a rule blocking one
+    /// direction leaves the other to the rules after it.
+    pub incoming: Option<RuleId>,
+    pub outgoing: Option<RuleId>,
     /// Every limit rule that applies.
     pub limits: Vec<RuleId>,
     /// Every quota rule that counts this traffic.
@@ -658,25 +665,59 @@ impl RuleSet {
     /// Evaluates the rules against one socket. `exhausted_quotas` lists quota
     /// rules whose cap has been reached in the current period; they block.
     pub fn decide(&self, ctx: &MatchCtx<'_>, exhausted_quotas: &[RuleId]) -> Decision {
-        let mut decision = Decision { access_rule: None, blocked: false, limits: vec![], quotas: vec![] };
+        let mut d = Decision::default();
+        let mut used_up = None;
         for rule in self.enabled().filter(|r| r.matcher.matches(ctx)) {
             match &rule.action {
-                Action::Limit { .. } => decision.limits.push(rule.id),
+                Action::Limit { .. } => d.limits.push(rule.id),
                 Action::Quota { .. } => {
-                    decision.quotas.push(rule.id);
-                    if exhausted_quotas.contains(&rule.id) && !decision.blocked {
-                        decision.blocked = true;
-                        decision.access_rule = Some(rule.id);
+                    d.quotas.push(rule.id);
+                    if exhausted_quotas.contains(&rule.id) && used_up.is_none() {
+                        used_up = Some(rule.id);
                     }
                 }
-                Action::Allow | Action::Block { .. } if decision.access_rule.is_none() => {
-                    decision.access_rule = Some(rule.id);
-                    decision.blocked = matches!(rule.action, Action::Block { .. });
+                Action::Allow => {
+                    d.incoming.get_or_insert(rule.id);
+                    d.outgoing.get_or_insert(rule.id);
                 }
-                _ => {}
+                Action::Block { direction } => {
+                    if matches!(direction, Direction::In | Direction::Both) {
+                        d.incoming.get_or_insert(rule.id);
+                    }
+                    if matches!(direction, Direction::Out | Direction::Both) {
+                        d.outgoing.get_or_insert(rule.id);
+                    }
+                }
             }
         }
-        decision
+        // Used-up quotas come before allow and block rules, in both
+        // directions (the firewall puts them first too).
+        if let Some(id) = used_up {
+            (d.incoming, d.outgoing) = (Some(id), Some(id));
+        }
+        let blocks = |id: Option<RuleId>| {
+            id.filter(|&id| {
+                Some(id) == used_up || self.get(id).is_some_and(|r| matches!(r.action, Action::Block { .. }))
+            })
+        };
+        match blocks(d.outgoing).or(blocks(d.incoming)) {
+            Some(id) => (d.access_rule, d.blocked) = (Some(id), true),
+            None => d.access_rule = d.outgoing.or(d.incoming),
+        }
+        d
+    }
+
+    /// Whether `decision` blocks traffic in `direction` (`Both`: in both).
+    pub fn blocks(&self, decision: &Decision, direction: Direction) -> bool {
+        let blocking = |id: Option<RuleId>| {
+            id.and_then(|id| self.get(id))
+                .is_some_and(|r| matches!(r.action, Action::Block { .. } | Action::Quota { .. }))
+        };
+        match direction {
+            Direction::In => blocking(decision.incoming),
+            Direction::Out => blocking(decision.outgoing),
+            Direction::Both => blocking(decision.incoming) && blocking(decision.outgoing),
+        }
     }
 }
 
@@ -963,6 +1004,40 @@ mod tests {
         assert!(set.rules[0].enabled, "the stored rule is untouched");
         let half = r#"{"action":{"type":"allow"},"schedule":{"from":"09:00"}}"#;
         assert!(RuleSet::default().add(rule(half)).is_err());
+    }
+
+    #[test]
+    fn each_direction_is_decided_like_the_firewall_does() {
+        let set = RuleSet::new(vec![
+            rule(r#"{"id":1,"action":{"type":"block","direction":"in"}}"#),
+            rule(r#"{"id":2,"match":{"remote":["10.0.0.0/8"]},"action":{"type":"allow"}}"#),
+            rule(r#"{"id":3,"action":{"type":"block","direction":"out"}}"#),
+            rule(r#"{"id":4,"match":{"remote":["192.0.2.0/24"]},"action":{"type":"quota","limit":10,"period":"day"}}"#),
+        ])
+        .unwrap();
+        let decide = |remote: &str, exhausted: &[RuleId]| {
+            let c = conn(remote, 5000);
+            set.decide(&MatchCtx { conn: &c, process: None }, exhausted)
+        };
+        // Rule 1 blocks incoming only; outgoing goes on to rule 2.
+        let lan = decide("10.1.2.3:443", &[]);
+        assert_eq!(
+            (lan.incoming, lan.outgoing, lan.access_rule, lan.blocked),
+            (Some(1), Some(2), Some(1), true)
+        );
+        assert!(set.blocks(&lan, Direction::In) && !set.blocks(&lan, Direction::Out));
+        // Elsewhere rule 3 decides outgoing.
+        let wan = decide("8.8.8.8:443", &[]);
+        assert_eq!((wan.incoming, wan.outgoing, wan.access_rule), (Some(1), Some(3), Some(3)));
+        assert!(set.blocks(&wan, Direction::Both));
+        // A used-up quota comes first, both ways.
+        let capped = decide("192.0.2.1:443", &[4]);
+        assert_eq!((capped.incoming, capped.outgoing, capped.access_rule), (Some(4), Some(4), Some(4)));
+        // Nothing decides: allowed by default.
+        let none = RuleSet::new(vec![]).unwrap();
+        let c = conn("8.8.8.8:443", 5000);
+        let d = none.decide(&MatchCtx { conn: &c, process: None }, &[]);
+        assert_eq!((d.access_rule, d.blocked, d.incoming), (None, false, None));
     }
 
     #[test]

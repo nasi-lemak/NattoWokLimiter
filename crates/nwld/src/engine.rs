@@ -827,7 +827,15 @@ impl Engine {
             } else if let Some(why) = rule.matcher.mismatch(&ctx) {
                 (false, format!("doesn't apply: {why}"))
             } else {
-                let decides = decision.access_rule == Some(rule.id);
+                let (decides_in, decides_out) =
+                    (decision.incoming == Some(rule.id), decision.outgoing == Some(rule.id));
+                let decides = decides_in || decides_out;
+                // Which traffic it decides, when only one direction.
+                let which = match (decides_in, decides_out) {
+                    (true, false) => " incoming traffic",
+                    (false, true) => " outgoing traffic",
+                    _ => "",
+                };
                 let outcome = match &rule.action {
                     Action::Quota { limit, period, .. } => {
                         let used = self.quotas.used(rule.id, &self.key_for(*period));
@@ -844,12 +852,8 @@ impl Engine {
                             |r: &Option<nwl_core::rate::Rate>| r.map_or("no limit".into(), |r| r.to_string());
                         format!("limits: download {}, upload {}", rate(download), rate(upload))
                     }
-                    Action::Allow if decides => "decides: allows".into(),
-                    Action::Block { direction } if decides => match direction {
-                        Direction::Both => "decides: blocks".into(),
-                        Direction::In => "decides: blocks incoming traffic".into(),
-                        Direction::Out => "decides: blocks outgoing traffic".into(),
-                    },
+                    Action::Allow if decides => format!("decides: allows{which}"),
+                    Action::Block { .. } if decides => format!("decides: blocks{which}"),
                     _ => match decision.access_rule {
                         Some(first) => format!("would apply, but rule {first} decides first"),
                         None => "would apply".into(),
@@ -872,10 +876,25 @@ impl Engine {
         } else if !self.status.enforcing {
             notes.push("monitor-only mode: nothing is enforced".into());
         }
-        let verdict = match (decision.blocked, decision.access_rule) {
-            (true, Some(id)) => format!("blocked by rule {id}"),
-            (false, Some(id)) => format!("allowed by rule {id}"),
-            (_, None) => "allowed (no allow or block rule applies)".to_string(),
+        let blocked_in = self.effective.blocks(&decision, Direction::In);
+        let blocked_out = self.effective.blocks(&decision, Direction::Out);
+        let allowed =
+            |id: Option<RuleId>| id.map_or("allowed".to_string(), |id| format!("allowed by rule {id}"));
+        let verdict = match (decision.incoming, decision.outgoing) {
+            (Some(i), Some(o)) if blocked_in && blocked_out && i == o => format!("blocked by rule {o}"),
+            (Some(i), Some(o)) if blocked_in && blocked_out => {
+                format!("blocked: outgoing by rule {o}, incoming by rule {i}")
+            }
+            (i, Some(o)) if blocked_out => {
+                format!("outgoing traffic blocked by rule {o}; incoming {}", allowed(i))
+            }
+            (Some(i), o) if blocked_in => {
+                format!("incoming traffic blocked by rule {i}; outgoing {}", allowed(o))
+            }
+            _ => match decision.access_rule {
+                Some(id) => format!("allowed by rule {id}"),
+                None => "allowed (no allow or block rule applies)".to_string(),
+            },
         };
         let verdict = if !decision.blocked && !decision.limits.is_empty() {
             let ids: Vec<String> = decision.limits.iter().map(|id| id.to_string()).collect();
@@ -1052,66 +1071,79 @@ impl Engine {
     }
 
     pub fn apps(&self) -> Vec<AppView> {
-        let mut apps: Vec<AppView> =
-            self.accountant
-                .apps()
-                .map(|s| {
-                    let sample = self.app_samples.get(&s.app);
-                    let scoped: Vec<&Rule> = self
-                        .rules
-                        .enabled()
-                        .filter(|r| match (&r.matcher.app, sample) {
-                            (Some(p), Some(proc_)) => p.matches_process(proc_),
-                            (Some(p), None) => p.matches_app(&s.app),
-                            (None, _) => false,
+        let mut apps: Vec<AppView> = self
+            .accountant
+            .apps()
+            .map(|s| {
+                let sample = self.app_samples.get(&s.app);
+                let scoped: Vec<&Rule> = self
+                    .rules
+                    .enabled()
+                    .filter(|r| match (&r.matcher.app, sample) {
+                        (Some(p), Some(proc_)) => p.matches_process(proc_),
+                        (Some(p), None) => p.matches_app(&s.app),
+                        (None, _) => false,
+                    })
+                    .collect();
+                // The one-click toggles control unconditional app-wide rules.
+                let one_click = |r: &&&Rule| app_only(r) && r.schedule.is_none() && r.network.is_none();
+                let block_rule = scoped
+                    .iter()
+                    .filter(one_click)
+                    .find(|r| matches!(r.action, Action::Block { direction: Direction::Both }))
+                    .map(|r| r.id);
+                let limit_rule = scoped
+                    .iter()
+                    .filter(one_click)
+                    .find(|r| matches!(r.action, Action::Limit { .. }))
+                    .map(|r| r.id);
+                // Decided like enforcement decides: an exhausted quota blocks,
+                // otherwise in each direction the first allow or block rule
+                // for it wins. Blocked means blocked both ways.
+                let in_force: Vec<&Rule> = self
+                    .effective
+                    .enabled()
+                    .filter(|r| app_only(r) && scoped.iter().any(|s| s.id == r.id))
+                    .collect();
+                let blocks_first = |dir: Direction| {
+                    in_force
+                        .iter()
+                        .find_map(|r| match r.action {
+                            Action::Allow => Some(false),
+                            Action::Block { direction }
+                                if direction == dir || direction == Direction::Both =>
+                            {
+                                Some(true)
+                            }
+                            _ => None,
                         })
-                        .collect();
-                    // The one-click toggles control unconditional app-wide rules.
-                    let one_click = |r: &&&Rule| app_only(r) && r.schedule.is_none() && r.network.is_none();
-                    let block_rule = scoped
-                        .iter()
-                        .filter(one_click)
-                        .find(|r| matches!(r.action, Action::Block { direction: Direction::Both }))
-                        .map(|r| r.id);
-                    let limit_rule = scoped
-                        .iter()
-                        .filter(one_click)
-                        .find(|r| matches!(r.action, Action::Limit { .. }))
-                        .map(|r| r.id);
-                    // Decided like enforcement decides: an exhausted quota blocks,
-                    // otherwise the first allow or block rule wins.
-                    let in_force: Vec<&Rule> = self
-                        .effective
-                        .enabled()
-                        .filter(|r| app_only(r) && scoped.iter().any(|s| s.id == r.id))
-                        .collect();
-                    let blocked = in_force.iter().any(|r| self.exhausted.contains(&r.id))
-                        || in_force.iter().find(|r| r.action.is_access()).is_some_and(|r| {
-                            matches!(r.action, Action::Block { direction: Direction::Both })
-                        });
-                    let info = self.app_info.get(&s.app).and_then(Option::as_ref);
-                    let waiting = self.pending.iter().any(|p| p.app == s.app);
-                    AppView {
-                        app: s.app.clone(),
-                        name: info.map_or_else(|| s.name.clone(), |i| i.name.clone()),
-                        icon: info.is_some_and(|i| i.icon.is_some()),
-                        waiting,
-                        sha256: self.identities.get(&s.app).map(|f| f.sha256.clone()),
-                        program_since: self.identities.get(&s.app).map(|f| f.since),
-                        pids: s.pids.iter().copied().collect(),
-                        connections: s.connections,
-                        rate_up: s.rate_up,
-                        rate_down: s.rate_down,
-                        total_up: s.total_up,
-                        total_down: s.total_down,
-                        history: s.history.samples().collect(),
-                        rules: scoped.iter().map(|r| r.id).collect(),
-                        block_rule,
-                        limit_rule,
-                        blocked: blocked || waiting,
-                    }
-                })
-                .collect();
+                        .unwrap_or(false)
+                };
+                let blocked = in_force.iter().any(|r| self.exhausted.contains(&r.id))
+                    || (blocks_first(Direction::In) && blocks_first(Direction::Out));
+                let info = self.app_info.get(&s.app).and_then(Option::as_ref);
+                let waiting = self.pending.iter().any(|p| p.app == s.app);
+                AppView {
+                    app: s.app.clone(),
+                    name: info.map_or_else(|| s.name.clone(), |i| i.name.clone()),
+                    icon: info.is_some_and(|i| i.icon.is_some()),
+                    waiting,
+                    sha256: self.identities.get(&s.app).map(|f| f.sha256.clone()),
+                    program_since: self.identities.get(&s.app).map(|f| f.since),
+                    pids: s.pids.iter().copied().collect(),
+                    connections: s.connections,
+                    rate_up: s.rate_up,
+                    rate_down: s.rate_down,
+                    total_up: s.total_up,
+                    total_down: s.total_down,
+                    history: s.history.samples().collect(),
+                    rules: scoped.iter().map(|r| r.id).collect(),
+                    block_rule,
+                    limit_rule,
+                    blocked: blocked || waiting,
+                }
+            })
+            .collect();
         apps.sort_by(|a, b| {
             (b.rate_up + b.rate_down)
                 .cmp(&(a.rate_up + a.rate_down))
@@ -1408,6 +1440,21 @@ mod tests {
         assert!(wan.blocked);
         assert_eq!(wan.verdict, format!("blocked by rule {}", ids[1]));
         assert_eq!(wan.rules[0].outcome, "doesn't apply: a different remote address");
+
+        // A rule blocking one direction leaves the other to later rules.
+        let inbound = e
+            .add_rule(rule(r#"{"name":"no inbound","match":{"app":"/opt/steam/steam"},"action":{"type":"block","direction":"in"}}"#))
+            .unwrap();
+        e.move_rule(inbound, 0).unwrap();
+        let lan = e.simulate(&ask("10.1.2.3"));
+        assert!(lan.blocked);
+        assert_eq!(
+            lan.verdict,
+            format!("incoming traffic blocked by rule {inbound}; outgoing allowed by rule {}", ids[0])
+        );
+        assert_eq!(lan.rules[0].outcome, "decides: blocks incoming traffic");
+        assert_eq!(lan.rules[1].outcome, "decides: allows outgoing traffic");
+        e.remove_rule(inbound).unwrap();
 
         let other = e.simulate(&SimulateRequest { app: "curl".into(), ..Default::default() });
         assert_eq!(other.verdict, "allowed (no allow or block rule applies)");
