@@ -10,7 +10,7 @@
 use super::nft::CgroupRef;
 use super::procfs;
 use crate::{app_scoped_rules, Error, Result, RuleGap};
-use nwl_core::model::AppId;
+use nwl_core::model::{AppId, ProcessInfo};
 use nwl_core::rules::{RuleId, RuleSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -65,6 +65,13 @@ pub struct CgroupManager {
     proc_root: PathBuf,
     /// cgroup paths (relative to the mount, starting with `/`) we created.
     managed: BTreeSet<String>,
+}
+
+/// Whether `rule` puts `process` in a cgroup: its app pattern matches, and
+/// a rule for one account leaves other accounts' processes alone.
+fn places(rule: &nwl_core::rules::Rule, process: &ProcessInfo) -> bool {
+    rule.matcher.app.as_ref().is_some_and(|a| a.matches_process(process))
+        && rule.matcher.uid.is_none_or(|u| process.uid == Some(u))
 }
 
 impl CgroupManager {
@@ -179,15 +186,7 @@ impl CgroupManager {
             };
             let matched: Vec<RuleId> = process
                 .as_ref()
-                .map(|p| {
-                    scoped
-                        .iter()
-                        .filter(|r| r.matcher.app.as_ref().is_some_and(|a| a.matches_process(p)))
-                        // A rule for one account leaves other accounts' processes alone.
-                        .filter(|r| r.matcher.uid.is_none_or(|u| p.uid == Some(u)))
-                        .map(|r| r.id)
-                        .collect()
-                })
+                .map(|p| scoped.iter().filter(|r| places(r, p)).map(|r| r.id).collect())
                 .unwrap_or_default();
             let Some(app) = process.filter(|_| !matched.is_empty()).map(|p| p.app_id()) else {
                 if in_ours && self.is_ours(&current) {
@@ -497,7 +496,16 @@ mod tests {
         )
         .unwrap();
         let placed = m.sync(&rules, &mut warnings, &mut gaps);
-        assert!(placed.contains_key(&8) && !placed.contains_key(&9), "{placed:?}");
+        assert!(!placed.contains_key(&9), "{placed:?}");
+        // Marking a cgroup as ours needs root, even in this fake tree.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            assert!(placed.contains_key(&8), "{placed:?} {warnings:?}");
+        }
+        let web = |uid| ProcessInfo { pid: 1, name: "web".into(), exe: Some("/usr/bin/web".into()), uid };
+        assert!(places(&rules.rules[0], &web(Some(me))));
+        assert!(!places(&rules.rules[1], &web(Some(me))));
+        assert!(!places(&rules.rules[1], &web(None)), "unknown owner: not that account's");
         let _ = fs::remove_dir_all(&root);
     }
 
