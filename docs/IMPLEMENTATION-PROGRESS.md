@@ -291,6 +291,25 @@ would do nothing. Verified with `controls_follow_the_signed_in_role`, the member
 editable, the admin's block read-only, no Allow in the form) and as `nobody` with viewers on (every
 Limit/Block disabled).
 
+### Answer for a while (bc0f814): B-12.2
+
+A waiting app can be allowed or blocked for a while (1 minute to 30 days), then asked again:
+`{"allow_for": SECS}` / `{"block_for": SECS}`, `nwl answer APP allow|block --for 1h`, and "For a
+while…" in the dashboard prompt (15 minutes, 1 hour, 8 hours each way). Block-for is a block rule
+that expires when the answer does, and the app isn't remembered. The engine's clock now decides both
+timed answers and rule expiry. With loopback counted, `nwl` talking to the daemon was itself asked
+about as a new app; programs whose only connections are to the API no longer are. Verified:
+
+* `answers_for_a_while_ask_again_when_the_time_is_up`, `talking_only_to_the_api_is_not_using_the_network`,
+  `answers_in_json`, `durations_read_naturally`;
+* the daemon in `unshare -n` with ask on and curl run as `nobody` (root programs count as system
+  services and aren't held): curl held; `block --for 1m` added "Block curl for now" with its expiry;
+  not asked again meanwhile; a request made after curl was placed got no answer; the rule expired
+  (`rule_expired`) and curl was asked again; `allow --for 2m` let both requests through (200); no
+  prompt for `nwl` itself; nothing left behind;
+* dashboard on the demo daemon (ask on, one app known): the menu lists the six answers; "Block for
+  1 hour" added the expiring rule, showed "Blocked firefox for 1 hour" and moved to the next app.
+
 ## Verification status
 
 | Check | Result |
@@ -304,7 +323,8 @@ Limit/Block disabled).
 | Exec-time placement (kernel harness, CI) | green at b61f2ca, all four jobs |
 | Member role, A-39 bounds, malformed-input tests, preview | green at e3bd094 on linux, packages and windows; the macOS job got no runner (cancelled after 15 min queued, no steps ran); last macOS pass b61f2ca |
 | Slow down after a quota (B-14.2) | green at e969e40 on all four jobs (macOS included); kernel and daemon checks run locally (below) |
-| Dashboard follows the signed-in role | local: unit tests, screenshots as admin, member and viewer; CI pending at 36849a1 |
+| Dashboard follows the signed-in role | green at 1546fb5 on linux, packages and windows (macOS was still queued when this was written); screenshots as admin, member and viewer |
+| Timed answers (B-12.2) | local: engine and JSON tests, the daemon end to end, dashboard screenshots; CI pending at bc0f814 |
 | Windows real desktop (TESTING-WINDOWS.md) | not run: needs a real machine |
 
 ## Next

@@ -337,7 +337,9 @@ sample-based; the triggering connection is now closed (fe90f83). Documented as n
 **B-12.2 More answers and context** · P2 · Acceptance: once / session / always / this network /
 for a period / block once / block always / advanced; publisher, destination, port, network,
 previous decisions; grouping; storm limits; timeout default; GUI disconnect safe · Status:
-partial: allow, allow once, block. "Allow once" is no longer remembered or reported as a new app
+partial: allow, allow once, block; allow or block for a while (bc0f814; 15 min / 1 h / 8 h in the dashboard,
+`nwl answer APP allow|block --for 1h`, `{"allow_for": SECS}` / `{"block_for": SECS}`, 1 min to 30
+days), then asked again (block: an expiring rule, the app not remembered). "Allow once" is no longer remembered or reported as a new app
 (A-22, d06165a, unit test).
 
 **B-12.3 System services exempt** · P0 · Evidence: A-16 · Status: done: ask mode doesn't hold

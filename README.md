@@ -170,7 +170,8 @@ nwl history [--range R] [--app PATH] [--csv]
 nwl remotes [--app PATH] [-n N]  remote hosts by traffic, per app or overall
 nwl events
 nwl ask [on|off]                 ask before new apps use the network; shows waiting apps
-nwl answer APP allow|once|block  answer for a waiting app
+nwl answer APP allow|once|block [--for 1h]
+                                 answer for a waiting app; with --for, ask again after that long
 nwl preset [add|remove NAME]     ready-made rule sets (hotspot-saver, calm-downloads, focus-hours)
 nwl export > backup.json          back up all rules and network choices
 nwl import backup.json [--merge]  restore them (replace, or add what's missing)
@@ -331,7 +332,7 @@ installs rules and reads traffic counters keeps root. Details:
 | POST | `/api/pause` | `{"paused": true}` pauses all rules, `false` resumes |
 | GET/PUT | `/api/settings` | daemon settings: `{"ask_new_apps": true}` |
 | GET | `/api/prompts` | new apps waiting for an answer |
-| POST | `/api/prompts/answer` | `{"app": PATH, "answer": "allow" \| "once" \| "block"}` |
+| POST | `/api/prompts/answer` | `{"app": PATH, "answer": "allow" \| "once" \| "block" \| {"allow_for": SECS} \| {"block_for": SECS}}` (60 s to 30 days, then asked again) |
 | GET | `/api/export` | backup of rules and network choices (JSON download) |
 | POST | `/api/import?mode=replace\|merge` | restore a backup |
 | GET | `/api/icon?app=PATH` | the app's icon (PNG or SVG), when its `.desktop` entry has one |
