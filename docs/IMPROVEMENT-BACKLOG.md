@@ -331,16 +331,18 @@ allowance.
 **B-14.2 Threshold actions** · P2 · Status: partial: warn at 80 %, block at 100 %; not: reduce
 bandwidth, ask, switch profile; thresholds not configurable.
 **B-14.3 Rollover robustness** · P0 · Evidence: A-41 · Acceptance: DST, time zone, restart,
-interrupted save tested · Status: partial (period keys tested, including clock steps back;
-crash-safe saves done; DST and time-zone changes not tested).
+interrupted save tested · Status: partial: period keys tested, including clock steps back;
+crash-safe saves done; period boundaries tested against real zone rules (`chrono-tz`, tests
+only): a 25-hour fall-back day, a month an hour short, a midnight skipped by DST · Open: a
+time-zone change (travel) that moves the local date back more than 2 hours starts the quota
+period over.
 **B-14.4 Forecasts** · P2 · Status: done for quotas: each quota reports when it starts over,
 its use by the end of the period at the pace so far, and when it runs out if sooner
 (`/api/quotas`, `nwl quotas`, the rules list). The pace counts only the time the quota was
 actually counted (a new rule, a mid-month install), and nothing is projected in the first hour
-or twentieth of the period · Limits: a straight-line pace, no weekday pattern; midnight skipped
-by a DST change is handled but not tested against a real zone database · Verified: unit
+or twentieth of the period · Limits: a straight-line pace, no weekday pattern · Verified: unit
 (`periods_and_forecasts`: month and year ends, leap February, ISO weeks, counting started
-mid-period), CLI against the demo daemon.
+mid-period; `periods_across_daylight_saving_changes`), CLI against the demo daemon.
 
 ## 15. DNS and destinations
 

@@ -13,3 +13,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 ipnet.workspace = true
 chrono.workspace = true
+
+[dev-dependencies]
+# Real time-zone rules (DST changes) for period tests only.
+chrono-tz = "0.10"

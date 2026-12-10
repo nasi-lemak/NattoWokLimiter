@@ -248,6 +248,28 @@ mod tests {
     }
 
     #[test]
+    fn periods_across_daylight_saving_changes() {
+        use chrono::TimeZone;
+        use chrono_tz::{America::New_York, America::Sao_Paulo, Europe::London};
+        let utc = |y, mo, d, h| chrono::Utc.with_ymd_and_hms(y, mo, d, h, 0, 0).unwrap().timestamp();
+        // New York falls back on 1 November 2026: that day has 25 hours.
+        let now = New_York.with_ymd_and_hms(2026, 11, 1, 12, 0, 0).unwrap();
+        let (start, end) = period_bounds(Period::Day, &now);
+        assert_eq!((start, end), (utc(2026, 11, 1, 4), utc(2026, 11, 2, 5)));
+        assert_eq!(end - start, 25 * 3600);
+        // London springs forward on 29 March 2026: March is an hour short.
+        let now = London.with_ymd_and_hms(2026, 3, 30, 9, 0, 0).unwrap();
+        assert_eq!(period_bounds(Period::Month, &now), (utc(2026, 3, 1, 0), utc(2026, 3, 31, 23)));
+        // São Paulo started DST at midnight on 4 November 2018: 00:00 never
+        // happened, so the day starts at 01:00 and has 23 hours.
+        let now = Sao_Paulo.with_ymd_and_hms(2018, 11, 4, 12, 0, 0).unwrap();
+        let (start, end) = period_bounds(Period::Day, &now);
+        assert_eq!((start, end), (utc(2018, 11, 4, 3), utc(2018, 11, 5, 2)));
+        // The week holding it starts on the Monday before, at midnight.
+        assert_eq!(period_bounds(Period::Week, &now).0, utc(2018, 10, 29, 3));
+    }
+
+    #[test]
     fn resets_on_new_period() {
         let mut q = QuotaTracker::default();
         q.record(1, "2026-10-12", 100);
