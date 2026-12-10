@@ -91,7 +91,8 @@ pub struct Engine {
     usage: UsageDb,
     /// Per-minute and per-hour traffic, machine-wide and per app.
     history: nwl_core::history::TrafficHistory,
-    known_apps: KnownApps,
+    /// Shared with [`PolicySnapshot`] so copying the policy stays cheap.
+    known_apps: Arc<KnownApps>,
     snapshot: Snapshot,
     /// Per-connection rate (up, down) in bytes/s over the last tick.
     conn_rates: HashMap<ConnKey, (u64, u64)>,
@@ -127,12 +128,18 @@ pub struct PolicySnapshot {
     pub rules: RuleSet,
     pub exhausted: Vec<RuleId>,
     pub snapshot: Snapshot,
+    pub known_apps: Arc<KnownApps>,
     pub version: String,
 }
 
 impl PolicySnapshot {
     pub fn policy(&self) -> Policy<'_> {
-        Policy { rules: &self.rules, exhausted_quotas: &self.exhausted, snapshot: &self.snapshot }
+        Policy {
+            rules: &self.rules,
+            exhausted_quotas: &self.exhausted,
+            snapshot: &self.snapshot,
+            known_apps: &self.known_apps,
+        }
     }
 }
 
@@ -234,7 +241,7 @@ impl Engine {
             quotas: store.recover(QUOTAS, &mut warnings).unwrap_or_default(),
             usage: store.recover(USAGE, &mut warnings).unwrap_or_default(),
             history: store.recover(HISTORY, &mut warnings).unwrap_or_default(),
-            known_apps: store.recover(KNOWN_APPS, &mut warnings).unwrap_or_default(),
+            known_apps: Arc::new(store.recover(KNOWN_APPS, &mut warnings).unwrap_or_default()),
             store,
             snapshot: Snapshot::default(),
             conn_rates: HashMap::new(),
@@ -424,9 +431,9 @@ impl Engine {
         // Turning asking off lets waiting apps go.
         if !settings.ask_new_apps {
             for p in std::mem::take(&mut self.pending) {
-                self.known_apps.insert(p.app);
+                Arc::make_mut(&mut self.known_apps).insert(p.app);
             }
-            self.known_apps.extend(std::mem::take(&mut self.allowed_once));
+            Arc::make_mut(&mut self.known_apps).extend(std::mem::take(&mut self.allowed_once));
             self.refresh_effective();
         }
         self.settings = settings;
@@ -443,14 +450,14 @@ impl Engine {
         let prompt = self.pending.remove(i);
         match answer {
             Answer::Allow => {
-                self.known_apps.insert(prompt.app);
+                Arc::make_mut(&mut self.known_apps).insert(prompt.app);
             }
             // Not remembered: asked again after a restart.
             Answer::Once => {
                 self.allowed_once.insert(prompt.app);
             }
             Answer::Block => {
-                self.known_apps.insert(prompt.app.clone());
+                Arc::make_mut(&mut self.known_apps).insert(prompt.app.clone());
                 let rule = serde_json::json!({
                     "name": format!("Block {}", prompt.name),
                     "match": {"app": nwl_core::rules::glob_escape(&prompt.app.0)},
@@ -655,13 +662,16 @@ impl Engine {
             // Waiting apps and apps allowed "this time" aren't known yet (and
             // not new either): an answer or a restart decides.
             let undecided = self.pending.iter().any(|p| p.app == app) || self.allowed_once.contains(&app);
-            if !undecided && self.known_apps.insert(app.clone()) && !self.suppress_new_app_events {
+            if !undecided
+                && Arc::make_mut(&mut self.known_apps).insert(app.clone())
+                && !self.suppress_new_app_events
+            {
                 let name = self.app_name(&app);
                 if self.settings.ask_new_apps
                     && (self.settings.ask_system_services || !process.is_system_service())
                 {
                     // Known only once answered: a restart asks again.
-                    self.known_apps.remove(&app);
+                    Arc::make_mut(&mut self.known_apps).remove(&app);
                     let since = chrono::Utc::now().timestamp_millis();
                     self.pending.push(Prompt { app: app.clone(), name: name.clone(), since });
                     self.push_event(EventKind::AskNewApp { app: app.clone(), name });
@@ -738,6 +748,7 @@ impl Engine {
             rules: p.rules.clone(),
             exhausted: p.exhausted_quotas.to_vec(),
             snapshot: self.snapshot.clone(),
+            known_apps: Arc::clone(&self.known_apps),
             version: self.policy_version(),
         }
     }
@@ -884,9 +895,19 @@ impl Engine {
 
     pub fn policy(&self) -> Policy<'_> {
         if self.status.paused {
-            return Policy { rules: &self.no_rules, exhausted_quotas: &[], snapshot: &self.snapshot };
+            return Policy {
+                rules: &self.no_rules,
+                exhausted_quotas: &[],
+                snapshot: &self.snapshot,
+                known_apps: &self.known_apps,
+            };
         }
-        Policy { rules: &self.effective, exhausted_quotas: &self.exhausted, snapshot: &self.snapshot }
+        Policy {
+            rules: &self.effective,
+            exhausted_quotas: &self.exhausted,
+            snapshot: &self.snapshot,
+            known_apps: &self.known_apps,
+        }
     }
 
     /// Open connections the current rules block, to be closed. Firewall
@@ -957,7 +978,7 @@ impl Engine {
         self.store.save(QUOTAS, &self.quotas)?;
         self.store.save(USAGE, &self.usage)?;
         self.store.save(HISTORY, &self.history)?;
-        self.store.save(KNOWN_APPS, &self.known_apps)?;
+        self.store.save(KNOWN_APPS, &*self.known_apps)?;
         self.store.save(IDENTITIES, &self.identities)?;
         self.dirty = false;
         Ok(())
@@ -1497,6 +1518,11 @@ mod tests {
         let mut e = Engine::new(Store::open(dir.clone()).unwrap(), 10).unwrap();
         assert_eq!(e.rules.rules.len(), 1);
         assert!(e.overview().last_event >= before_restart, "event ids never go backwards");
+        // Programs seen before the restart stay in the policy, so backends
+        // that install rules by path cover them before they run again.
+        let steam = AppId("/opt/steam/steam".into());
+        assert!(e.policy().known_apps.contains(&steam));
+        assert!(e.policy_snapshot().policy().known_apps.contains(&steam));
         let mut s = snap(0, 0, 0);
         s.processes.insert(
             10,

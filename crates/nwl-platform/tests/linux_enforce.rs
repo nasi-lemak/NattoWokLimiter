@@ -122,8 +122,15 @@ mod e2e {
             }
             thread::sleep(Duration::from_millis(200));
             let snap = Snapshot::default();
-            let report =
-                self.enforcer.apply(&Policy { rules, exhausted_quotas: &[], snapshot: &snap }).unwrap();
+            let report = self
+                .enforcer
+                .apply(&Policy {
+                    rules,
+                    exhausted_quotas: &[],
+                    snapshot: &snap,
+                    known_apps: &Default::default(),
+                })
+                .unwrap();
             assert!(report.warnings.is_empty(), "{:?}", report.warnings);
             let out = child.wait_with_output().unwrap();
             String::from_utf8(out.stdout).unwrap().trim().to_string()
@@ -185,7 +192,12 @@ mod e2e {
         };
         let global = rules(r#"{"match":{"remote":["192.0.2.0/24"]},"action":{"type":"block"}}"#);
         let snap = Snapshot::default();
-        let policy = Policy { rules: &global, exhausted_quotas: &[], snapshot: &snap };
+        let policy = Policy {
+            rules: &global,
+            exhausted_quotas: &[],
+            snapshot: &snap,
+            known_apps: &Default::default(),
+        };
         h.enforcer.apply(&policy).unwrap();
         check(
             "essential traffic accepted",

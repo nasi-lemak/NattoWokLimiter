@@ -414,7 +414,13 @@ mod tests {
         .unwrap()])
         .unwrap();
         let snap = Snapshot::default();
-        enf.apply(&Policy { rules: &rules, exhausted_quotas: &[], snapshot: &snap }).unwrap();
+        enf.apply(&Policy {
+            rules: &rules,
+            exhausted_quotas: &[],
+            snapshot: &snap,
+            known_apps: &Default::default(),
+        })
+        .unwrap();
         run(&mut mon, &mut acc, 3);
         assert!(steam(&acc) <= 520_000, "limited: {}", steam(&acc));
 
@@ -423,7 +429,13 @@ mod tests {
         )
         .unwrap()])
         .unwrap();
-        enf.apply(&Policy { rules: &block, exhausted_quotas: &[], snapshot: &snap }).unwrap();
+        enf.apply(&Policy {
+            rules: &block,
+            exhausted_quotas: &[],
+            snapshot: &snap,
+            known_apps: &Default::default(),
+        })
+        .unwrap();
         run(&mut mon, &mut acc, 3);
         assert_eq!(steam(&acc), 0);
     }

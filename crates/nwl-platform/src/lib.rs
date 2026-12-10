@@ -95,6 +95,10 @@ pub struct Policy<'a> {
     pub exhausted_quotas: &'a [RuleId],
     /// The latest observation, for backends that resolve apps from it.
     pub snapshot: &'a Snapshot,
+    /// Every program the daemon has seen, kept across restarts, so
+    /// backends that install rules by program path cover programs that
+    /// are not running right now.
+    pub known_apps: &'a BTreeSet<AppId>,
 }
 
 #[derive(Debug, Default, Clone)]

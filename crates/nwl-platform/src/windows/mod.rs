@@ -466,6 +466,7 @@ impl Enforcer for WindowsEnforcer {
     fn apply(&mut self, policy: &Policy<'_>) -> Result<EnforceReport> {
         self.known_apps
             .extend(policy.snapshot.processes.values().filter(|p| p.exe.is_some()).map(|p| p.app_id()));
+        self.known_apps.extend(policy.known_apps.iter().cloned());
         let plan = winplan::plan(policy.rules, policy.exhausted_quotas, &self.known_apps);
         let payload = plan.payload().to_string();
         let mut report = EnforceReport {
