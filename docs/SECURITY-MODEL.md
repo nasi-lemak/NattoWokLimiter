@@ -156,9 +156,12 @@ Stated plainly, so nobody relies on what isn't there:
   by path. A program can copy itself elsewhere, or (Linux) move itself back to a cgroup the user
   controls for up to one sampling interval; sockets it creates there aren't matched by app limits
   until it is placed again. Blocks close such connections at the next sample.
-* **Not a first-packet firewall yet.** A new process is classified at the next sample (1 s by
-  default). Its first packets may leave before an app rule applies. Address, port and protocol
-  rules apply from the first packet.
+* **Not strictly a first-packet firewall for app rules.** On Linux a program an app rule names is
+  placed in its cgroup when it starts (kernel process events, then a re-apply within
+  milliseconds), so connections it makes after starting up are covered; one made in the instant
+  between `exec` and placement is not. Where process events are unavailable (another network
+  namespace, such as most containers) placement waits for the next sample (1 s). Ask mode notices
+  new apps at the next sample. Address, port and protocol rules apply from the first packet.
 * **Domain rules match addresses**, learned from DNS answers seen on the machine. An answer is
   believed only if it matches a query this machine sent (server, client port, transaction id,
   question), and the kernel says the query was sent, not received. Someone who can *see* the

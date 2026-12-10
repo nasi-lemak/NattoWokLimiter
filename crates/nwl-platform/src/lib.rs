@@ -316,8 +316,8 @@ mod tests {
         #[cfg(target_os = "linux")]
         for on in [true, false] {
             monitors.push(linux::monitor_capabilities(on));
-            enforcers.push(linux::enforcer_capabilities(on, true));
-            enforcers.push(linux::enforcer_capabilities(on, false));
+            enforcers.push(linux::enforcer_capabilities(on, true, on));
+            enforcers.push(linux::enforcer_capabilities(on, false, !on));
         }
         for caps in &monitors {
             assert_eq!(ids(caps), MONITORING_IDS);
@@ -339,7 +339,7 @@ mod tests {
             |caps: Vec<Capability>, id: &str| caps.into_iter().find(|c| c.id == id).unwrap().support;
         assert_eq!(support(linux::monitor_capabilities(false), "udp_bytes"), Support::No);
         assert_eq!(support(linux::monitor_capabilities(true), "udp_bytes"), Support::Yes);
-        assert_eq!(support(linux::enforcer_capabilities(false, true), "block_app"), Support::No);
-        assert_eq!(support(linux::enforcer_capabilities(true, true), "block_app"), Support::Yes);
+        assert_eq!(support(linux::enforcer_capabilities(false, true, true), "block_app"), Support::No);
+        assert_eq!(support(linux::enforcer_capabilities(true, true, false), "block_app"), Support::Yes);
     }
 }

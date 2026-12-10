@@ -355,8 +355,11 @@ exactly are reported per rule (`nwl status`, `nwl rules`, and in the app), never
   needs `tc` from iproute2), so senders slow down as on a slower link. Download limits police (drop
   above the rate): that works well for TCP, but the first second can exceed the limit, because the
   kernel's bucket holds one second of rate, and UDP downloads lose packets instead of slowing down.
-* **Linux**: app rules apply from the next sample (1 s), not the first packet; connections opened
-  before a block are closed when it applies.
+* **Linux**: a program an app rule names is placed when it starts (kernel process events), so its
+  connections are normally covered from the start; one made in the same instant it starts can slip
+  through, and where process events are unavailable (most containers) rules apply from the next
+  sample (1 s). Connections opened before a block are closed when it applies. Ask mode notices new
+  apps at the next sample.
 * **Windows**: no download limits yet (they need a packet driver). Windows Firewall applies block
   rules before allow rules, so a `block` that an earlier `allow` overlaps isn't installed (it's
   reported). Byte counters cover TCP only. Real-desktop testing is still to do

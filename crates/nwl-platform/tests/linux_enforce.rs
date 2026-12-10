@@ -35,13 +35,19 @@ fn main() {
 /// * `up`: sends over TCP for `warmup + secs` seconds (the server counts);
 /// * `udp`: sends 1200-byte datagrams for `warmup + secs` seconds and prints
 ///   how many sends failed.
+///
+/// `soon-` before the mode waits only 0.1 s.
 fn client(args: &str) {
     use std::io::{Read, Write};
     use std::time::Instant;
     let (mode, rest) = args.split_once(',').expect("client mode");
     let parts: Vec<f64> = rest.split(',').map(|p| p.parse().expect("numeric client arg")).collect();
     let (port, secs, warmup) = (parts[0] as u16, parts[1], parts[2]);
-    std::thread::sleep(Duration::from_millis(700));
+    let (mode, wait) = match mode.strip_prefix("soon-") {
+        Some(mode) => (mode, 100),
+        None => (mode, 700),
+    };
+    std::thread::sleep(Duration::from_millis(wait));
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let end = Instant::now() + Duration::from_secs_f64(warmup + secs);
     if mode == "up" {
@@ -102,7 +108,7 @@ mod e2e {
     const CLIENT_NAME: &str = "nwl-e2e-client";
     use nwl_core::model::Snapshot;
     use nwl_core::rules::{Rule, RuleSet};
-    use nwl_platform::linux::LinuxEnforcer;
+    use nwl_platform::linux::{execwatch::ExecWatcher, LinuxEnforcer};
     use nwl_platform::{Enforcer, EnforcerOptions, Policy};
     use std::io::Write;
     use std::net::TcpListener;
@@ -226,6 +232,27 @@ mod e2e {
             String::from_utf8(out.stdout).unwrap().trim().to_string()
         }
 
+        /// Applies `rules` first, then starts the client with `args` and
+        /// never applies again: only placement at program start can catch it.
+        fn start_after(&mut self, rules: &RuleSet, args: &str) -> String {
+            let snap = Snapshot::default();
+            self.enforcer
+                .apply(&Policy {
+                    rules,
+                    exhausted_quotas: &[],
+                    snapshot: &snap,
+                    known_apps: &Default::default(),
+                })
+                .unwrap();
+            let child = Command::new(&self.client)
+                .env(CLIENT_ENV, args)
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn client");
+            let out = child.wait_with_output().unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        }
+
         /// Sends to the sink (`up` or `udp`) and returns what the client
         /// printed and the bytes per second the sink received after
         /// `warmup`.
@@ -261,9 +288,15 @@ mod e2e {
     }
 
     pub fn run() {
+        // Process events exist only in the first network namespace: open
+        // them before leaving it.
+        let exec = ExecWatcher::open().expect("process events (root)");
         isolate_network();
-        let enforcer = LinuxEnforcer::new(EnforcerOptions { include_loopback: true, ..Default::default() })
-            .expect("enforcer available (root, nft, cgroup v2)");
+        let enforcer = LinuxEnforcer::with_exec_watcher(
+            EnforcerOptions { include_loopback: true, ..Default::default() },
+            Some(exec),
+        )
+        .expect("enforcer available (root, nft, cgroup v2)");
         let client = client_binary();
         let received = Arc::new(AtomicU64::new(0));
         let mut h = Harness {
@@ -329,6 +362,13 @@ mod e2e {
 
         let blocked = h.run(&app(r#"{"type":"block"}"#), 1.0, 0.0);
         check("block", blocked.starts_with("error"), blocked);
+
+        // A program started after the rule, connecting 0.1 s later, with no
+        // apply in between: it is placed when it starts.
+        h.enforcer.clear().unwrap();
+        let blocked = h.start_after(&app(r#"{"type":"block"}"#), &format!("soon-down,{},1,0", h.port));
+        check("blocked from its start, without waiting for a sample", blocked.starts_with("error"), blocked);
+        h.enforcer.clear().unwrap();
 
         // systemd escapes dashes in unit names (`app-gnome-google\x2dchrome-…`).
         let escaped = Path::new("/sys/fs/cgroup").join(r"e2e-app\x2dnwl-test.scope");

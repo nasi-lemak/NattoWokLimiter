@@ -10,6 +10,7 @@
 mod cgroup;
 pub mod dnswatch;
 pub mod ebpf;
+pub mod execwatch;
 pub mod netman;
 pub mod nft;
 pub mod procfs;
@@ -68,12 +69,14 @@ use crate::{
     EnforceReport, Enforcer, EnforcerOptions, Error, Monitor, MonitorOptions, Policy, Result, RuleGap,
 };
 use nwl_core::model::{ConnKey, Connection, ProcessInfo, Protocol, Snapshot};
-use nwl_core::rules::RuleSet;
+use nwl_core::rules::{AppPattern, RuleId, RuleSet};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct LinuxMonitor {
@@ -379,7 +382,19 @@ impl Monitor for LinuxMonitor {
     }
 }
 
+/// Enforcement through nftables, cgroups and tc. Its state is shared with
+/// a thread that places programs named by app rules into their cgroup as
+/// soon as they start (see [`execwatch`]), instead of at the next sample.
 pub struct LinuxEnforcer {
+    core: Arc<Mutex<Core>>,
+    /// Whether programs are placed when they start (process events work here).
+    exec_events: bool,
+    stop: Arc<AtomicBool>,
+}
+
+struct Core {
+    /// The rules last applied, for applying again when a program starts.
+    last: Option<(RuleSet, Vec<RuleId>)>,
     opts: EnforcerOptions,
     cgroups: CgroupManager,
     /// nftables can match sockets by cgroup (`socket cgroupv2`, Linux 5.13+).
@@ -418,7 +433,104 @@ const NFT_TIMEOUT: Duration = Duration::from_secs(30);
 const VERIFY_EVERY: Duration = Duration::from_secs(10);
 
 impl LinuxEnforcer {
+    /// With process events when they are available (root, the initial
+    /// network namespace).
     pub fn new(opts: EnforcerOptions) -> Result<Self> {
+        let watcher = execwatch::ExecWatcher::open()
+            .inspect_err(|e| {
+                tracing::info!("not watching programs start ({e}); app rules apply from the next sample")
+            })
+            .ok();
+        Self::with_exec_watcher(opts, watcher)
+    }
+
+    pub fn with_exec_watcher(opts: EnforcerOptions, watcher: Option<execwatch::ExecWatcher>) -> Result<Self> {
+        let core = Arc::new(Mutex::new(Core::new(opts)?));
+        let stop = Arc::new(AtomicBool::new(false));
+        let exec_events = watcher.is_some();
+        if let Some(watcher) = watcher {
+            let (core, stop) = (Arc::downgrade(&core), stop.clone());
+            std::thread::Builder::new()
+                .name("exec-watch".into())
+                .spawn(move || watch_exec(core, watcher, stop))
+                .map_err(|e| Error::io("starting the exec watcher", e))?;
+        }
+        Ok(Self { core, exec_events, stop })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Core> {
+        self.core.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// How often the installed table is checked (tests use zero).
+    pub fn set_verify_interval(&mut self, every: Duration) {
+        self.lock().verify_every = every;
+    }
+}
+
+impl Drop for LinuxEnforcer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// How soon after one apply a program start may trigger the next: bursts
+/// (a build starting hundreds of programs) are taken together.
+const EXEC_APPLY_GAP: Duration = Duration::from_millis(50);
+
+/// Applies the last rules again whenever a program that an app rule names
+/// starts (or events were lost), so it is placed in its cgroup within
+/// milliseconds rather than at the next sample.
+fn watch_exec(core: std::sync::Weak<Mutex<Core>>, watcher: execwatch::ExecWatcher, stop: Arc<AtomicBool>) {
+    use execwatch::Events;
+    let proc_root = Path::new("/proc");
+    let mut last_apply: Option<Instant> = None;
+    while !stop.load(Ordering::Relaxed) {
+        let started = match watcher.read(false) {
+            Ok(Events::Idle) => continue,
+            Ok(Events::Lost) => None,
+            Ok(Events::Exec(pids)) => Some(pids),
+            Err(e) => {
+                tracing::warn!("stopped watching programs start: {e}");
+                return;
+            }
+        };
+        let Some(core) = core.upgrade() else { return };
+        let patterns: Vec<AppPattern> = {
+            let c = core.lock().unwrap_or_else(|p| p.into_inner());
+            let Some((rules, _)) = &c.last else { continue };
+            crate::app_scoped_rules(rules).filter_map(|r| r.matcher.app.clone()).collect()
+        };
+        if patterns.is_empty() {
+            continue;
+        }
+        let wanted = started.is_none_or(|pids| {
+            pids.iter().any(|&pid| {
+                procfs::process_info(proc_root, pid)
+                    .is_some_and(|p| patterns.iter().any(|a| a.matches_process(&p)))
+            })
+        });
+        if !wanted {
+            continue;
+        }
+        if let Some(gap) = last_apply.map(|t| EXEC_APPLY_GAP.saturating_sub(t.elapsed())) {
+            if !gap.is_zero() {
+                std::thread::sleep(gap);
+                // The apply below looks at every process anyway.
+                let _ = watcher.read(true);
+            }
+        }
+        let mut c = core.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((rules, exhausted)) = c.last.clone() else { continue };
+        if let Err(e) = c.apply(&rules, &exhausted) {
+            tracing::warn!("placing a program that just started: {e}");
+        }
+        last_apply = Some(Instant::now());
+    }
+}
+
+impl Core {
+    fn new(opts: EnforcerOptions) -> Result<Self> {
         let status = Command::new("nft")
             .arg("--version")
             .stdout(Stdio::null())
@@ -448,6 +560,7 @@ impl LinuxEnforcer {
             );
         }
         Ok(Self {
+            last: None,
             opts,
             cgroups,
             cgroup_match,
@@ -527,11 +640,6 @@ impl LinuxEnforcer {
         *sh = Shaper { shaped, classes, seen_up: up, foreign, fq_codel: sh.fq_codel };
     }
 
-    /// How often the installed table is checked (tests use zero).
-    pub fn set_verify_interval(&mut self, every: Duration) {
-        self.verify_every = every;
-    }
-
     /// Whether the installed table still holds what was installed: someone
     /// may have flushed the ruleset (`nft flush ruleset`, a firewall reload).
     fn intact(&self) -> bool {
@@ -607,7 +715,9 @@ fn run_nft(script: &str) -> Result<()> {
 }
 
 /// The enforcer's capabilities, with or without cgroup matching in nftables.
-pub fn enforcer_capabilities(apps: bool, queueing: bool) -> Vec<crate::Capability> {
+/// `exec_events`: programs are placed in their cgroup when they start, not
+/// only at samples.
+pub fn enforcer_capabilities(apps: bool, queueing: bool, exec_events: bool) -> Vec<crate::Capability> {
     use crate::{Capability as C, Support::*};
     let no_cgroup = "nftables here can't match cgroups (`socket cgroupv2`, Linux 5.13+): app rules are reported as not enforced";
     let policing = "policing: packets above the rate are dropped; sockets opened before the app was placed aren't limited";
@@ -623,7 +733,18 @@ pub fn enforcer_capabilities(apps: bool, queueing: bool) -> Vec<crate::Capabilit
         if queueing { "kernel test (TCP and UDP at 1 MB/s within 15 %, no send errors)" } else { "" };
     vec![
             if apps {
-                C::new("block_app", Yes, "nftables `socket cgroupv2`", "kernel test")
+                C::new(
+                    "block_app",
+                    Yes,
+                    if exec_events {
+                        "nftables `socket cgroupv2`; a program is placed when it starts (process events), \
+                         within milliseconds"
+                    } else {
+                        "nftables `socket cgroupv2`; a program is placed at the next sample (process events \
+                         unavailable here, as in most containers)"
+                    },
+                    if exec_events { "kernel test (blocked without a sample)" } else { "kernel test" },
+                )
             } else {
                 C::new("block_app", No, no_cgroup, "")
             },
@@ -655,7 +776,8 @@ pub fn enforcer_capabilities(apps: bool, queueing: bool) -> Vec<crate::Capabilit
 
 impl Enforcer for LinuxEnforcer {
     fn capabilities(&self) -> Vec<crate::Capability> {
-        enforcer_capabilities(self.cgroup_match, self.shaper.is_some())
+        let c = self.lock();
+        enforcer_capabilities(c.cgroup_match, c.shaper.is_some(), self.exec_events)
     }
 
     fn name(&self) -> &'static str {
@@ -663,11 +785,27 @@ impl Enforcer for LinuxEnforcer {
     }
 
     fn apply(&mut self, policy: &Policy<'_>) -> Result<EnforceReport> {
+        let mut c = self.lock();
+        let last = (policy.rules.clone(), policy.exhausted_quotas.to_vec());
+        let report = c.apply(&last.0, &last.1);
+        c.last = Some(last);
+        report
+    }
+
+    fn clear(&mut self) -> Result<()> {
+        let mut c = self.lock();
+        c.last = None;
+        c.clear()
+    }
+}
+
+impl Core {
+    fn apply(&mut self, rules: &RuleSet, exhausted: &[RuleId]) -> Result<EnforceReport> {
         let mut report = EnforceReport::default();
         let targets = if self.cgroup_match {
-            self.cgroups.sync(policy.rules, &mut report.warnings, &mut report.gaps)
+            self.cgroups.sync(rules, &mut report.warnings, &mut report.gaps)
         } else {
-            for rule in crate::app_scoped_rules(policy.rules) {
+            for rule in crate::app_scoped_rules(rules) {
                 report.gaps.push(RuleGap {
                     rule: rule.id,
                     reason: "matching apps needs Linux 5.13 or newer (nftables `socket cgroupv2`)".into(),
@@ -676,11 +814,11 @@ impl Enforcer for LinuxEnforcer {
             BTreeMap::new()
         };
         let recheck = self.installed.is_some() && self.verified_at.elapsed() >= self.verify_every;
-        self.sync_shaping(policy.rules, recheck, &mut report.warnings);
+        self.sync_shaping(rules, recheck, &mut report.warnings);
         let ruleset = nft::render(&nft::RenderInput {
             table: nft::TABLE,
-            rules: policy.rules,
-            exhausted_quotas: policy.exhausted_quotas,
+            rules,
+            exhausted_quotas: exhausted,
             app_cgroups: &targets,
             include_loopback: self.opts.include_loopback,
             api_port: self.opts.api_port,

@@ -55,7 +55,7 @@ what an ISP meters); `tcp_info` and EStats count TCP payload.
 | Ask before a new app connects | ◐ held from the next sample (≤ 1 s); the connection that triggered it is closed | ◐ same; only IPv4 TCP connections can be closed | ✘ |
 | Already-open connections when a block applies | ✔ implemented (closed via sock_diag destroy) | ◐ IPv4 TCP closed; IPv6 and UDP flows continue until they end | ✘ |
 | Already-open connections when a limit applies | ✘ sockets created before the process was placed aren't limited | ✘ | ✘ |
-| New process of a limited/blocked app | ◐ classified at the next sample (≤ 1 s) | ◐ firewall applies by program path at connect time once the rule is installed | ✘ |
+| New process of a limited/blocked app | ◐ placed when it starts (process events): blocked with no sample in between in the kernel test; a connection in the same instant can slip; next sample (≤ 1 s) without process events (containers) | ◐ firewall applies by program path at connect time once the rule is installed | ✘ |
 | Essential traffic never blocked | ✔ verified (DHCP, DHCPv6, ND/RA, MLD, PMTU; API port on loopback) | ✘ (Windows Firewall rules are scoped to programs/addresses the user named) | — |
 | Loopback | excluded unless `--include-loopback` | excluded by Windows Firewall rules' scope | — |
 | Containers / other network namespaces | ✘ not covered (A-32) | — | — |

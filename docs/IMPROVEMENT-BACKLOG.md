@@ -190,8 +190,14 @@ covered (A-32); PID reuse open · Verified: kernel (short-lived) · Limits: list
 Components: `linux/ebpf.rs`, new cgroup `connect`/`sendmsg` and `cgroup_skb` programs ·
 Acceptance: app rules decided in the kernel at socket creation/connect, TCP and UDP, v4/v6, first
 datagram; nftables kept as fallback; UI reports which is active ·
-Status: not started (today: next sample, ≤ 1 s; blocks close earlier connections) ·
-Limits: until then the docs and UI say "not a first-packet firewall".
+Status: partial: programs named by app rules are placed when they start (process events
+connector, `linux/execwatch.rs`; a re-apply at most every 50 ms), so the gap is the instant
+between `exec` and placement instead of up to a second; a decision inside the kernel at
+`connect` is still to do ·
+Verified: kernel harness: a client started after a block rule, connecting 0.1 s later, is blocked
+with no apply in between (and connects freely with the watcher off); parsing unit-tested ·
+Limits: process events exist only in the initial network namespace (not in most containers:
+next sample there, reported in capabilities); ask mode is still sample-based.
 
 **B-6.2 True shaping** · P1 · Evidence: A-30 · Acceptance: queue-based upload and download
 shaping (EDT/`fq` or HTB+IFB), no changes to unrelated qdiscs, TCP and UDP benchmarked ·
