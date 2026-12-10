@@ -60,6 +60,7 @@ keeps the evidence.
 | A-46 | fixed (tested) | d06165a | `csv_fields_are_never_formulas` |
 | A-47 | fixed (tested) | dff17a3 | `browser_login_and_cross_site` |
 | A-48 | fixed (tested) | ec2750e | `stays_under_the_cap` (4 MiB, one older file) |
+| A-51 | fixed (tested) | 4c23394 | app cgroups carry a `trusted.` xattr mark; cleanup and sync skip unmarked `nwl-*` cgroups (`cleanup_only_touches_cgroups_nwld_made`, real-kernel `linux_enforce` as root) |
 | A-53 | mitigated | d06165a | saturating rate, quota and warning arithmetic; user values are not capped |
 | A-54 | mitigated | d06165a | rules built from an app path escape `*`, `?`, `[`; name-only identities still match any process of that name |
 | A-56 | fixed (tested) | 87b1fba | `command_line_is_consistent` fails on the old code |
