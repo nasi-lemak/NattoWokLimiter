@@ -290,6 +290,11 @@ pub struct DaemonSettings {
     /// Hold apps using the network for the first time until the user answers.
     #[serde(default)]
     pub ask_new_apps: bool,
+    /// Ask about system services too (see `ProcessInfo::is_system_service`).
+    /// Off by default: holding a DHCP client, time sync or the resolver
+    /// until someone answers can take the machine off the network.
+    #[serde(default)]
+    pub ask_system_services: bool,
     /// Local accounts in these groups get administrator sessions on Unix:
     /// they can change rules. (`root`, and the account the daemon runs as,
     /// always can.) Windows uses membership of Administrators instead.
@@ -303,7 +308,12 @@ pub struct DaemonSettings {
 
 impl Default for DaemonSettings {
     fn default() -> Self {
-        Self { ask_new_apps: false, admin_groups: default_admin_groups(), local_viewers: false }
+        Self {
+            ask_new_apps: false,
+            ask_system_services: false,
+            admin_groups: default_admin_groups(),
+            local_viewers: false,
+        }
     }
 }
 

@@ -265,11 +265,28 @@ impl NwlApp {
                     "An app using the network for the first time is blocked until you allow it. \
                      It is noticed within a second, so its very first packets may get through.",
                 );
+            let before_system = s.ask_system_services;
+            if s.ask_new_apps {
+                ui.indent("ask-system", |ui| {
+                    ui.checkbox(&mut s.ask_system_services, "Also ask about system services").on_hover_text(
+                        "Programs run by the system (root or system accounts; on Windows, programs in the \
+                         Windows folder). Holding the network service, time sync or the DNS resolver until \
+                         you answer can take this computer offline.",
+                    );
+                });
+            }
             if s.ask_new_apps != before {
                 let done = if s.ask_new_apps {
                     "New apps will wait for your answer"
                 } else {
                     "New apps are allowed"
+                };
+                self.act("PUT", "/api/settings", serde_json::to_value(&s).ok(), done);
+            } else if s.ask_system_services != before_system {
+                let done = if s.ask_system_services {
+                    "System services will wait for your answer too"
+                } else {
+                    "System services are allowed"
                 };
                 self.act("PUT", "/api/settings", serde_json::to_value(&s).ok(), done);
             }

@@ -280,7 +280,10 @@ previous decisions; grouping; storm limits; timeout default; GUI disconnect safe
 partial: allow, allow once, block. "Allow once" is no longer remembered or reported as a new app
 (A-22, d06165a, unit test).
 
-**B-12.3 System services exempt** · P0 · Evidence: A-16 · Status: not started.
+**B-12.3 System services exempt** · P0 · Evidence: A-16 · Status: done: ask mode doesn't hold
+programs run by root or system accounts (uid < 1000), or on Windows programs in the Windows folder,
+unless `ask_system_services` is set (dashboard checkbox, `nwl ask --system-services on`) ·
+Verified: unit · Limits: a program a user runs with sudo counts as a system service.
 
 ## 13. Bandwidth management
 

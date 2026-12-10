@@ -105,6 +105,26 @@ impl ProcessInfo {
             None => AppId(self.name.clone()),
         }
     }
+
+    /// Part of the operating system rather than an app a person started:
+    /// on Unix, run by root or a system account (uid below 1000); on Windows,
+    /// a program under the Windows folder (only administrators can put one
+    /// there) or the kernel's "System" process.
+    pub fn is_system_service(&self) -> bool {
+        #[cfg(windows)]
+        {
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            let root = format!("{}\\", root.trim_end_matches('\\')).to_lowercase();
+            match &self.exe {
+                Some(exe) => exe.to_string_lossy().to_lowercase().starts_with(&root),
+                None => self.pid == 4,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.uid.is_some_and(|uid| uid < 1000)
+        }
+    }
 }
 
 /// Stable identifier of an application: its executable path, or its process

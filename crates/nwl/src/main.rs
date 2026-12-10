@@ -258,6 +258,10 @@ enum Cmd {
     Ask {
         #[arg(value_enum)]
         set: Option<OnOff>,
+        /// Ask about system services too (root and system accounts; on
+        /// Windows, programs in the Windows folder). Off by default.
+        #[arg(long, value_enum)]
+        system_services: Option<OnOff>,
     },
     /// Answer about an app waiting to use the network.
     Answer {
@@ -959,14 +963,24 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 table(&headers, &rows, &[2, 3, 6]);
             }
         }
-        Cmd::Ask { set } => {
-            if let Some(set) = set {
+        Cmd::Ask { set, system_services } => {
+            if set.is_some() || system_services.is_some() {
                 let mut settings = c.get("/api/settings")?;
-                settings["ask_new_apps"] = json!(matches!(set, OnOff::On));
+                if let Some(set) = set {
+                    settings["ask_new_apps"] = json!(matches!(set, OnOff::On));
+                }
+                if let Some(system) = system_services {
+                    settings["ask_system_services"] = json!(matches!(system, OnOff::On));
+                }
                 c.call("PUT", "/api/settings", Some(settings))?;
             }
-            let on = c.get("/api/settings")?["ask_new_apps"] == true;
+            let settings = c.get("/api/settings")?;
+            let on = settings["ask_new_apps"] == true;
             println!("ask before new apps use the network: {}", if on { "on" } else { "off" });
+            if on {
+                let system = settings["ask_system_services"] == true;
+                println!("  system services too: {}", if system { "yes" } else { "no (they are allowed)" });
+            }
             let prompts = c.get("/api/prompts")?;
             for p in prompts.as_array().into_iter().flatten() {
                 println!(

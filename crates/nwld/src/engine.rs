@@ -657,7 +657,9 @@ impl Engine {
             let undecided = self.pending.iter().any(|p| p.app == app) || self.allowed_once.contains(&app);
             if !undecided && self.known_apps.insert(app.clone()) && !self.suppress_new_app_events {
                 let name = self.app_name(&app);
-                if self.settings.ask_new_apps {
+                if self.settings.ask_new_apps
+                    && (self.settings.ask_system_services || !process.is_system_service())
+                {
                     // Known only once answered: a restart asks again.
                     self.known_apps.remove(&app);
                     let since = chrono::Utc::now().timestamp_millis();
@@ -1824,6 +1826,30 @@ mod tests {
         invalid.rules.push(rule(r#"{"action":{"type":"limit"}}"#));
         assert!(other.import(invalid, false).is_err());
         assert_eq!(other.rules.rules.len(), 1, "unchanged after a failed import");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn system_services_are_not_held_unless_asked() {
+        let system = |ms| {
+            let mut s = snap(ms, 0, 0);
+            s.processes.get_mut(&9).unwrap().uid = Some(0); // run by root
+            s
+        };
+        let mut e = Engine::new(temp_store("ask-system"), 10).unwrap();
+        e.ingest(Snapshot::default(), at(12));
+        e.set_settings(DaemonSettings { ask_new_apps: true, ..DaemonSettings::default() }).unwrap();
+        e.ingest(system(0), at(12));
+        assert!(e.prompts().is_empty(), "a system service isn't held");
+        assert!(e.events_since(0).iter().any(|ev| matches!(ev.kind, EventKind::NewApp { .. })));
+
+        let mut e = Engine::new(temp_store("ask-system-too"), 10).unwrap();
+        e.ingest(Snapshot::default(), at(12));
+        let settings =
+            DaemonSettings { ask_new_apps: true, ask_system_services: true, ..DaemonSettings::default() };
+        e.set_settings(settings).unwrap();
+        e.ingest(system(0), at(12));
+        assert_eq!(e.prompts().len(), 1, "held when asked to");
     }
 
     #[test]
