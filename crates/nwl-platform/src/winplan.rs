@@ -507,6 +507,18 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_on_several_programs_says_each_gets_the_rate() {
+        let set = rules(r#"[{"id":1,"match":{"app":"*steam*"},"action":{"type":"limit","upload":"1MB/s"}}]"#);
+        let known: BTreeSet<AppId> = [r"C:\Steam\steam.exe", r"C:\Steam\steamwebhelper.exe"]
+            .iter()
+            .map(|p| AppId(p.to_string()))
+            .collect();
+        let p = plan(&set, &[], &known);
+        assert_eq!(p.qos.len(), 2, "one policy per program");
+        assert!(p.gaps.iter().any(|g| g.rule == 1 && g.reason.contains("each of its 2 programs separately")));
+    }
+
+    #[test]
     fn unseen_programs_are_reported() {
         let set = rules(r#"[{"id":1,"match":{"app":"steam.exe"},"action":{"type":"block"}}]"#);
         let p = plan(&set, &[], &BTreeSet::new());
