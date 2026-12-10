@@ -143,7 +143,13 @@ pause and clear paths as recovery.
 **B-5.7 Policy validation, dry run, preview, conflict detection** · P0/P2
 Acceptance: validate before applying (done: invalid rules rejected; invalid stored rules skipped
 with a warning); dry-run of a rule set; preview of what changes; conflict and redundancy
-detection · Status: partial (validation only) · Depends on: B-11.2 · Verified: unit.
+detection · Status: partial: validation; the simulator (`nwl simulate`, GUI) answers what the
+current rules decide for one connection; redundancy detection (9595bf0): an allow/block rule
+whose every direction an earlier, always-applying, at-least-as-broad rule already decides is
+flagged in `nwl rules` and the GUI with the rule that takes its traffic (conservative: globs,
+schedules and network conditions never count as covering). Open: dry run of a whole rule set
+and a before/after preview of an edit; overlap between limits · Depends on: B-11.2 ·
+Verified: unit (`rules_that_never_decide_are_found`), CLI against the demo daemon.
 
 **B-5.8 Last-known-good snapshots** · P1 · Status: partial (`.bak` of every state file; import
 can restore a backup) · Limits: no named snapshots or one-click rollback of rules.
