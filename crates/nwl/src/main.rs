@@ -789,6 +789,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             } else {
                 table(&["ID", "", "NAME", "RULE"], &rows, &[]);
             }
+            let parsed: Vec<Rule> = serde_json::from_value(rules.clone()).unwrap_or_default();
+            if let Ok(set) = nwl_core::rules::RuleSet::new(parsed) {
+                for (rule, by) in set.shadowed() {
+                    println!("* rule #{rule} never decides anything: rule #{by} comes first and covers everything it matches (move it above #{by})");
+                }
+            }
             for g in &gaps {
                 println!(
                     "* rule #{} is not (fully) enforced: {}",

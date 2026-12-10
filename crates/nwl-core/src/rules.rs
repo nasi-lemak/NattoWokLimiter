@@ -235,6 +235,30 @@ pub struct MatchCtx<'a> {
 }
 
 impl Matcher {
+    /// Whether this matches everything `other` matches. Conservative: says
+    /// no when it can't tell (different globs, say).
+    pub fn covers(&self, other: &Matcher) -> bool {
+        fn same<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
+            a.is_none() || a == b
+        }
+        let ports = |mine: &[PortRange], theirs: &[PortRange]| {
+            mine.is_empty()
+                || (!theirs.is_empty()
+                    && theirs.iter().all(|t| mine.iter().any(|m| m.start <= t.start && t.end <= m.end)))
+        };
+        let remote = self.remote.is_empty()
+            || (!other.remote.is_empty()
+                && other.remote.iter().all(|o| self.remote.iter().any(|m| m.contains(o))));
+        let domains =
+            self.domains.is_empty() || (self.domains == other.domains && self.remote == other.remote);
+        same(&self.app, &other.app)
+            && same(&self.protocol, &other.protocol)
+            && same(&self.uid, &other.uid)
+            && remote
+            && domains
+            && ports(&self.remote_ports, &other.remote_ports)
+            && ports(&self.local_ports, &other.local_ports)
+    }
     pub fn matches(&self, ctx: &MatchCtx<'_>) -> bool {
         self.mismatch(ctx).is_none()
     }
@@ -540,6 +564,16 @@ impl Rule {
         parts.join(" · ")
     }
 
+    /// The directions an allow or block rule decides (none for others).
+    fn decides(&self) -> (bool, bool) {
+        match self.action {
+            Action::Allow | Action::Block { direction: Direction::Both } => (true, true),
+            Action::Block { direction: Direction::In } => (true, false),
+            Action::Block { direction: Direction::Out } => (false, true),
+            _ => (false, false),
+        }
+    }
+
     /// Whether a temporary rule has run out at `now` (unix seconds).
     pub fn expired(&self, now: i64) -> bool {
         self.expires_at.is_some_and(|t| t <= now)
@@ -717,6 +751,38 @@ impl RuleSet {
             None => d.access_rule = d.outgoing.or(d.incoming),
         }
         d
+    }
+
+    /// Allow and block rules that can never decide anything, each with the
+    /// earlier rule that takes everything it would match: one that always
+    /// applies (no schedule or network condition) and covers its matcher,
+    /// in every direction it decides.
+    pub fn shadowed(&self) -> Vec<(RuleId, RuleId)> {
+        let mut out = Vec::new();
+        for (i, rule) in self.rules.iter().enumerate() {
+            let (incoming, outgoing) = rule.decides();
+            if !rule.enabled || !(incoming || outgoing) {
+                continue;
+            }
+            let earlier = self.rules[..i].iter().filter(|e| {
+                e.enabled && e.schedule.is_none() && e.network.is_none() && e.matcher.covers(&rule.matcher)
+            });
+            let (mut by_in, mut by_out) = (None, None);
+            for e in earlier {
+                let (i, o) = e.decides();
+                if i && by_in.is_none() {
+                    by_in = Some(e.id);
+                }
+                if o && by_out.is_none() {
+                    by_out = Some(e.id);
+                }
+            }
+            let covered = (!incoming || by_in.is_some()) && (!outgoing || by_out.is_some());
+            if let (true, Some(by)) = (covered, if outgoing { by_out } else { by_in }) {
+                out.push((rule.id, by));
+            }
+        }
+        out
     }
 
     /// Whether `decision` blocks traffic in `direction` (`Both`: in both).
@@ -1050,6 +1116,27 @@ mod tests {
         let c = conn("8.8.8.8:443", 5000);
         let d = none.decide(&MatchCtx { conn: &c, process: None }, &[]);
         assert_eq!((d.access_rule, d.blocked, d.incoming), (None, false, None));
+    }
+
+    #[test]
+    fn rules_that_never_decide_are_found() {
+        let set = RuleSet::new(vec![
+            rule(r#"{"id":1,"match":{"app":"firefox"},"action":{"type":"allow"}}"#),
+            rule(r#"{"id":2,"match":{"app":"firefox","remote":["10.0.0.0/8"]},"action":{"type":"block"}}"#),
+            rule(r#"{"id":3,"match":{"remote":["192.168.0.0/16"]},"action":{"type":"block","direction":"in"}}"#),
+            rule(r#"{"id":4,"match":{"remote":["192.168.1.0/24"],"remote_ports":[443]},"action":{"type":"block"}}"#),
+            rule(r#"{"id":5,"match":{"remote":["192.168.1.0/24"]},"action":{"type":"block","direction":"in"}}"#),
+            rule(r#"{"id":6,"match":{"app":"steam"},"action":{"type":"block"},"schedule":{"days":["sat"]}}"#),
+            rule(r#"{"id":7,"match":{"app":"steam"},"action":{"type":"allow"}}"#),
+            rule(r#"{"id":8,"match":{"app":"firefox"},"action":{"type":"limit","download":1000}}"#),
+            rule(r#"{"id":9,"match":{"app":"*fox"},"action":{"type":"block"}}"#),
+        ])
+        .unwrap();
+        // 2: firefox is always allowed first. 5: rule 3 already decides
+        // incoming for that network. 4 blocks outgoing too, which 3 leaves:
+        // not shadowed. 7: rule 6 has a schedule. 8 is a limit. 9: a glob
+        // can't be compared.
+        assert_eq!(set.shadowed(), [(2, 1), (5, 3)]);
     }
 
     #[test]

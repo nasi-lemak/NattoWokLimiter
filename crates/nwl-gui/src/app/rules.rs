@@ -337,6 +337,7 @@ impl NwlApp {
             });
             return;
         }
+        let shadowed = nwl_core::rules::RuleSet::new(rules.clone()).map(|s| s.shadowed()).unwrap_or_default();
         let mut op: Option<(u64, &str, usize)> = None;
         egui::ScrollArea::vertical().id_salt("rules").show(ui, |ui| {
             for (i, r) in rules.iter().enumerate() {
@@ -355,6 +356,16 @@ impl NwlApp {
                             }
                             ui.label(t);
                             ui.weak(format!("{} · {}", r.action_summary(), r.scope_summary()));
+                            if let Some((_, by)) = shadowed.iter().find(|(id, _)| *id == r.id) {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "⚠ Never decides: rule #{by} comes first and covers everything this matches. \
+                                         Move it above rule #{by} to make it count."
+                                    ))
+                                    .small()
+                                    .color(col_accent()),
+                                );
+                            }
                             if r.enabled {
                                 for g in gaps.iter().filter(|g| g.rule == r.id) {
                                     ui.label(

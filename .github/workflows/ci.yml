@@ -114,8 +114,9 @@ jobs:
           if ($q.AppPathNameMatchCondition -ne $odd) { throw "QoS policy has program '$($q.AppPathNameMatchCondition)'" }
           if ($q.ThrottleRateAction -ne 8000000) { throw "QoS rate is $($q.ThrottleRateAction)" }
           # The limit's download half isn't possible here and must say so.
-          $status = target\release\nwl.exe --json status | ConvertFrom-Json
-          if (-not ($status.enforcement.gaps | Where-Object reason -like '*download*')) { throw "download gap not reported" }
+          # Status is recorded once the whole apply returns, which can be a
+          # moment after the policy itself shows up.
+          WaitFor { (target\release\nwl.exe --json status | ConvertFrom-Json).enforcement.gaps | Where-Object reason -like '*download*' } "the download gap in status"
           # Deleting a rule removes what it installed; the rest stays.
           $limit = (target\release\nwl.exe --json rules | ConvertFrom-Json) | Where-Object { $_.action.type -eq 'limit' }
           target\release\nwl.exe rm $limit.id
