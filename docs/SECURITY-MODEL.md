@@ -134,9 +134,12 @@ Stated plainly, so nobody relies on what isn't there:
 * **Not a first-packet firewall yet.** A new process is classified at the next sample (1 s by
   default). Its first packets may leave before an app rule applies. Address, port and protocol
   rules apply from the first packet.
-* **Domain rules match addresses**, learned from DNS answers seen on the machine. **Open issue
-  (A-17):** answers aren't yet matched to queries, so a device on the local network could forge
-  answers and steer which addresses a domain rule covers. DNS over HTTPS/TLS is invisible.
+* **Domain rules match addresses**, learned from DNS answers seen on the machine. An answer is
+  believed only if it matches a query this machine sent (server, client port, transaction id,
+  question), and the kernel says the query was sent, not received. Someone who can *see* the
+  query on the network can still race a forged answer, as with any unencrypted DNS. Names are
+  checked to be host names; at most 32 names are kept per address. DNS over HTTPS/TLS is
+  invisible.
 * No rate limiting on the API beyond the session and code caps (local callers only).
 * A user with an admin role can do anything the daemon can do to the network; that is the point of
   the role.

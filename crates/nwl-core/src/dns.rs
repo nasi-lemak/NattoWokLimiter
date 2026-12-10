@@ -9,6 +9,11 @@
 //!
 //! Encrypted DNS (DNS over HTTPS or TLS, used by some browsers) can't be
 //! seen; addresses only learned that way stay unnamed.
+//!
+//! An answer is believed only if it matches a query this machine sent
+//! ([`QueryTracker`]): same server, client port, transaction id and
+//! question. Otherwise anyone who can send a packet to the machine could
+//! decide which addresses a domain rule covers.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -21,6 +26,10 @@ const MIN_TTL: u32 = 300;
 /// ...and at most this long.
 const MAX_TTL: u32 = 6 * 3600;
 const MAX_ENTRIES: usize = 50_000;
+/// Names kept per address (shared hosting can put many on one address).
+const MAX_NAMES_PER_IP: usize = 32;
+/// CNAME chain length followed in one answer.
+const MAX_CHAIN: usize = 16;
 
 /// A domain in a rule: `example.com` matches it and every subdomain;
 /// patterns with `*` are globs (`ads*.example.net`). Case is ignored.
@@ -112,7 +121,17 @@ impl DnsCache {
             let name = name.trim_end_matches('.').to_ascii_lowercase();
             match names.iter_mut().find(|(n, _)| *n == name) {
                 Some(entry) => entry.1 = entry.1.max(expires),
-                None => names.push((name, expires)),
+                None => {
+                    if names.len() >= MAX_NAMES_PER_IP {
+                        // Make room by dropping the name that expires first.
+                        names.retain(|(_, e)| *e > now);
+                        if names.len() >= MAX_NAMES_PER_IP {
+                            let first = (0..names.len()).min_by_key(|&i| names[i].1).unwrap_or(0);
+                            names.remove(first);
+                        }
+                    }
+                    names.push((name, expires));
+                }
             }
         }
     }
@@ -162,6 +181,61 @@ fn normalize(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// A DNS message's transaction id, whether it is a response, and the first
+/// question's name (lowercase).
+pub fn header(msg: &[u8]) -> Option<(u16, bool, String)> {
+    if msg.len() < 12 || u16::from_be_bytes([msg[4], msg[5]]) == 0 {
+        return None;
+    }
+    let (name, _) = read_name(msg, 12)?;
+    Some((u16::from_be_bytes([msg[0], msg[1]]), msg[2] & 0x80 != 0, name))
+}
+
+/// One side of a UDP DNS exchange, as seen in a packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Exchange {
+    pub server: IpAddr,
+    pub client: IpAddr,
+    pub client_port: u16,
+    pub id: u16,
+}
+
+/// Queries this machine sent recently, so only their answers are believed.
+#[derive(Debug, Default)]
+pub struct QueryTracker {
+    /// Question name and when the query was sent (ms, any monotonic clock).
+    pending: HashMap<Exchange, (String, u64)>,
+}
+
+impl QueryTracker {
+    /// How long an answer may take.
+    const WAIT_MS: u64 = 15_000;
+    const MAX_PENDING: usize = 4096;
+
+    /// Records a query sent by this machine.
+    pub fn sent(&mut self, exchange: Exchange, question: String, now_ms: u64) {
+        if self.pending.len() >= Self::MAX_PENDING {
+            self.pending.retain(|_, (_, at)| now_ms.saturating_sub(*at) < Self::WAIT_MS);
+            if self.pending.len() >= Self::MAX_PENDING {
+                return;
+            }
+        }
+        self.pending.insert(exchange, (question, now_ms));
+    }
+
+    /// Whether a response answers a query we sent; each query is answered
+    /// once.
+    pub fn answers(&mut self, exchange: Exchange, question: &str, now_ms: u64) -> bool {
+        match self.pending.get(&exchange) {
+            Some((q, at)) if q == question && now_ms.saturating_sub(*at) < Self::WAIT_MS => {
+                self.pending.remove(&exchange);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The address answers of a DNS response message (UDP payload).
 pub fn parse_response(msg: &[u8]) -> Option<Vec<Answer>> {
     if msg.len() < 12 || msg[2] & 0x80 == 0 {
@@ -202,7 +276,7 @@ pub fn parse_response(msg: &[u8]) -> Option<Vec<Answer>> {
             }
             5 => {
                 let (target, _) = read_name(msg, data_at)?;
-                if chain.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                if chain.len() < MAX_CHAIN && chain.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
                     chain.push(target);
                 }
             }
@@ -235,6 +309,11 @@ fn read_name(msg: &[u8], mut pos: usize) -> Option<(String, usize)> {
             continue;
         }
         let label = msg.get(pos + 1..pos + 1 + len)?;
+        // Host names only (IDNs arrive as `xn--` ASCII): anything else, such
+        // as control characters, makes the whole message ignored.
+        if !label.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_') {
+            return None;
+        }
         labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
         pos += 1 + len;
     }
@@ -271,6 +350,53 @@ mod tests {
         m.extend_from_slice(&[0xc0, cdn_at, 0, 28, 0, 1, 0, 0, 1, 0x2c, 0, 16]);
         m.extend_from_slice(&"2606:2800:220:1::248".parse::<Ipv6Addr>().unwrap().octets());
         m
+    }
+
+    #[test]
+    fn only_answers_to_our_queries_count() {
+        let ex = Exchange {
+            server: "192.0.2.53".parse().unwrap(),
+            client: "10.0.0.2".parse().unwrap(),
+            client_port: 40000,
+            id: 0x1234,
+        };
+        let mut t = QueryTracker::default();
+        assert!(!t.answers(ex, "www.example.com", 0), "never asked");
+        t.sent(ex, "www.example.com".into(), 0);
+        assert!(!t.answers(Exchange { id: 0x1235, ..ex }, "www.example.com", 10), "other id");
+        assert!(!t.answers(Exchange { client_port: 40001, ..ex }, "www.example.com", 10), "other port");
+        assert!(!t.answers(Exchange { server: "192.0.2.66".parse().unwrap(), ..ex }, "www.example.com", 10));
+        assert!(!t.answers(ex, "evil.example.com", 10), "other question");
+        assert!(t.answers(ex, "www.example.com", 10));
+        assert!(!t.answers(ex, "www.example.com", 20), "answered once");
+        t.sent(ex, "www.example.com".into(), 0);
+        assert!(!t.answers(ex, "www.example.com", 60_000), "too late");
+        for i in 0..5000u16 {
+            t.sent(Exchange { id: i, ..ex }, "x.example".into(), 100_000);
+        }
+        assert!(t.pending.len() <= QueryTracker::MAX_PENDING);
+    }
+
+    #[test]
+    fn header_and_hostile_names() {
+        let m = response();
+        assert_eq!(header(&m), Some((0x1234, true, "www.example.com".to_string())));
+        let mut bad = m.clone();
+        bad[13] = 0x1b; // an escape character in the question
+        assert_eq!(header(&bad), None);
+        assert_eq!(parse_response(&bad), None);
+    }
+
+    #[test]
+    fn names_per_address_are_capped() {
+        let mut c = DnsCache::default();
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        for i in 0..100 {
+            c.insert(&Answer { ip, names: vec![format!("site{i}.example")], ttl: 600 + i }, 0);
+        }
+        let names = c.names(ip, 1);
+        assert_eq!(names.len(), MAX_NAMES_PER_IP);
+        assert!(names.contains(&"site99.example"), "the newest stay");
     }
 
     #[test]

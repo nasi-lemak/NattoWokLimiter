@@ -30,7 +30,7 @@ keeps the evidence.
 | A-07 | fixed (tested) | dff17a3 | FIFO and oversized entries in `untrusted_entries_are_contained` |
 | A-08 | fixed (CI) | 3ccfc74 | staged generations; Windows CI checks that deleting one rule removes only its objects |
 | A-09 | mitigated | 3ccfc74 | a block an earlier allow may overlap is not installed and reported per rule (no lockout, no silent broadening). Allow-then-block still can't be expressed with Windows Firewall alone |
-| A-10 | mitigated | this commit | the enforcer runs outside the engine lock on an owned policy copy; re-apply requests coalesced (unit test). Saves still hold the lock |
+| A-10 | mitigated | 87b1fba | the enforcer runs outside the engine lock on an owned policy copy; re-apply requests coalesced (unit test). Saves still hold the lock |
 | A-11 | fixed (tested) | fe90f83 | shared runner with deadline and kill |
 | A-12 | fixed (tested) | dff17a3 | `damaged_file_falls_back_to_backup`, `unreadable_without_backup_starts_empty` |
 | A-13 | fixed (tested) | fe90f83 | real-kernel harness deletes the table and checks it is reinstalled and reported |
@@ -38,6 +38,7 @@ keeps the evidence.
 | A-15 | fixed (tested) | dff17a3 | `second_instance_is_refused`; manual run |
 | A-16 | mitigated | fe90f83, 3ccfc74 | essential-traffic safelist (harness checks it loads); `nwld --clear`; ask mode still holds system services |
 | A-18 | mitigated | 3ccfc74 | rules whose program hasn't been seen are reported per rule; known programs aren't persisted yet |
+| A-17 | fixed (tested) | next commit | answers believed only for this host's own queries; `believes_only_answers_to_our_queries` (real kernel) ignores forged and unsolicited answers; names validated and capped |
 | A-31 | fixed (tested) | fe90f83 | probe at start; without support app rules are gaps |
 | A-33 | fixed (tested) | 3ccfc74 | `ExecStopPost`, prerm, rpm script; manual: `kill -9` then `nwld --clear` removes the table |
 | A-34 | fixed (CI) | 3ccfc74 | failure actions; uninstall leaves no rules (Windows CI); rules kept over shutdown (needs a real machine to observe) |
@@ -47,7 +48,7 @@ keeps the evidence.
 | A-43 | fixed | 3ccfc74 | `panic = "abort"` in release builds |
 | A-45 | fixed (tested) | dff17a3 | `control_characters_are_removed` |
 | A-47 | fixed (tested) | dff17a3 | `browser_login_and_cross_site` |
-| A-56 | fixed (tested) | this commit | `command_line_is_consistent` fails on the old code |
+| A-56 | fixed (tested) | 87b1fba | `command_line_is_consistent` fails on the old code |
 | A-55 | mitigated | 3ccfc74 | Windows firewall/QoS output is now checked in CI; Linux with an existing connection isn't |
 | G-01 | open | | capability matrix: [PLATFORM-CAPABILITIES.md](PLATFORM-CAPABILITIES.md) written; not yet in the API/UI |
 | G-03 | fixed | | [SECURITY-MODEL.md](SECURITY-MODEL.md) |

@@ -66,6 +66,14 @@ global `--json` flag); fixed with a test that validates the whole command line.
 *Checked*: unit tests (coalescing, versions, CLI definition); measured rule-to-kernel latency
 18–34 ms and idle/2,000-connection CPU and memory ([BENCHMARKS.md](BENCHMARKS.md)).
 
+### DNS answers must match our queries (A-17)
+
+The DNS watcher now also sees queries, records those the kernel marks as sent by this machine,
+and believes only received answers that match one. Names must be host names; at most 32 per
+address; CNAME chains capped.
+*Checked*: unit tests (tracker, hostile names, caps); real-kernel test with a forged answer (wrong
+id) and an unsolicited one, both ignored.
+
 ## Verification status
 
 | Check | Result |
@@ -79,7 +87,6 @@ global `--json` flag); fixed with a test that validates the whole command line.
 ## Next
 
 1. Windows CI result for the firewall/QoS checks; fix whatever it finds.
-3. A-17: trust DNS answers only for queries this host sent (B-15.1).
 4. A-20/A-21/A-41: counting edge cases and clock jumps (B-9.2, B-9.3).
 5. A-22/A-23: allow-once and one-click block placement (B-12.2, B-11.5).
 6. Rule simulator (B-11.2) and `/api/capabilities` (B-3.3).

@@ -26,7 +26,7 @@ pill). A rule is never translated into a broader or narrower one without saying 
 | Short-lived sockets (open and close between samples) | ✔ verified (`short_lived_sockets_are_attributed`) | ✘ | ✘ | ✘ |
 | Machine totals per interface | ✔ verified (`/proc/net/dev`) | ✔ | ✔ implemented (`GetIfTable2`) | ✘ |
 | RTT per connection | ✔ (TCP, `tcp_info`) | ✔ | ✘ | ✘ |
-| DNS names for connections | ✔ implemented (answers watched with a raw socket; spoofable, A-17) | lookups only | lookups only | ✘ |
+| DNS names for connections | ✔ verified (answers matched to this machine's own queries; kernel test with forged and unsolicited answers) | lookups only | lookups only | ✘ |
 | App names and icons | ✔ implemented (`.desktop` entries) | ✔ | ✔ implemented (version info, embedded icon) | ✘ |
 | Network / metered detection | ✔ implemented (NetworkManager over D-Bus) | ✔ | ✔ implemented (connection cost) | ✘ |
 

@@ -283,7 +283,11 @@ interrupted save tested · Status: partial (period keys tested; crash-safe saves
 
 ## 15. DNS and destinations
 
-**B-15.1 Trust DNS answers only for own queries** · P0 · Evidence: A-17 · Status: not started.
+**B-15.1 Trust DNS answers only for own queries** · P0 · Evidence: A-17 · Status: done: answers
+must match a query this host sent (server, port, id, question); host-name labels only; names per
+address and CNAME chains capped · Verified: unit, kernel (forged and unsolicited answers ignored) ·
+Limits: on-path attackers can still race answers (plain DNS); answers to containers' queries
+aren't believed (they aren't sent by this host).
 **B-15.2 TCP DNS, CNAME chains, TTL, IDN** · P2 · Status: partial (UDP answers with TTL and CNAMEs;
 TCP DNS and IDN display not done).
 **B-15.3 Limits documented** · P1 · Status: partial: README and capability matrix say domain rules
