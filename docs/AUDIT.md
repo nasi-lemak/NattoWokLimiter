@@ -45,6 +45,9 @@ keeps the evidence.
 | A-22 | fixed (tested) | d06165a | `new_apps_wait_for_an_answer` checks no new-app event and nothing remembered |
 | A-23 | fixed (tested) | d06165a | quick block and "Block" answer at index 0; `usage_rates_and_app_rules` checks an earlier allow shows the app unblocked |
 | A-24 | fixed (tested) | ec2750e | `schedules_run_while_traffic_cant_be_read` |
+| A-26 | fixed (tested) | fa97f71 | each direction is decided by the first allow/block rule covering it, used-up quotas first, as nftables does (`each_direction_is_decided_like_the_firewall_does`, simulator test). Windows Firewall blocks win over allows regardless of order; that remains reported per rule |
+| A-27 | fixed (tested) | 7055795 | usage is dropped when the rule under its id matches other traffic, has another period or isn't a quota; a new cap or name keeps it (`usage_stays_with_the_traffic_it_counted`) |
+| A-28 | fixed (tested) | 9b4ac41 | `domains` + `remote` now both must hold: only answers inside the networks are used (`domain_rules_become_addresses`) |
 | A-31 | fixed (tested) | fe90f83 | probe at start; without support app rules are gaps |
 | A-33 | fixed (tested) | 3ccfc74 | `ExecStopPost`, prerm, rpm script; manual: `kill -9` then `nwld --clear` removes the table |
 | A-34 | fixed (CI pending) | 3ccfc74, 53ff081 | failure actions; uninstall leaves no rules (Windows CI); rules kept over shutdown (needs a real machine to observe) |
