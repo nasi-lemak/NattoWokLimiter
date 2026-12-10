@@ -135,6 +135,57 @@ pub struct EnforcerOptions {
     /// Also police loopback traffic (off by default: throttling localhost
     /// breaks local IPC and is almost never what users want).
     pub include_loopback: bool,
+    /// The daemon's own TCP port, always reachable over loopback so rules
+    /// can't lock the user out of the dashboard.
+    pub api_port: Option<u16>,
+}
+
+/// Runs a helper (`nft`, `powershell.exe`) with `input` on stdin, killing it
+/// after `timeout` so a hung helper can't freeze the engine. Its error
+/// output (capped) becomes the error message.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn run_piped(
+    mut cmd: std::process::Command,
+    input: &[u8],
+    timeout: std::time::Duration,
+    what: &str,
+) -> Result<()> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Error::io(format!("start {what}"), e))?;
+    let mut stderr = child.stderr.take().expect("piped");
+    let errors = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = (&mut stderr).take(64 * 1024).read_to_string(&mut text);
+        text
+    });
+    {
+        let mut stdin = child.stdin.take().expect("piped");
+        let _ = stdin.write_all(input);
+        // Dropping stdin closes it, so the helper sees the end of its input.
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().map_err(|e| Error::io(format!("wait for {what}"), e))? {
+            Some(status) => break status,
+            None if std::time::Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Other(format!("{what} didn't finish within {timeout:?}")));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    };
+    let errors = errors.join().unwrap_or_default();
+    if !status.success() {
+        return Err(Error::Other(format!("{what} failed: {}", errors.trim())));
+    }
+    Ok(())
 }
 
 /// The native monitor for this OS.

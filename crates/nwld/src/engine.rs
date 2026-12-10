@@ -93,6 +93,8 @@ pub struct Engine {
     snapshot: Snapshot,
     /// Per-connection rate (up, down) in bytes/s over the last tick.
     conn_rates: HashMap<ConnKey, (u64, u64)>,
+    /// Open connections already handed out to be closed (each is tried once).
+    cut: std::collections::HashSet<ConnKey>,
     /// A representative process per app, for matching app patterns.
     app_samples: HashMap<AppId, ProcessInfo>,
     /// Friendly names and icons (from `.desktop` entries), looked up once
@@ -198,6 +200,7 @@ impl Engine {
             store,
             snapshot: Snapshot::default(),
             conn_rates: HashMap::new(),
+            cut: Default::default(),
             app_samples: HashMap::new(),
             catalog: None,
             app_info: HashMap::new(),
@@ -652,6 +655,34 @@ impl Engine {
             return Policy { rules: &self.no_rules, exhausted_quotas: &[], snapshot: &self.snapshot };
         }
         Policy { rules: &self.effective, exhausted_quotas: &self.exhausted, snapshot: &self.snapshot }
+    }
+
+    /// Open connections the current rules block, to be closed. Firewall
+    /// rules only stop new connections (Windows) or match the cgroup a
+    /// socket was *created* in (Linux), so a connection opened before a
+    /// block, an exhausted quota or an "ask" applied would otherwise carry
+    /// on. Each connection is returned once; loopback is left alone, as
+    /// the firewall does by default. Nothing while paused or failing.
+    pub fn connections_to_cut(&mut self) -> Vec<ConnKey> {
+        if self.status.paused || !self.status.enforcing || self.status.error.is_some() {
+            return Vec::new();
+        }
+        let open: std::collections::HashSet<&ConnKey> =
+            self.snapshot.connections.iter().filter(|c| !c.closed).map(|c| &c.key).collect();
+        self.cut.retain(|k| open.contains(k));
+        let mut out = Vec::new();
+        for conn in &self.snapshot.connections {
+            if conn.closed || conn.key.remote.is_none() || conn.is_loopback() || self.cut.contains(&conn.key)
+            {
+                continue;
+            }
+            let process = self.snapshot.process_of(conn);
+            if self.effective.decide(&MatchCtx { conn, process }, &self.exhausted).blocked {
+                self.cut.insert(conn.key.clone());
+                out.push(conn.key.clone());
+            }
+        }
+        out
     }
 
     /// Pauses or resumes all rules. While paused nothing is blocked or
@@ -1183,6 +1214,25 @@ mod tests {
         assert_eq!(e.status.warnings, vec!["eBPF unavailable".to_string(), "rule 3: x".to_string()]);
         e.record_enforcement(Ok(EnforceReport::default()));
         assert_eq!(e.status.warnings, vec!["eBPF unavailable".to_string()]);
+    }
+
+    #[test]
+    fn connections_a_new_block_covers_are_cut_once() {
+        let mut e = Engine::new(temp_store("cut"), 10).unwrap();
+        e.status.enforcing = true;
+        e.ingest(snap(0, 0, 0), at(12));
+        assert!(e.connections_to_cut().is_empty(), "nothing blocks it yet");
+        e.add_rule(serde_json::from_str(r#"{"match":{"app":"steam"},"action":{"type":"block"}}"#).unwrap())
+            .unwrap();
+        let cut = e.connections_to_cut();
+        assert_eq!(cut, vec![e.snapshot.connections[0].key.clone()]);
+        assert!(e.connections_to_cut().is_empty(), "asked once");
+        e.set_paused(true);
+        e.cut.clear();
+        assert!(e.connections_to_cut().is_empty(), "never while paused");
+        e.set_paused(false);
+        e.status.error = Some("nft failed".into());
+        assert!(e.connections_to_cut().is_empty(), "never while the block itself failed");
     }
 
     #[test]

@@ -89,7 +89,8 @@ fn backends(args: &Args) -> anyhow::Result<Backends> {
     if args.monitor_only {
         return Ok((monitor, Box::new(NullEnforcer), None));
     }
-    let opts = EnforcerOptions { include_loopback: args.include_loopback };
+    let opts =
+        EnforcerOptions { include_loopback: args.include_loopback, api_port: Some(args.listen.port()) };
     match nwl_platform::native_enforcer(opts) {
         Ok(enforcer) => Ok((monitor, enforcer, None)),
         Err(e) => {
@@ -127,6 +128,11 @@ fn run_engine(
                 let mut eng = lock();
                 eng.ingest(snap, chrono::Local::now());
                 apply(&mut eng, &mut enforcer);
+                for key in eng.connections_to_cut() {
+                    if let Err(e) = monitor.close(&key) {
+                        tracing::debug!("closing a blocked connection: {e}");
+                    }
+                }
                 if last_save.elapsed() > Duration::from_secs(30) {
                     if let Err(e) = eng.save() {
                         tracing::error!("saving state: {e:#}");

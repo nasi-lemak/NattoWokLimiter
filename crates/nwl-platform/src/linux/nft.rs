@@ -2,12 +2,17 @@
 //!
 //! Layout of the generated `inet` table:
 //!
-//! 1. loopback is accepted first unless loopback policing is enabled;
-//! 2. every limit rule (they all apply, see `nwl_core::rules`), each backed by
+//! 1. loopback is accepted first unless loopback policing is enabled (the
+//!    daemon's own API port always is);
+//! 2. essential traffic is accepted: DHCP and DHCPv6, IPv6 neighbour and
+//!    router discovery and MLD, and "packet too big" / "fragmentation
+//!    needed" (path MTU discovery). Blocking these breaks the network for
+//!    every app, including the ones the rules allow, so no rule can;
+//! 3. every limit rule (they all apply, see `nwl_core::rules`), each backed by
 //!    a named `limit` object so a rule spanning several cgroups or address
 //!    families shares one budget;
-//! 3. drops for exhausted quotas;
-//! 4. access rules in order, `accept` / `drop`, first match wins.
+//! 4. drops for exhausted quotas;
+//! 5. access rules in order, `accept` / `drop`, first match wins.
 //!
 //! Egress is policed in the `output` hook, ingress in `input`. Policing
 //! (dropping above the rate) is used instead of queueing: TCP reacts to the
@@ -37,7 +42,11 @@ pub struct RenderInput<'a> {
     /// cgroups holding the processes each app-scoped rule targets.
     pub app_cgroups: &'a BTreeMap<RuleId, Vec<CgroupRef>>,
     pub include_loopback: bool,
+    pub api_port: Option<u16>,
 }
+
+/// Comment marking the always-accepted essential traffic.
+pub const ESSENTIAL: &str = "nwl essential";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hook {
@@ -81,12 +90,44 @@ pub fn render(input: &RenderInput<'_>) -> String {
         let _ = writeln!(s, "\t\ttype filter hook {name} priority filter; policy accept;");
         if !input.include_loopback {
             let _ = writeln!(s, "\t\t{iface} \"lo\" accept");
+        } else if let Some(port) = input.api_port {
+            let _ = writeln!(s, "\t\t{iface} \"lo\" tcp dport {port} accept comment \"{ESSENTIAL}: API\"");
+            let _ = writeln!(s, "\t\t{iface} \"lo\" tcp sport {port} accept comment \"{ESSENTIAL}: API\"");
+        }
+        for (what, rule) in essential(*hook) {
+            let _ = writeln!(s, "\t\t{rule} accept comment \"{ESSENTIAL}: {what}\"");
         }
         s.push_str(body);
         s.push_str("\t}\n");
     }
     s.push_str("}\n");
     s
+}
+
+/// Traffic the network itself needs, per hook.
+fn essential(hook: Hook) -> [(&'static str, &'static str); 4] {
+    match hook {
+        Hook::Output => [
+            ("DHCP", "udp sport 68 udp dport 67"),
+            ("DHCPv6", "udp sport 546 udp dport 547"),
+            (
+                "IPv6 neighbour discovery",
+                "icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, packet-too-big, \
+                 mld-listener-report, mld-listener-done, mld2-listener-report }",
+            ),
+            ("path MTU", "icmp type destination-unreachable icmp code frag-needed"),
+        ],
+        Hook::Input => [
+            ("DHCP", "udp sport 67 udp dport 68"),
+            ("DHCPv6", "udp sport 547 udp dport 546"),
+            (
+                "IPv6 neighbour discovery",
+                "icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, nd-redirect, \
+                 packet-too-big, mld-listener-query }",
+            ),
+            ("path MTU", "icmp type destination-unreachable icmp code frag-needed"),
+        ],
+    }
 }
 
 /// The verdict a rule contributes to a hook, declaring named objects it
@@ -219,6 +260,7 @@ mod tests {
             exhausted_quotas: exhausted,
             app_cgroups: &cgs,
             include_loopback: false,
+            api_port: None,
         })
     }
 
@@ -245,6 +287,8 @@ mod tests {
         cgs.insert(2, vec![cg("a/nwl-curl-1", 2), cg("b/nwl-curl-1", 2)]);
         cgs.insert(3, vec![cg("nwl-steam-2", 1)]);
         let out = render_with(&set, &[3], cgs);
+        // The essential-traffic preamble has its own test.
+        let out: String = out.lines().filter(|l| !l.contains(ESSENTIAL)).map(|l| format!("{l}\n")).collect();
         let expected = "\
 table inet nwltest
 delete table inet nwltest
@@ -272,6 +316,37 @@ table inet nwltest {
 }
 ";
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn essential_traffic_comes_before_every_rule() {
+        let set = rules(r#"[{"id":1,"action":{"type":"block"}}]"#);
+        let render = |include_loopback| {
+            render(&RenderInput {
+                table: "nwltest",
+                rules: &set,
+                exhausted_quotas: &[],
+                app_cgroups: &BTreeMap::new(),
+                include_loopback,
+                api_port: Some(7657),
+            })
+        };
+        let out = render(false);
+        for chain in out.split("\tchain ").skip(1) {
+            let lines: Vec<&str> = chain.lines().collect();
+            let first_rule = lines.iter().position(|l| l.contains("nwl rule")).unwrap();
+            let essentials: Vec<usize> =
+                lines.iter().enumerate().filter(|(_, l)| l.contains(ESSENTIAL)).map(|(i, _)| i).collect();
+            assert_eq!(essentials.len(), 4, "{chain}");
+            assert!(essentials.iter().all(|i| *i < first_rule), "{chain}");
+        }
+        assert!(out.contains("udp sport 68 udp dport 67 accept"));
+        assert!(out.contains("udp sport 67 udp dport 68 accept"));
+        assert!(!out.contains("dport 7657"), "loopback is accepted whole");
+        let policed = render(true);
+        assert!(policed.contains("oifname \"lo\" tcp dport 7657 accept"));
+        assert!(policed.contains("iifname \"lo\" tcp sport 7657 accept"));
+        assert!(!policed.contains("oifname \"lo\" accept"));
     }
 
     #[test]

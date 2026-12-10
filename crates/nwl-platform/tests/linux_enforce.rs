@@ -106,11 +106,20 @@ mod e2e {
 
     impl Harness {
         fn run(&mut self, rules: &RuleSet, secs: f64, warmup: f64) -> String {
+            self.run_in(rules, secs, warmup, None)
+        }
+
+        /// Like `run`, with the client first placed in `cgroup` (a path
+        /// under /sys/fs/cgroup), as systemd would have started it.
+        fn run_in(&mut self, rules: &RuleSet, secs: f64, warmup: f64, cgroup: Option<&Path>) -> String {
             let child = Command::new(&self.client)
                 .env(CLIENT_ENV, format!("{},{secs},{warmup}", self.port))
                 .stdout(Stdio::piped())
                 .spawn()
                 .expect("spawn client");
+            if let Some(cg) = cgroup {
+                std::fs::write(cg.join("cgroup.procs"), child.id().to_string()).expect("move client");
+            }
             thread::sleep(Duration::from_millis(200));
             let snap = Snapshot::default();
             let report =
@@ -138,7 +147,7 @@ mod e2e {
     }
 
     pub fn run() {
-        let enforcer = LinuxEnforcer::new(EnforcerOptions { include_loopback: true })
+        let enforcer = LinuxEnforcer::new(EnforcerOptions { include_loopback: true, ..Default::default() })
             .expect("enforcer available (root, nft, cgroup v2)");
         let client = client_binary();
         let mut h = Harness { enforcer, client: client.clone(), port: serve_forever() };
@@ -155,6 +164,44 @@ mod e2e {
 
         let blocked = h.run(&app(r#"{"type":"block"}"#), 1.0, 0.0);
         check("block", blocked.starts_with("error"), blocked);
+
+        // systemd escapes dashes in unit names (`app-gnome-google\x2dchrome-…`).
+        let escaped = Path::new("/sys/fs/cgroup").join(r"e2e-app\x2dnwl-test.scope");
+        std::fs::create_dir_all(&escaped).unwrap();
+        let blocked = h.run_in(&app(r#"{"type":"block"}"#), 1.0, 0.0, Some(&escaped));
+        check("block in a systemd-escaped cgroup", blocked.starts_with("error"), blocked);
+        h.enforcer.clear().unwrap();
+        // The client may still be exiting; an empty cgroup can be removed.
+        for _ in 0..50 {
+            if std::fs::remove_dir(&escaped).is_ok() || !escaped.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        let listing = |what: &str| {
+            let out = Command::new("nft").args(["list", "table", "inet", "nattowok"]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).contains(what)
+        };
+        let global = rules(r#"{"match":{"remote":["192.0.2.0/24"]},"action":{"type":"block"}}"#);
+        let snap = Snapshot::default();
+        let policy = Policy { rules: &global, exhausted_quotas: &[], snapshot: &snap };
+        h.enforcer.apply(&policy).unwrap();
+        check(
+            "essential traffic accepted",
+            listing("udp sport 68 udp dport 67 accept"),
+            "DHCP in the table".into(),
+        );
+        // Someone flushes the firewall (`nft flush ruleset`, a reload).
+        Command::new("nft").args(["delete", "table", "inet", "nattowok"]).status().unwrap();
+        h.enforcer.set_verify_interval(Duration::ZERO);
+        let report = h.enforcer.apply(&policy).unwrap();
+        check(
+            "reinstalled after an external flush",
+            listing("192.0.2.0/24") && report.warnings.iter().any(|w| w.contains("reinstalled")),
+            format!("{:?}", report.warnings),
+        );
+        h.enforcer.set_verify_interval(Duration::from_secs(10));
 
         h.enforcer.clear().unwrap();
         let after = h.bytes(&none, 1.0, 0.0);

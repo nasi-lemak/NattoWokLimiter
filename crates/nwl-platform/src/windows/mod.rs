@@ -15,11 +15,10 @@ use nwl_core::model::{
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
-use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
@@ -430,43 +429,11 @@ const POWERSHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// matter) with `input` on standard input. stderr is read on its own thread
 /// so a chatty failure can't deadlock the pipes; a hung PowerShell is killed.
 fn run_powershell(script: &str, input: &str) -> Result<()> {
-    let mut child = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"])
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"])
         .arg(winplan::encoded_command(script))
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::io("spawn powershell.exe", e))?;
-    let mut stderr = child.stderr.take().expect("piped");
-    let errors = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = std::io::Read::read_to_string(&mut std::io::Read::take(&mut stderr, 64 * 1024), &mut text);
-        text
-    });
-    {
-        let mut stdin = child.stdin.take().expect("piped");
-        let _ = stdin.write_all(input.as_bytes());
-        // Dropping stdin closes it: the script's ReadToEnd returns.
-    }
-    let deadline = std::time::Instant::now() + POWERSHELL_TIMEOUT;
-    let status = loop {
-        match child.try_wait().map_err(|e| Error::io("wait for powershell.exe", e))? {
-            Some(status) => break status,
-            None if std::time::Instant::now() > deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Error::Other(format!("PowerShell didn't finish within {POWERSHELL_TIMEOUT:?}")));
-            }
-            None => std::thread::sleep(std::time::Duration::from_millis(50)),
-        }
-    };
-    let errors = errors.join().unwrap_or_default();
-    if !status.success() {
-        return Err(Error::Other(format!("PowerShell failed: {}", errors.trim())));
-    }
-    Ok(())
+        .creation_flags(CREATE_NO_WINDOW);
+    crate::run_piped(cmd, input.as_bytes(), POWERSHELL_TIMEOUT, "PowerShell")
 }
 
 /// A generation tag that differs from every earlier one, also across

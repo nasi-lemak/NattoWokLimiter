@@ -28,14 +28,16 @@ pub(crate) fn skip_unless_required(why: &str) {
     eprintln!("skipping: {why}");
 }
 
-use crate::{EnforceReport, Enforcer, EnforcerOptions, Error, Monitor, MonitorOptions, Policy, Result};
+use crate::{
+    EnforceReport, Enforcer, EnforcerOptions, Error, Monitor, MonitorOptions, Policy, Result, RuleGap,
+};
 use nwl_core::model::{ConnKey, Connection, ProcessInfo, Protocol, Snapshot};
-use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct LinuxMonitor {
     proc_root: PathBuf,
@@ -275,8 +277,23 @@ impl Monitor for LinuxMonitor {
 pub struct LinuxEnforcer {
     opts: EnforcerOptions,
     cgroups: CgroupManager,
-    last_ruleset: Option<String>,
+    /// nftables can match sockets by cgroup (`socket cgroupv2`, Linux 5.13+).
+    cgroup_match: bool,
+    /// What was last installed: the ruleset plus the ids of the cgroups it
+    /// names (see [`CgroupManager::id`]).
+    installed: Option<String>,
+    /// Rules in the installed table, to check it is still intact.
+    installed_rules: usize,
+    verified_at: Instant,
+    verify_every: Duration,
+    /// When the table was found changed outside NattoWok Limiter.
+    tampered_at: Option<Instant>,
 }
+
+/// `nft` must answer within this; a hung `nft` must not freeze the engine.
+const NFT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the installed table is checked against what was installed.
+const VERIFY_EVERY: Duration = Duration::from_secs(10);
 
 impl LinuxEnforcer {
     pub fn new(opts: EnforcerOptions) -> Result<Self> {
@@ -290,32 +307,61 @@ impl LinuxEnforcer {
         }
         let mut cgroups = CgroupManager::detect()?;
         cgroups.release_stale();
-        Ok(Self { opts, cgroups, last_ruleset: None })
+        let cgroup_match = probe_cgroup_match();
+        if !cgroup_match {
+            tracing::warn!(
+                "nftables can't match sockets by cgroup (needs Linux 5.13+); app rules won't be enforced"
+            );
+        }
+        Ok(Self {
+            opts,
+            cgroups,
+            cgroup_match,
+            installed: None,
+            installed_rules: 0,
+            verified_at: Instant::now(),
+            verify_every: VERIFY_EVERY,
+            tampered_at: None,
+        })
+    }
+
+    /// How often the installed table is checked (tests use zero).
+    pub fn set_verify_interval(&mut self, every: Duration) {
+        self.verify_every = every;
+    }
+
+    /// Whether the installed table still holds what was installed: someone
+    /// may have flushed the ruleset (`nft flush ruleset`, a firewall reload).
+    fn intact(&self) -> bool {
+        let Ok(out) =
+            Command::new("nft").args(["list", "table", "inet", nft::TABLE]).stderr(Stdio::null()).output()
+        else {
+            return true; // can't tell; don't churn
+        };
+        out.status.success() && count_rules(&String::from_utf8_lossy(&out.stdout)) == self.installed_rules
     }
 }
 
+/// Rules (and essential-traffic entries) in an nft listing or script.
+fn count_rules(text: &str) -> usize {
+    text.matches("comment \"nwl ").count()
+}
+
+/// Checks that nftables accepts `socket cgroupv2` (checked, not applied).
+fn probe_cgroup_match() -> bool {
+    let script = format!(
+        "table inet {0}_probe {{\n\tchain probe {{\n\t\tsocket cgroupv2 level 0 \"/\" accept\n\t}}\n}}\n",
+        nft::TABLE
+    );
+    let mut cmd = Command::new("nft");
+    cmd.args(["-c", "-f", "-"]);
+    crate::run_piped(cmd, script.as_bytes(), NFT_TIMEOUT, "nft").is_ok()
+}
+
 fn run_nft(script: &str) -> Result<()> {
-    let mut child = Command::new("nft")
-        .args(["-f", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::io("spawn nft", e))?;
-    child
-        .stdin
-        .take()
-        .expect("piped")
-        .write_all(script.as_bytes())
-        .map_err(|e| Error::io("write nft script", e))?;
-    let out = child.wait_with_output().map_err(|e| Error::io("wait for nft", e))?;
-    if !out.status.success() {
-        return Err(Error::Other(format!(
-            "nft rejected the ruleset: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(())
+    let mut cmd = Command::new("nft");
+    cmd.args(["-f", "-"]);
+    crate::run_piped(cmd, script.as_bytes(), NFT_TIMEOUT, "nft")
 }
 
 impl Enforcer for LinuxEnforcer {
@@ -325,25 +371,62 @@ impl Enforcer for LinuxEnforcer {
 
     fn apply(&mut self, policy: &Policy<'_>) -> Result<EnforceReport> {
         let mut report = EnforceReport::default();
-        let targets = self.cgroups.sync(policy.rules, &mut report.warnings);
+        let targets = if self.cgroup_match {
+            self.cgroups.sync(policy.rules, &mut report.warnings, &mut report.gaps)
+        } else {
+            for rule in crate::app_scoped_rules(policy.rules) {
+                report.gaps.push(RuleGap {
+                    rule: rule.id,
+                    reason: "matching apps needs Linux 5.13 or newer (nftables `socket cgroupv2`)".into(),
+                });
+            }
+            BTreeMap::new()
+        };
         let ruleset = nft::render(&nft::RenderInput {
             table: nft::TABLE,
             rules: policy.rules,
             exhausted_quotas: policy.exhausted_quotas,
             app_cgroups: &targets,
             include_loopback: self.opts.include_loopback,
+            api_port: self.opts.api_port,
         });
-        if self.last_ruleset.as_deref() != Some(ruleset.as_str()) {
+        let mut key = ruleset.clone();
+        for cg in targets.values().flatten() {
+            let _ = write!(key, "\n{} {:?}", cg.path, self.cgroups.id(cg));
+        }
+        if self.installed.is_some() && self.verified_at.elapsed() >= self.verify_every {
+            self.verified_at = Instant::now();
+            if !self.intact() {
+                tracing::warn!(
+                    "the nftables table was removed or changed outside NattoWok Limiter; reinstalling it"
+                );
+                self.tampered_at = Some(Instant::now());
+                self.installed = None;
+            }
+        }
+        if self.installed.as_deref() != Some(key.as_str()) {
+            // On failure the previous table stays in force (nft applies a
+            // script as one transaction) and the next tick tries again.
             run_nft(&ruleset)?;
-            self.last_ruleset = Some(ruleset);
+            self.installed_rules = count_rules(&ruleset);
+            self.installed = Some(key);
+            self.verified_at = Instant::now();
             report.changed = true;
+        }
+        if self.tampered_at.is_some_and(|t| t.elapsed() < Duration::from_secs(300)) {
+            report.warnings.push(
+                "the firewall table was removed or changed by another program (for example a firewall reload) and \
+                 has been reinstalled"
+                    .into(),
+            );
         }
         Ok(report)
     }
 
     fn clear(&mut self) -> Result<()> {
         let result = run_nft(&format!("table inet {0}\ndelete table inet {0}\n", nft::TABLE));
-        self.last_ruleset = None;
+        self.installed = None;
+        self.tampered_at = None;
         self.cgroups.release_all();
         result
     }

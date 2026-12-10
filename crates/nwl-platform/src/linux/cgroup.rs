@@ -9,7 +9,7 @@
 
 use super::nft::CgroupRef;
 use super::procfs;
-use crate::{app_scoped_rules, Error, Result};
+use crate::{app_scoped_rules, Error, Result, RuleGap};
 use nwl_core::model::AppId;
 use nwl_core::rules::{RuleId, RuleSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,9 +69,24 @@ impl CgroupManager {
         fs::write(self.fs_path(cg).join("cgroup.procs"), pid.to_string())
     }
 
+    /// The kernel's id of a cgroup (its inode). nftables resolves cgroup
+    /// paths to ids when a ruleset is loaded, so a cgroup removed and created
+    /// again under the same path needs the ruleset reloaded.
+    pub fn id(&self, cg_ref: &CgroupRef) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        let rel = cg_ref.path.strip_prefix(&self.nft_prefix).unwrap_or(&cg_ref.path);
+        fs::metadata(self.mount.join(rel)).ok().map(|m| m.ino())
+    }
+
     /// Puts every process of every targeted app into its app cgroup, releases
     /// cgroups no longer needed, and returns the cgroups each rule applies to.
-    pub fn sync(&mut self, rules: &RuleSet, warnings: &mut Vec<String>) -> BTreeMap<RuleId, Vec<CgroupRef>> {
+    /// A process that can't be placed is reported in `gaps` for its rules.
+    pub fn sync(
+        &mut self,
+        rules: &RuleSet,
+        warnings: &mut Vec<String>,
+        gaps: &mut Vec<RuleGap>,
+    ) -> BTreeMap<RuleId, Vec<CgroupRef>> {
         let scoped: Vec<_> = app_scoped_rules(rules).collect();
         if scoped.is_empty() && self.managed.is_empty() {
             return BTreeMap::new();
@@ -81,7 +96,7 @@ impl CgroupManager {
 
         for pid in list_pids(&self.proc_root) {
             let Some(current) = read_cgroup(&self.proc_root, pid) else { continue };
-            let (mut parent, in_ours) = split_managed(&current);
+            let (parent, in_ours) = split_managed(&current);
             // Without an exe it is a kernel thread or already gone.
             let process = if scoped.is_empty() {
                 None
@@ -106,9 +121,22 @@ impl CgroupManager {
             };
             // cgroup paths end up inside the nftables script run as root, and
             // users can name cgroups in their delegated subtree freely, so
-            // only well-formed paths are used; others fall back to the root.
+            // only well-formed paths are used. The process is never moved out
+            // of its own cgroup (that would take it away from its systemd unit
+            // or container); its traffic is reported as not controlled.
             if !is_safe_cgroup_path(&parent) {
-                parent = "/".to_string();
+                let shown: String = parent.chars().filter(|c| !c.is_control()).take(120).collect();
+                for id in matched {
+                    gaps.push(RuleGap {
+                        rule: id,
+                        reason: format!(
+                            "{} (pid {pid}) is in a control group whose name can't be used in a firewall \
+                             rule ({shown}); its traffic isn't controlled",
+                            app.display_name()
+                        ),
+                    });
+                }
+                continue;
             }
             let desired = join_cg(&parent, &app_slug(&app));
             if current != desired {
@@ -183,11 +211,20 @@ fn walk(mount: &Path, cg: &str, found: &mut Vec<String>) {
 }
 
 /// Characters systemd and container runtimes use in cgroup names, minus
-/// anything that could break out of an nftables string.
+/// anything that could break out of an nftables string. A backslash is
+/// allowed only as systemd's `\xNN` escape (`app-gnome-google\x2dchrome-…`),
+/// which nftables takes literally.
 fn is_safe_cgroup_path(cg: &str) -> bool {
+    let b = cg.as_bytes();
+    let escape_at = |i: usize| {
+        b.get(i + 1) == Some(&b'x')
+            && b.get(i + 2..i + 4).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+    };
     cg.starts_with('/')
         && cg.len() < 512
-        && cg.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-_.@:+".contains(&b))
+        && b.iter().enumerate().all(|(i, &c)| {
+            c.is_ascii_alphanumeric() || b"/-_.@:+".contains(&c) || (c == b'\\' && escape_at(i))
+        })
 }
 
 fn join_cg(parent: &str, name: &str) -> String {
@@ -287,7 +324,10 @@ mod tests {
         ));
         assert!(is_safe_cgroup_path("/"));
         assert!(!is_safe_cgroup_path(r#"/user.slice/x" accept comment ""#));
-        assert!(!is_safe_cgroup_path(r"/user.slice/app\x2dfoo.scope"));
+        assert!(is_safe_cgroup_path(r"/user.slice/app-gnome-google\x2dchrome-4242.scope"));
+        assert!(!is_safe_cgroup_path(r"/user.slice/app\foo.scope"));
+        assert!(!is_safe_cgroup_path(r"/user.slice/app\x2"));
+        assert!(!is_safe_cgroup_path("/user.slice/app\\\"x"));
         assert!(!is_safe_cgroup_path("/a b"));
         assert!(!is_safe_cgroup_path("relative"));
     }
