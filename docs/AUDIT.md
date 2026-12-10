@@ -51,6 +51,7 @@ keeps the evidence.
 | A-28 | fixed (tested) | 9b4ac41 | `domains` + `remote` now both must hold: only answers inside the networks are used (`domain_rules_become_addresses`) |
 | A-31 | fixed (tested) | fe90f83 | probe at start; without support app rules are gaps |
 | A-33 | fixed (tested) | 3ccfc74 | `ExecStopPost`, prerm, rpm script; manual: `kill -9` then `nwld --clear` removes the table |
+| A-29 | mitigated | 964edec | domain rules are resolved again only when the DNS cache gains or loses a name (`cache_and_patterns` checks the generation); answers last at least 5 minutes, so address changes (and nft rebuilds, which reset limit buckets) are rate-bounded. Rebuilds aren't incremental |
 | A-34 | fixed (CI pending) | 3ccfc74, 53ff081 | failure actions; uninstall leaves no rules (Windows CI); rules kept over shutdown (needs a real machine to observe) |
 | A-35 | mitigated | 3ccfc74, 352a9d2 | a limit matching several programs is reported per rule ("applies to each of its N programs separately"; `a_limit_on_several_programs_says_each_gets_the_rate`). Splitting the rate isn't done |
 | A-36 | fixed (CI pending) | 3ccfc74, 53ff081 | non-ASCII quote marks in the Windows CI path |
