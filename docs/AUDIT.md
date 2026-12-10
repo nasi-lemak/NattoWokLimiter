@@ -31,7 +31,7 @@ keeps the evidence.
 | A-06 | fixed (CI, green at 9595bf0) | a26e5c4 | the service refuses a state folder that is a link or owned by another account, then sets a protected ACL (SYSTEM, Administrators); Windows CI reads the ACL back |
 | A-08 | fixed (CI, green at 9595bf0) | 3ccfc74, 53ff081 | staged generations; Windows CI checks that deleting one rule removes only its objects |
 | A-09 | mitigated | 3ccfc74 | a block an earlier allow may overlap is not installed and reported per rule (no lockout, no silent broadening). Allow-then-block still can't be expressed with Windows Firewall alone |
-| A-10 | mitigated | 87b1fba | the enforcer runs outside the engine lock on an owned policy copy; re-apply requests coalesced (unit test). Saves still hold the lock |
+| A-10 | fixed (tested) | 87b1fba, 1b1cf00 | the enforcer runs outside the engine lock on an owned policy copy; re-apply requests coalesced (unit test); periodic saves are serialized under the lock and written after it (`saves_are_prepared_then_written`). Rule changes still save the small rules file under the lock |
 | A-11 | fixed (tested) | fe90f83 | shared runner with deadline and kill |
 | A-12 | fixed (tested) | dff17a3 | `damaged_file_falls_back_to_backup`, `unreadable_without_backup_starts_empty` |
 | A-13 | fixed (tested) | fe90f83 | real-kernel harness deletes the table and checks it is reinstalled and reported |
