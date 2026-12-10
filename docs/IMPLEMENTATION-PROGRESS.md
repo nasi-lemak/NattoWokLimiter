@@ -99,7 +99,7 @@ failures in a row set `monitoring_error` (CLI, dashboard). The Windows service l
 4 MiB. The systemd unit gained a capability bounding set and the other sandboxing options that
 leave cgroup writes possible.
 *Checked*: unit tests; `systemd-analyze security --offline` 9.0 → 5.6; the packages CI job checks
-eBPF counting and the nftables table under the hardened unit (result pending).
+eBPF counting and the nftables table under the hardened unit (green at ec2750e).
 
 ### Counting edge cases (51329e4): A-20, A-21
 
@@ -107,20 +107,28 @@ A missing reading keeps the previous one (no double count later); a failed eBPF 
 reading" for every socket; a socket first seen late that holds more than the interfaces moved is
 baselined. *Checked*: unit tests; eBPF kernel test still passes.
 
+### Rule simulator and capability matrix (3184e95, 6c23782): B-11.2, B-3.3, G-01
+
+`POST /api/simulate` / `nwl simulate` / "Test…" in the dashboard: for a program, address or domain,
+port and protocol, the verdict and each rule's outcome in order, with what this system doesn't
+enforce. `GET /api/capabilities` / `nwl capabilities` / the status pill: what the running backends
+do here, decided at start, with limitations and test evidence.
+*Checked*: unit and API tests; Playwright screenshots of both windows against a demo daemon and a
+real monitor-only daemon (which reported eBPF counting and "nothing is enforced").
+
 ## Verification status
 
 | Check | Result |
 |-------|--------|
-| Linux unit + kernel tests (CI) | green at 72ce867 |
-| Packages (deb/rpm install, auth, state dir) | green at 72ce867; hardened unit pending at ec2750e |
-| macOS build | green at 72ce867 |
-| Windows service, firewall and QoS checks | firewall checks pass; QoS failed at 72ce867 (name characters), fix pending at 53ff081 |
+| Linux unit + kernel tests (CI) | green at 53ff081 |
+| Packages (deb/rpm install, auth, state dir, hardened unit) | green at ec2750e, 53ff081 |
+| macOS build | green at 53ff081 |
+| Windows service, firewall and QoS checks | firewall checks pass; QoS policy created but not read back at 53ff081; diagnostics pending at 6c23782 |
 | Windows real desktop (TESTING-WINDOWS.md) | not run: needs a real machine |
 
 ## Next
 
-1. Windows CI result for the QoS fix; fix whatever it finds next.
-2. Rule simulator (B-11.2) and `/api/capabilities` (B-3.3).
-3. A-06: Windows state directory ACL.
-4. A-16 remainder: ask mode exempts system services; A-18: persist known Windows programs.
-5. A-42 (PID reuse), A-51 (own cgroups marked), A-39 remainder (hashing size limit).
+1. Windows CI result for the QoS read-back; fix whatever it shows.
+2. A-06: Windows state directory ACL.
+3. A-16 remainder: ask mode exempts system services; A-18: persist known Windows programs.
+4. A-42 (PID reuse), A-51 (own cgroups marked), A-39 remainder (hashing size limit).

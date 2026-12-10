@@ -31,9 +31,13 @@ Limits: —.
 
 **B-3.3 Capability inventory** · P0 · Evidence: G-01 · Components: docs, API, UI ·
 Acceptance: matrix per platform with verification level; per-rule gaps in API/CLI/UI ·
-Status: partial: matrix written ([PLATFORM-CAPABILITIES.md](PLATFORM-CAPABILITIES.md)); per-rule
-gaps shown; a machine-readable `/api/capabilities` is not done · Verified: unit (gaps), CI-Win
-(gap reported for a download limit) · Limits: see B-27.2.
+Status: done: matrix written ([PLATFORM-CAPABILITIES.md](PLATFORM-CAPABILITIES.md)); per-rule
+gaps shown; `GET /api/capabilities`, `nwl capabilities` and the dashboard ("What works on this
+computer", from the status pill) report what the running backends do, decided at start (3184e95,
+6c23782), each with its limitation and test evidence · Verified: unit (every backend answers every
+capability; Linux claims follow what was found), manual (Playwright, demo and real monitor-only
+daemon), CI-Win (gap reported for a download limit) · Limits: the evidence strings are maintained
+by hand alongside this file; see B-27.2.
 
 **B-3.4 Performance baseline** · P0 · Components: docs/BENCHMARKS.md · Depends on: — ·
 Acceptance: idle CPU, memory, startup, policy-update latency measured and recorded with method ·
@@ -248,8 +252,12 @@ idle-only.
 
 **B-11.2 Rule simulator ("why")** · P2 · Acceptance: for a given connection: matching rules,
 order, winning access rule, limits, quotas, schedule/network conditions, platform gaps, installed
-policy; CLI, API and UI · Status: not started (the connection list already shows the deciding
-rule and limits).
+policy; CLI, API and UI · Status: done (3184e95, 6c23782): `POST /api/simulate` (viewers allowed:
+it changes nothing), `nwl simulate`, dashboard "Test…" on the Rules tab and in an app's details.
+Gives the verdict, deciding rule, limits, quotas and every rule's outcome (off, not in effect now,
+which condition differs, decided earlier) with platform gaps · Verified: unit, API test, manual
+(Playwright) · Limits: evaluates the rules as the daemon has them now (current time and network);
+"installed policy" is shown as gaps, not by reading the firewall back.
 
 **B-11.3 Directional quota semantics** · P1 · Evidence: overhaul §11 · Status: partial: an
 exhausted quota blocks both directions on every platform (documented); counting respects the
@@ -351,7 +359,8 @@ carries `monitoring_error` (CLI, dashboard pill) · Verified: unit.
 usage/history, events exist; freshness/coverage indicators, budget summary not done.
 **B-21.2 Apps view** · P2 · Status: partial: names, icons, live speed, sparklines, limit/block
 status, quick actions, stable rows; not: groups, multi-select bulk actions, inline limit editing.
-**B-21.3 App detail with "why"** · P2 · Depends on: B-11.2 · Status: partial.
+**B-21.3 App detail with "why"** · P2 · Depends on: B-11.2 · Status: partial: "Test a
+connection…" in the app's details opens the simulator for that program.
 **B-21.4 Rule editor** · P2 · Status: partial: builder, reorder, enable/disable, import/export,
 undo of deletes, per-rule "not enforced" notes (3ccfc74); not: simulation, duplicates, conflict
 warnings.

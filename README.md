@@ -145,6 +145,9 @@ nwl status                       daemon and enforcement status
 nwl top [-w]                     apps by current traffic (-w to watch)
 nwl conns [--app PATH] [-a]      sockets with owner, rates, RTT, policy
 nwl rules                        rules in evaluation order
+nwl simulate APP [--remote IP|--domain D] [--port N] [--udp]
+                                 which rule decides for a connection, and why
+nwl capabilities                 what blocking, limiting and monitoring can do here
 nwl block APP [--direction in|out|both]          [WHEN]
 nwl block-domain DOMAIN… [--app APP]            [WHEN]
 nwl limit APP [--down RATE] [--up RATE]          [WHEN]
@@ -298,6 +301,8 @@ Host checks, Fetch-Metadata, a CSRF header and a strict CSP protect against web 
 | GET | `/api/health` | liveness and version (no session needed) |
 | GET/DELETE | `/api/session` | who you are and your role / sign out |
 | GET | `/api/status` | version, backends, last successful enforcement, errors, rules not (fully) enforced |
+| GET | `/api/capabilities` | what the running backends can do here, with limitations and test evidence |
+| POST | `/api/simulate` | `{"app", "remote" or "domain", "port", "protocol"}` → verdict and each rule's outcome (viewers allowed) |
 | GET | `/api/overview` | system rates, apps, quotas: what the stream sends each tick |
 | GET | `/api/apps` | apps with history |
 | GET | `/api/connections?app=PATH` | sockets with rates and policy decision |

@@ -48,7 +48,7 @@ keeps the evidence.
 | A-33 | fixed (tested) | 3ccfc74 | `ExecStopPost`, prerm, rpm script; manual: `kill -9` then `nwld --clear` removes the table |
 | A-34 | fixed (CI pending) | 3ccfc74, 53ff081 | failure actions; uninstall leaves no rules (Windows CI); rules kept over shutdown (needs a real machine to observe) |
 | A-36 | fixed (CI pending) | 3ccfc74, 53ff081 | non-ASCII quote marks in the Windows CI path |
-| A-38 | fixed (CI) | ec2750e | `systemd-analyze security` 9.0 → 5.6; the packages CI job checks eBPF and nftables work under the unit (CI result pending) |
+| A-38 | fixed (CI) | ec2750e | `systemd-analyze security` 9.0 → 5.6; the packages CI job checks eBPF and nftables work under the unit (green at ec2750e) |
 | A-39 | mitigated | d06165a | `ids_and_sizes_are_bounded`: 2000 rules, 256-byte texts, 256-entry lists. Hashing size limit and per-app maps not yet |
 | A-37 | fixed (CI) | dff17a3 | files `0600`; `.deb` CI checks the state directory is `700` |
 | A-40 | fixed (tested) | dff17a3 | entries are scoped to their owner's home |
@@ -63,7 +63,7 @@ keeps the evidence.
 | A-54 | mitigated | d06165a | rules built from an app path escape `*`, `?`, `[`; name-only identities still match any process of that name |
 | A-56 | fixed (tested) | 87b1fba | `command_line_is_consistent` fails on the old code |
 | A-55 | mitigated | 3ccfc74 | Windows firewall/QoS output is now checked in CI; Linux with an existing connection isn't |
-| G-01 | open | | capability matrix: [PLATFORM-CAPABILITIES.md](PLATFORM-CAPABILITIES.md) written; not yet in the API/UI |
+| G-01 | fixed (tested) | 3184e95, 6c23782 | [PLATFORM-CAPABILITIES.md](PLATFORM-CAPABILITIES.md); `GET /api/capabilities`, `nwl capabilities`, dashboard; `every_backend_answers_every_capability_once` |
 | G-03 | fixed | | [SECURITY-MODEL.md](SECURITY-MODEL.md) |
 | G-04 | fixed | e8ee4a6 | renamed to `nattowok-limiter` (binary, launcher, icons, packages) |
 

@@ -12,6 +12,11 @@ Legend:
 * **✘ not supported**: reported per rule as "not enforced" (see below), never silently changed.
 * **— n/a**.
 
+The running daemon reports the same matrix for its own backends, decided at start (for example,
+without eBPF it says UDP isn't counted per app): `nwl capabilities`, `GET /api/capabilities`, or
+click the status pill in the app. `nwl simulate` (or "Test…" on the Rules tab) shows which rule
+decides for a given connection and whether this system enforces it.
+
 The daemon reports, per enabled rule, any part the backend doesn't enforce (`nwl status`,
 `nwl rules` marks them `on*`, the app shows "Not enforced: …" under the rule and in the status
 pill). A rule is never translated into a broader or narrower one without saying so.
