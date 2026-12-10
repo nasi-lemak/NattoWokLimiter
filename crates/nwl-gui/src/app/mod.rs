@@ -185,6 +185,9 @@ impl NwlApp {
             ui.label(RichText::new("NattoWok Limiter").strong().size(18.0));
             ui.add_space(10.0);
             let (text, color) = match (&d.status, d.connected) {
+                (_, false) if d.error.as_deref().is_some_and(crate::client::needs_sign_in) => {
+                    ("Signed out".to_string(), col_bad())
+                }
                 (_, false) => ("Disconnected".to_string(), col_bad()),
                 (Some(s), true) => {
                     let e = &s.enforcement;
@@ -320,7 +323,36 @@ impl NwlApp {
     }
 
     /// Explains that the service isn't answering and how to start it.
+    /// Shown instead of the app when this browser or account has no session.
+    fn signed_out(&mut self, ui: &mut Ui, error: &str) {
+        ui.add_space(36.0);
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(560.0);
+            if cfg!(target_arch = "wasm32") {
+                ui.heading("Sign in to NattoWok Limiter");
+                ui.add_space(6.0);
+                ui.label(
+                    "The dashboard shows which apps use the network and can change the firewall, so it \
+                     only opens for accounts allowed to use NattoWok Limiter on this computer.",
+                );
+                ui.add_space(10.0);
+                ui.label("Open it from the NattoWok Limiter app (Open in browser, at the bottom), or run:");
+                ui.code("nwl dashboard");
+            } else {
+                ui.heading("This account can't use NattoWok Limiter");
+                ui.add_space(6.0);
+                ui.label(error);
+            }
+            ui.add_space(14.0);
+            ui.weak("Trying again every second…");
+        });
+    }
+
     fn disconnected(&mut self, ui: &mut Ui, error: &str) {
+        if crate::client::needs_sign_in(error) || error.contains("isn't allowed to use NattoWok Limiter") {
+            self.signed_out(ui, error);
+            return;
+        }
         ui.add_space(36.0);
         ui.vertical_centered(|ui| {
             ui.set_max_width(560.0);
@@ -417,6 +449,21 @@ impl NwlApp {
     }
 
     fn footer(&mut self, ui: &mut Ui) {
+        let mut open_in_browser = false;
+        self.footer_line(ui, &mut open_in_browser);
+        #[cfg(not(target_arch = "wasm32"))]
+        if open_in_browser {
+            match self.client.dashboard_link() {
+                Ok(url) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
+                Err(e) => {
+                    lock(&self.data).toast =
+                        Some((format!("Couldn't open the dashboard: {e}"), false, Instant::now()))
+                }
+            }
+        }
+    }
+
+    fn footer_line(&mut self, ui: &mut Ui, open_in_browser: &mut bool) {
         let d = lock(&self.data);
         ui.horizontal(|ui| {
             match &d.status {
@@ -432,6 +479,14 @@ impl NwlApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.link("About").clicked() {
                     self.show_about = !self.show_about;
+                }
+                if !cfg!(target_arch = "wasm32")
+                    && ui
+                        .link("Open in browser")
+                        .on_hover_text("The same dashboard in your web browser")
+                        .clicked()
+                {
+                    *open_in_browser = true;
                 }
                 // DB-IP's free databases ask for a credit where their data shows.
                 if d.status.as_ref().is_some_and(|s| s.geoip.iter().any(|f| f.contains("dbip"))) {

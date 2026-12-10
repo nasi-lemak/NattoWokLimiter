@@ -30,6 +30,16 @@ pub struct Client {
     base: String,
     #[cfg(not(target_arch = "wasm32"))]
     agent: ureq::Agent,
+    /// Session token from the daemon's sign-in channel (desktop). The
+    /// browser uses its session cookie instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    token: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// True for the error of a request that needs signing in (the web
+/// dashboard shows how).
+pub fn needs_sign_in(error: &str) -> bool {
+    error.starts_with("sign in required")
 }
 
 impl Client {
@@ -58,7 +68,7 @@ impl Client {
 impl Client {
     pub fn new(base: &str) -> Self {
         let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).build();
-        Self { base: base.trim_end_matches('/').to_string(), agent }
+        Self { base: base.trim_end_matches('/').to_string(), agent, token: Default::default() }
     }
 
     /// A response body as text (blocking; for CSV downloads).
@@ -66,33 +76,59 @@ impl Client {
         pollster::block_on(self.request("GET", path, None))
     }
 
-    async fn fetch_bytes(&self, path: &str) -> Result<(Vec<u8>, String), String> {
-        match self.agent.get(&format!("{}{path}", self.base)).call() {
-            Ok(r) => {
-                let kind = r.content_type().to_string();
-                let mut bytes = Vec::new();
-                std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), 4 << 20), &mut bytes)
-                    .map_err(|e| e.to_string())?;
-                Ok((bytes, kind))
-            }
-            Err(ureq::Error::Status(code, _)) => Err(format!("daemon returned {code}")),
-            Err(e) => Err(format!("cannot reach nwld at {}: {e}", self.base)),
+    /// The session token; a new one when `fresh` (the daemon restarted).
+    fn token(&self, fresh: bool) -> Result<String, String> {
+        let mut slot = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        if let (false, Some(t)) = (fresh, slot.as_ref()) {
+            return Ok(t.clone());
         }
+        let grant = nwl_core::local_auth::request(nwl_core::local_auth::Kind::Session)?;
+        *slot = Some(grant.secret.clone());
+        Ok(grant.secret)
+    }
+
+    /// A link that signs the browser in to the web dashboard (once, within a
+    /// minute).
+    pub fn dashboard_link(&self) -> Result<String, String> {
+        let grant = nwl_core::local_auth::request(nwl_core::local_auth::Kind::Login)?;
+        Ok(format!("{}/login?code={}", self.base, grant.secret))
+    }
+
+    /// Sends with the session, signing in again once on 401.
+    fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<ureq::Response, String> {
+        for fresh in [false, true] {
+            let req = self
+                .agent
+                .request(method, &format!("{}{path}", self.base))
+                .set("x-nwl-client", "desktop")
+                .set("authorization", &format!("Bearer {}", self.token(fresh)?));
+            let resp = match body {
+                Some(b) => req.send_json(b.clone()),
+                None => req.call(),
+            };
+            match resp {
+                Ok(r) => return Ok(r),
+                Err(ureq::Error::Status(401, _)) if !fresh => continue,
+                Err(ureq::Error::Status(code, r)) => {
+                    return Err(status_error(code, &r.into_string().unwrap_or_default()))
+                }
+                Err(e) => return Err(format!("cannot reach nwld at {}: {e}", self.base)),
+            }
+        }
+        Err("signing in failed".into())
+    }
+
+    async fn fetch_bytes(&self, path: &str) -> Result<(Vec<u8>, String), String> {
+        let r = self.send("GET", path, None)?;
+        let kind = r.content_type().to_string();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), 4 << 20), &mut bytes)
+            .map_err(|e| e.to_string())?;
+        Ok((bytes, kind))
     }
 
     async fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<String, String> {
-        let req = self.agent.request(method, &format!("{}{path}", self.base)).set("x-nwl-client", "desktop");
-        let resp = match body {
-            Some(b) => req.send_json(b),
-            None => req.call(),
-        };
-        match resp {
-            Ok(r) => r.into_string().map_err(|e| e.to_string()),
-            Err(ureq::Error::Status(code, r)) => {
-                Err(status_error(code, &r.into_string().unwrap_or_default()))
-            }
-            Err(e) => Err(format!("cannot reach nwld at {}: {e}", self.base)),
-        }
+        self.send(method, path, body.as_ref())?.into_string().map_err(|e| e.to_string())
     }
 }
 

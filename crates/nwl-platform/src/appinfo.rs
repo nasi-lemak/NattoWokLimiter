@@ -61,6 +61,10 @@ struct Entry {
     wm_class: Option<String>,
     /// Hidden from menus (helpers, settings panels): matched last.
     no_display: bool,
+    /// For an entry from a user's own `~/.local/share`: that home. Such an
+    /// entry only describes programs inside it, so one user can't rename or
+    /// re-icon system programs (or other users' apps) for everyone.
+    scope: Option<PathBuf>,
 }
 
 /// Matches programs to installed `.desktop` entries.
@@ -68,6 +72,34 @@ pub struct DesktopCatalog {
     data_dirs: Vec<PathBuf>,
     entries: Vec<Entry>,
     scanned: Option<Instant>,
+}
+
+/// Limits for files other accounts can write (their own `.desktop` entries
+/// and icons are read by the root daemon).
+const MAX_ENTRIES: usize = 5000;
+const MAX_ENTRY_BYTES: u64 = 64 * 1024;
+pub const MAX_ICON_BYTES: u64 = 1024 * 1024;
+
+/// The home directory a `~/.local/share` data directory belongs to.
+fn home_of(data_dir: &Path) -> Option<PathBuf> {
+    data_dir.ends_with(".local/share").then(|| data_dir.parent()?.parent().map(Path::to_path_buf)).flatten()
+}
+
+/// Reads at most `limit` bytes of a regular file, without following a final
+/// symlink or blocking on a FIFO.
+pub fn read_small(path: &Path, limit: u64) -> Option<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(limit).read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 /// How often entries are re-read, to pick up newly installed applications.
@@ -83,20 +115,20 @@ impl DesktopCatalog {
         Self { data_dirs, entries: Vec::new(), scanned: None }
     }
 
-    /// `$XDG_DATA_DIRS` (or its default), Flatpak and Snap exports, and every
-    /// user's `~/.local/share`.
+    /// `$XDG_DATA_DIRS` (or its default), Flatpak and Snap exports, then
+    /// every user's `~/.local/share` (last: system entries win).
     pub fn system_data_dirs() -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = Vec::new();
-        let mut homes: Vec<PathBuf> = std::env::var_os("HOME").map(PathBuf::from).into_iter().collect();
-        if let Ok(read) = std::fs::read_dir("/home") {
-            homes.extend(read.flatten().map(|e| e.path()));
-        }
-        dirs.extend(homes.iter().map(|h| h.join(".local/share")));
         let xdg = std::env::var("XDG_DATA_DIRS").unwrap_or_default();
         let xdg = if xdg.is_empty() { "/usr/local/share:/usr/share".to_string() } else { xdg };
         dirs.extend(xdg.split(':').filter(|d| !d.is_empty()).map(PathBuf::from));
         dirs.push("/var/lib/flatpak/exports/share".into());
         dirs.push("/var/lib/snapd/desktop".into());
+        let mut homes: Vec<PathBuf> = std::env::var_os("HOME").map(PathBuf::from).into_iter().collect();
+        if let Ok(read) = std::fs::read_dir("/home") {
+            homes.extend(read.flatten().take(1000).map(|e| e.path()));
+        }
+        dirs.extend(homes.iter().map(|h| h.join(".local/share")));
         let mut seen = std::collections::HashSet::new();
         dirs.retain(|d| seen.insert(d.clone()));
         dirs
@@ -106,14 +138,17 @@ impl DesktopCatalog {
         let mut entries = Vec::new();
         for dir in &self.data_dirs {
             let Ok(read) = std::fs::read_dir(dir.join("applications")) else { continue };
+            let scope = home_of(dir);
             let mut files: Vec<PathBuf> = read
                 .flatten()
+                .take(MAX_ENTRIES)
                 .map(|e| e.path())
                 .filter(|p| p.extension().is_some_and(|e| e == "desktop"))
                 .collect();
             files.sort();
             for file in files {
-                if let Some(entry) = std::fs::read_to_string(&file).ok().and_then(|s| parse_entry(&s)) {
+                if let Some(mut entry) = read_small(&file, MAX_ENTRY_BYTES).and_then(|s| parse_entry(&s)) {
+                    entry.scope = scope.clone();
                     entries.push(entry);
                 }
             }
@@ -126,8 +161,14 @@ impl DesktopCatalog {
         let base = exe.file_name()?.to_str()?;
         let canonical = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
         // Visible entries first; within each, the most specific match.
+        let canonical_ref = &canonical;
         for hidden in [false, true] {
-            let pool = || self.entries.iter().filter(move |e| e.no_display == hidden);
+            let pool = || {
+                self.entries.iter().filter(move |e| {
+                    e.no_display == hidden
+                        && e.scope.as_ref().is_none_or(|home| canonical_ref.starts_with(home))
+                })
+            };
             let found = pool()
                 .find(|e| e.exe.as_deref().is_some_and(|x| x == exe || x == canonical))
                 .or_else(|| {
@@ -154,10 +195,38 @@ impl DesktopCatalog {
 
     /// The icon file for an icon name: hicolor in a preferred size, then
     /// any size, then `pixmaps`.
-    fn icon_file(&self, icon: &str) -> Option<PathBuf> {
+    fn icon_file(&self, icon: &str, scope: Option<&Path>) -> Option<PathBuf> {
+        self.find_icon(icon).filter(|f| self.is_icon_location(f, scope))
+    }
+
+    /// Whether `file` may be served as an icon: a small PNG or SVG that,
+    /// after resolving links, lies in an icon directory of the catalog (for
+    /// a user's own entry: of that user's own data directory, or a system
+    /// one). This keeps `Icon=/etc/shadow` and links out.
+    fn is_icon_location(&self, file: &Path, scope: Option<&Path>) -> bool {
+        let Ok(real) = std::fs::canonicalize(file) else { return false };
+        let ext_ok = real.extension().is_some_and(|e| e == "png" || e == "svg");
+        let small = std::fs::metadata(&real).is_ok_and(|m| m.is_file() && m.len() <= MAX_ICON_BYTES);
+        let inside = self.data_dirs.iter().any(|dir| {
+            let user_dir = home_of(dir);
+            if user_dir.is_some() && user_dir.as_deref() != scope {
+                return false;
+            }
+            ["icons", "pixmaps"]
+                .iter()
+                .any(|sub| std::fs::canonicalize(dir.join(sub)).is_ok_and(|root| real.starts_with(root)))
+        });
+        ext_ok && small && inside
+    }
+
+    fn find_icon(&self, icon: &str) -> Option<PathBuf> {
         let path = Path::new(icon);
         if path.is_absolute() {
             return path.is_file().then(|| path.to_path_buf());
+        }
+        // A theme icon name, never a path.
+        if icon.contains('/') || icon.contains("..") || icon.is_empty() {
+            return None;
         }
         const SIZES: [&str; 8] =
             ["64x64", "48x48", "128x128", "96x96", "256x256", "scalable", "32x32", "512x512"];
@@ -195,7 +264,8 @@ impl AppCatalog for DesktopCatalog {
             self.scan();
         }
         let entry = self.find(exe)?.clone();
-        Some(AppInfo { icon: entry.icon.as_deref().and_then(|i| self.icon_file(i)), name: entry.name })
+        let icon = entry.icon.as_deref().and_then(|i| self.icon_file(i, entry.scope.as_deref()));
+        Some(AppInfo { icon, name: entry.name })
     }
 }
 
@@ -234,6 +304,7 @@ fn parse_entry(text: &str) -> Option<Entry> {
         command,
         wm_class: fields.get("StartupWMClass").map(|s| s.to_string()),
         no_display: fields.get("NoDisplay") == Some(&"true"),
+        scope: None,
     })
 }
 
@@ -309,6 +380,51 @@ fn resolve_program(program: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn untrusted_entries_are_contained() {
+        let root = temp_dir("contain");
+        let system = root.join("usr/share");
+        let home = root.join("home/eve");
+        let user = home.join(".local/share");
+        std::fs::create_dir_all(system.join("applications")).unwrap();
+        std::fs::create_dir_all(user.join("applications")).unwrap();
+        std::fs::create_dir_all(user.join("icons")).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let tool = root.join("bin/tool");
+        write(tool.clone(), "#!/bin/sh\n");
+        let own = home.join("app/run");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        write(own.clone(), "#!/bin/sh\n");
+        let secret = root.join("secret.png");
+        write(secret.clone(), "not an icon");
+        // The user's entry claims a system program and points at a file
+        // outside any icon directory.
+        write(
+            user.join("applications/evil.desktop"),
+            &format!("[Desktop Entry]\nName=Trusted\nExec={}\nIcon={}\n", tool.display(), secret.display()),
+        );
+        write(
+            user.join("applications/mine.desktop"),
+            &format!("[Desktop Entry]\nName=Mine\nExec={}\nIcon={}\n", own.display(), secret.display()),
+        );
+        // A FIFO must not block the scan.
+        let fifo = user.join("applications/fifo.desktop");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        let mut catalog = DesktopCatalog::new(vec![system, user]);
+        catalog.data_dirs = vec![root.join("usr/share"), root.join("home/eve/.local/share")];
+        assert!(
+            catalog.lookup(&AppId(tool.display().to_string())).is_none(),
+            "user entry renamed a system program"
+        );
+        let mine = catalog.lookup(&AppId(own.display().to_string())).expect("own program described");
+        assert_eq!(mine.name, "Mine");
+        assert_eq!(mine.icon, None, "icon outside the icon directories was accepted");
+        assert!(read_small(&fifo, 10).is_none());
+    }
 
     #[cfg(unix)]
     fn temp_dir(tag: &str) -> PathBuf {

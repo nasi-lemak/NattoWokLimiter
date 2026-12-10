@@ -43,11 +43,128 @@ impl Store {
         }
     }
 
+    /// Writes `name` crash-safely: a private temporary file, flushed to disk,
+    /// then renamed over the old one, which is kept as `name.bak` (the
+    /// fallback if the new one turns out unreadable). Small files are
+    /// pretty-printed so people can read them; large ones are compact.
     pub fn save<T: Serialize>(&self, name: &str, value: &T) -> anyhow::Result<()> {
+        let mut bytes = serde_json::to_vec(value)?;
+        if bytes.len() < 64 * 1024 {
+            bytes = serde_json::to_vec_pretty(value)?;
+        }
         let tmp = self.path(&format!("{name}.tmp"));
-        fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-        fs::rename(&tmp, self.path(name))?;
+        let _ = fs::remove_file(&tmp);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp)?;
+        io::Write::write_all(&mut file, &bytes)?;
+        file.sync_all()?;
+        drop(file);
+        let target = self.path(name);
+        if target.exists() {
+            let _ = fs::rename(&target, self.path(&format!("{name}.bak")));
+        }
+        fs::rename(&tmp, &target)?;
+        sync_dir(&self.dir);
         Ok(())
+    }
+
+    /// Loads `name` for startup without ever failing: a damaged file falls
+    /// back to its `.bak`; if that fails too, the damaged file is kept as
+    /// `name.corrupt-<time>` and `None` returned. Either way a warning for the
+    /// user is added to `warnings`. Nothing is deleted.
+    pub fn recover<T: DeserializeOwned>(&self, name: &str, warnings: &mut Vec<String>) -> Option<T> {
+        let e = match self.load(name) {
+            Ok(v) => return v,
+            Err(e) => e,
+        };
+        let kept = self.quarantine(name);
+        match self.load::<T>(&format!("{name}.bak")) {
+            Ok(Some(v)) => {
+                warnings.push(format!(
+                    "{name} was damaged ({e}); restored the previous copy. The damaged file is {kept}."
+                ));
+                Some(v)
+            }
+            _ => {
+                warnings.push(format!(
+                    "{name} couldn't be read ({e}); started without it. The file is kept as {kept}."
+                ));
+                None
+            }
+        }
+    }
+
+    /// Renames a damaged file aside; returns its new name.
+    fn quarantine(&self, name: &str) -> String {
+        let kept = format!("{name}.corrupt-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S"));
+        match fs::rename(self.path(name), self.path(&kept)) {
+            Ok(()) => kept,
+            Err(_) => name.to_string(),
+        }
+    }
+}
+
+/// Makes a rename durable (Unix; Windows has no directory handles for this).
+fn sync_dir(dir: &std::path::Path) {
+    #[cfg(unix)]
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    fn store(tag: &str) -> Store {
+        let dir = std::env::temp_dir().join(format!("nwld-store-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        Store::open(dir).unwrap()
+    }
+
+    #[test]
+    fn damaged_file_falls_back_to_backup() {
+        let s = store("bak");
+        s.save("x.json", &vec![1, 2]).unwrap();
+        s.save("x.json", &vec![3]).unwrap();
+        fs::write(s.dir().join("x.json"), b"{trunc").unwrap();
+        let mut warnings = Vec::new();
+        assert_eq!(s.recover::<Vec<i32>>("x.json", &mut warnings), Some(vec![1, 2]));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("restored the previous copy"), "{warnings:?}");
+        // The damaged file is kept, not deleted.
+        let kept = fs::read_dir(s.dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with("x.json.corrupt-"));
+        assert!(kept);
+    }
+
+    #[test]
+    fn unreadable_without_backup_starts_empty() {
+        let s = store("none");
+        fs::write(s.dir().join("y.json"), b"").unwrap();
+        let mut warnings = Vec::new();
+        assert_eq!(s.recover::<Vec<i32>>("y.json", &mut warnings), None);
+        assert!(warnings[0].contains("started without it"));
+        // Missing files are not a problem.
+        assert_eq!(s.recover::<Vec<i32>>("z.json", &mut warnings), None);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = store("mode");
+        s.save("p.json", &1).unwrap();
+        let mode = fs::metadata(s.dir().join("p.json")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }
 
@@ -147,5 +264,39 @@ mod tests {
         }
         assert_eq!(db.days.len(), UsageDb::RETAIN_DAYS);
         assert_eq!(db.last_days(2).count(), 2);
+    }
+}
+
+/// Holds an exclusive lock on `<dir>/nwld.lock` while the returned file lives,
+/// so two daemons never manage the same state (and firewall) at once.
+pub fn lock_instance(dir: &std::path::Path) -> anyhow::Result<fs::File> {
+    let path = dir.join("nwld.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| anyhow::anyhow!("opening {}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => {
+            anyhow::bail!("another nwld is already running with state in {}", dir.display())
+        }
+        Err(fs::TryLockError::Error(e)) => anyhow::bail!("locking {}: {e}", path.display()),
+    }
+}
+
+#[cfg(test)]
+mod instance_tests {
+    #[test]
+    fn second_instance_is_refused() {
+        let dir = std::env::temp_dir().join(format!("nwld-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = super::lock_instance(&dir).unwrap();
+        let err = super::lock_instance(&dir).unwrap_err().to_string();
+        assert!(err.contains("already running"), "{err}");
+        drop(first);
+        super::lock_instance(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

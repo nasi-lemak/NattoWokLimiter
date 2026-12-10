@@ -9,6 +9,12 @@ Restart=on-failure
 # nwld moves processes of targeted apps into child cgroups and manages its
 # own nftables table; it needs root. The dashboard listens on 127.0.0.1:7657.
 StateDirectory=nattowok-limiter
+# Connection history is private: only root reads the state directory.
+StateDirectoryMode=0700
+UMask=0077
+# The sign-in sockets (/run/nattowok-limiter/*.sock).
+RuntimeDirectory=nattowok-limiter
+RuntimeDirectoryMode=0755
 ProtectHome=read-only
 ProtectSystem=full
 PrivateTmp=true

@@ -1,4 +1,10 @@
 #!/bin/sh
 set -e
 
+# Members may change rules (besides root and the sudo/admin groups); see
+# docs/SECURITY-MODEL.md.
+if [ "$1" = configure ] && ! getent group nattowok-limiter >/dev/null; then
+    addgroup --system nattowok-limiter
+fi
+
 #DEBHELPER#

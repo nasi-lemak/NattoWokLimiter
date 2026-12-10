@@ -1,6 +1,7 @@
 //! `nwld`: the NattoWokLimiter daemon.
 
 mod api;
+mod auth;
 mod engine;
 mod geo;
 mod identity;
@@ -266,14 +267,30 @@ fn main() -> anyhow::Result<()> {
 
 /// The daemon, until `stop` completes (Ctrl+C / SIGTERM, or the Windows
 /// service manager's stop request).
+#[cfg(unix)]
+fn place_text(p: &std::path::Path) -> String {
+    p.display().to_string()
+}
+#[cfg(not(unix))]
+fn place_text(p: &str) -> String {
+    p.to_string()
+}
+
 async fn run(args: Args, stop: impl std::future::Future<Output = ()> + Send + 'static) -> anyhow::Result<()> {
     if !args.listen.ip().is_loopback() {
-        bail!("--listen must be a loopback address: the API has no authentication yet");
+        bail!("--listen must be a loopback address: the API is for this computer only");
     }
 
     let state_dir = state_dir(&args);
     let store = store::Store::open(state_dir.clone())
         .with_context(|| format!("opening state directory {}", state_dir.display()))?;
+    // One daemon per state directory, checked before anything touches the
+    // firewall: a second one would tear down the first one's enforcement.
+    let _instance = store::lock_instance(&state_dir)?;
+    // Bind before starting the backends, for the same reason.
+    let listener = tokio::net::TcpListener::bind(args.listen)
+        .await
+        .with_context(|| format!("binding {} (is another nwld running?)", args.listen))?;
     let mut engine = Engine::new(store, args.history)?;
     engine.set_count_loopback(args.include_loopback);
     // Friendly names and icons. Also in the demo: its apps get the real
@@ -335,12 +352,22 @@ async fn run(args: Args, stop: impl std::future::Future<Output = ()> + Send + 's
     start_dns(&engine, args.demo)?;
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let state =
-        AppState { engine, updates, wake: wake_tx.clone(), started: Instant::now(), shutdown: stop_rx };
-    let listener = tokio::net::TcpListener::bind(args.listen)
-        .await
-        .with_context(|| format!("binding {}", args.listen))?;
-    tracing::info!("dashboard: http://{}", args.listen);
+    let sessions = Arc::new(auth::Sessions::default());
+    {
+        let engine = engine.clone();
+        let settings = move || engine.lock().unwrap_or_else(|p| p.into_inner()).settings();
+        let place = auth::listen(sessions.clone(), settings).context("starting the sign-in channel")?;
+        tracing::info!("sign-in channel: {}", place_text(&place));
+    }
+    let state = AppState {
+        engine,
+        updates,
+        wake: wake_tx.clone(),
+        started: Instant::now(),
+        shutdown: stop_rx,
+        sessions,
+    };
+    tracing::info!("dashboard: http://{} (sign in with `nwl dashboard` or from the app)", args.listen);
     axum::serve(listener, api::router(state))
         .with_graceful_shutdown(async move {
             stop.await;

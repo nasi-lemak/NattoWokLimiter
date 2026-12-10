@@ -1,13 +1,19 @@
 //! HTTP API and the embedded web dashboard (the desktop app compiled to
 //! WebAssembly; see `build.rs`).
 //!
-//! The API controls a firewall, so it only listens on loopback and defends
-//! against browsers being used against it:
+//! The API controls a firewall, so:
+//! * it only listens on loopback;
+//! * every `/api` request needs a session (see `auth`): a bearer token for the
+//!   CLI and desktop app, a cookie for the browser. Reading needs the viewer
+//!   role, changing anything the admin role;
 //! * the `Host` header must name a loopback host (defeats DNS rebinding);
 //! * state-changing requests must carry an `X-NWL-Client` header, which a
-//!   cross-origin page cannot add without a CORS preflight we never approve
-//!   (defeats CSRF).
+//!   cross-origin page cannot add without a CORS preflight we never approve,
+//!   and cross-site requests are refused outright (defeats CSRF);
+//! * responses carry a Content Security Policy, `nosniff`, no framing and no
+//!   caching of API data.
 
+use crate::auth::{self, Sessions};
 use crate::engine::Engine;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, Method, StatusCode};
@@ -16,6 +22,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use nwl_core::api::Role;
 use nwl_core::model::ConnKey;
 use nwl_core::rules::{Rule, RuleError};
 use serde::Deserialize;
@@ -53,11 +60,16 @@ pub struct AppState {
     /// Flips to `true` on shutdown so long-lived streams end and graceful
     /// shutdown can complete.
     pub shutdown: tokio::sync::watch::Receiver<bool>,
+    pub sessions: Arc<Sessions>,
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/boot.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], BOOT) }))
+        .route("/login", get(login))
+        .route("/api/health", get(health))
+        .route("/api/session", get(whoami).delete(logout))
         .route("/nattowok.js", get(|| async { gzipped("text/javascript", web::JS) }))
         .route("/nattowok_bg.wasm", get(|| async { gzipped("application/wasm", web::WASM) }))
         .route("/favicon.png", get(|| async { ([(header::CONTENT_TYPE, "image/png")], FAVICON) }))
@@ -86,7 +98,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/history.csv", get(history_csv))
         .route("/api/usage.csv", get(usage_csv))
         .route("/api/stream", get(stream))
-        .layer(middleware::from_fn(guard))
+        .layer(middleware::from_fn_with_state(state.clone(), guard))
+        .layer(middleware::from_fn(headers))
+        .layer(axum::extract::DefaultBodyLimit::max(1 << 20))
         .with_state(state)
 }
 
@@ -99,17 +113,135 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(name, "localhost" | "127.0.0.1" | "::1")
 }
 
-async fn guard(req: Request, next: Next) -> Response {
+/// Paths anyone on this computer may load: the dashboard's own files, the
+/// login exchange and a liveness check.
+fn is_public(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/boot.js" | "/nattowok.js" | "/nattowok_bg.wasm" | "/favicon.png" | "/login" | "/api/health"
+    )
+}
+
+/// The role a request needs.
+fn required_role(method: &Method, path: &str) -> Role {
+    let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    // Signing yourself out is allowed to every session.
+    if safe || path == "/api/session" {
+        Role::Viewer
+    } else {
+        Role::Admin
+    }
+}
+
+async fn guard(State(s): State<AppState>, mut req: Request, next: Next) -> Response {
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     if !is_loopback_host(host) {
         return error(StatusCode::FORBIDDEN, "requests must address localhost");
+    }
+    // Browsers say where a request comes from; other sites never get in.
+    let site = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if site == "cross-site" && req.uri().path() != "/" {
+        return error(StatusCode::FORBIDDEN, "cross-site requests are not allowed");
     }
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if !safe && !req.headers().contains_key(CLIENT_HEADER) {
         return error(StatusCode::FORBIDDEN, "missing X-NWL-Client header");
     }
+    let path = req.uri().path().to_string();
+    if is_public(&path) {
+        return next.run(req).await;
+    }
+    let Some(session) = auth::token_from(req.headers()).and_then(|t| s.sessions.check(t)) else {
+        return error(StatusCode::UNAUTHORIZED, SIGN_IN);
+    };
+    if session.role < required_role(req.method(), &path) {
+        return error(StatusCode::FORBIDDEN, "this account can watch but not change anything");
+    }
+    req.extensions_mut().insert(session);
     next.run(req).await
 }
+
+/// What clients show when they need a session.
+pub const SIGN_IN: &str =
+    "sign in required: open the dashboard from the NattoWok Limiter app or run `nwl dashboard`";
+
+/// Security headers on every response.
+async fn headers(req: Request, next: Next) -> Response {
+    let api = req.uri().path().starts_with("/api/");
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+    h.insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("DENY"));
+    h.insert(header::REFERRER_POLICY, header::HeaderValue::from_static("no-referrer"));
+    h.insert("cross-origin-resource-policy", header::HeaderValue::from_static("same-origin"));
+    if !h.contains_key(header::CONTENT_SECURITY_POLICY) {
+        h.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(CSP));
+    }
+    if api && !h.contains_key(header::CACHE_CONTROL) {
+        h.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    }
+    resp
+}
+
+/// The dashboard runs its own module and WebAssembly and talks only to
+/// this daemon.
+const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; \
+                   img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; base-uri 'none'; \
+                   form-action 'none'; frame-ancestors 'none'";
+
+/// Icons are untrusted files (SVG can hold script): shown as images only.
+const ICON_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
+async fn health(State(s): State<AppState>) -> Response {
+    Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION"), "uptime_s": s.started.elapsed().as_secs() }))
+        .into_response()
+}
+
+/// The caller's session (`GET /api/session`).
+async fn whoami(axum::Extension(session): axum::Extension<auth::Session>) -> Response {
+    Json(json!({ "role": session.role, "user": session.user })).into_response()
+}
+
+/// Signs this session out (`DELETE /api/session`).
+async fn logout(State(s): State<AppState>, req: Request) -> Response {
+    if let Some(token) = auth::token_from(req.headers()) {
+        s.sessions.revoke(token);
+    }
+    let mut resp = Json(json!({ "ok": true })).into_response();
+    if let Ok(v) = format!("{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0", auth::COOKIE).parse() {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+struct LoginQuery {
+    #[serde(default)]
+    code: String,
+}
+
+/// Exchanges a one-time code (from the `login` channel) for a session cookie.
+async fn login(State(s): State<AppState>, Query(q): Query<LoginQuery>) -> Response {
+    let Some(token) = s.sessions.redeem(&q.code) else {
+        return (StatusCode::UNAUTHORIZED, Html(LOGIN_EXPIRED)).into_response();
+    };
+    let cookie = format!("{}={token}; Path=/; HttpOnly; SameSite=Strict", auth::COOKIE);
+    let mut resp = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
+    if let Ok(v) = cookie.parse() {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    resp.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    resp
+}
+
+const LOGIN_EXPIRED: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>NattoWok Limiter</title></head>
+<body style="font: 15px system-ui, sans-serif; max-width: 40em; margin: 3em auto; line-height: 1.5">
+<h1>This sign-in link has expired</h1>
+<p>Sign-in links work once, for a minute. Open the dashboard again from the NattoWok Limiter app
+(<b>Open in browser</b>), or run <code>nwl dashboard</code>.</p>
+</body></html>
+"#;
 
 const FAVICON: &[u8] = include_bytes!("../../../packaging/icons/nattowok-limiter-64.png");
 
@@ -132,13 +264,15 @@ const INDEX: &str = r#"<!doctype html>
 <body>
 <canvas id="nattowok"></canvas>
 <div id="status">Loading NattoWok Limiter…</div>
-<script type="module">
-  import init from "/nattowok.js";
-  init({ module_or_path: "/nattowok_bg.wasm" }).then(() => document.getElementById("status").remove())
-        .catch(e => { document.getElementById("status").textContent = "The dashboard failed to load: " + e; });
-</script>
+<script type="module" src="/boot.js"></script>
 </body>
 </html>
+"#;
+
+/// Starts the dashboard (a file, so the CSP needs no inline script).
+const BOOT: &str = r#"import init from "/nattowok.js";
+init({ module_or_path: "/nattowok_bg.wasm" }).then(() => document.getElementById("status").remove())
+  .catch(e => { document.getElementById("status").textContent = "The dashboard failed to load: " + e; });
 "#;
 
 /// Shown when nwld was built without the dashboard.
@@ -148,7 +282,7 @@ const NOT_BUILT: &str = r#"<!doctype html>
 <body style="font: 15px system-ui, sans-serif; max-width: 40em; margin: 3em auto; line-height: 1.5">
 <h1>NattoWok Limiter</h1>
 <p>nwld is running, but this build does not include the web dashboard. Use the desktop app
-(<code>nattowok</code>) or the CLI (<code>nwl</code>), or rebuild nwld with the dashboard:</p>
+(<code>nattowok-limiter</code>) or the CLI (<code>nwl</code>), or rebuild nwld with the dashboard:</p>
 <pre>rustup target add wasm32-unknown-unknown
 cargo xtask web
 cargo build --release</pre>
@@ -298,11 +432,27 @@ async fn settings(State(s): State<AppState>) -> impl IntoResponse {
 
 async fn set_settings(
     State(s): State<AppState>,
+    axum::Extension(caller): axum::Extension<auth::Session>,
     Json(settings): Json<nwl_core::api::DaemonSettings>,
 ) -> Response {
+    let bad_group = |g: &String| {
+        g.is_empty() || g.len() > 64 || !g.chars().all(|c| c.is_alphanumeric() || "-_.$".contains(c))
+    };
+    if settings.admin_groups.len() > 32 || settings.admin_groups.iter().any(bad_group) {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "admin groups must be up to 32 plain group names");
+    }
+    let before = s.engine().settings();
+    let access_changed =
+        before.admin_groups != settings.admin_groups || before.local_viewers != settings.local_viewers;
     let result = s.engine().set_settings(settings);
     match result {
         Ok(()) => {
+            if access_changed {
+                // Everyone else signs in again and gets the role the new
+                // settings give them.
+                s.sessions.retain(|session| session.user == caller.user);
+                tracing::info!("{} changed who may use the API; other sessions signed out", caller.user);
+            }
             s.reapply();
             Json(s.engine().settings()).into_response()
         }
@@ -396,11 +546,21 @@ async fn icon(State(s): State<AppState>, Query(q): Query<IconQuery>) -> Response
         return error(StatusCode::NOT_FOUND, "no icon for this app");
     };
     let svg = path.extension().is_some_and(|e| e == "svg");
-    match std::fs::read(&path) {
+    // Regular files of icon size only (the catalog already checked where
+    // the file is).
+    let read = std::fs::metadata(&path).and_then(|m| {
+        if m.is_file() && m.len() <= nwl_platform::appinfo::MAX_ICON_BYTES {
+            std::fs::read(&path)
+        } else {
+            Err(std::io::Error::other("not an icon file"))
+        }
+    });
+    match read {
         Ok(bytes) => (
             [
                 (header::CONTENT_TYPE, if svg { "image/svg+xml" } else { "image/png" }),
-                (header::CACHE_CONTROL, "max-age=3600"),
+                (header::CACHE_CONTROL, "private, max-age=3600"),
+                (header::CONTENT_SECURITY_POLICY, ICON_CSP),
             ],
             bytes,
         )
@@ -570,8 +730,18 @@ mod tests {
             wake,
             started: Instant::now(),
             shutdown: tokio::sync::watch::channel(false).1,
+            sessions: Arc::new(Sessions::default()),
         };
+        let admin = state.sessions.issue(Role::Admin, "test");
+        TOKEN.with(|t| *t.borrow_mut() = admin);
+        VIEWER.with(|t| *t.borrow_mut() = state.sessions.issue(Role::Viewer, "viewer"));
         (router(state), rx)
+    }
+
+    thread_local! {
+        /// The admin and viewer tokens of the last `app()` on this thread.
+        static TOKEN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+        static VIEWER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     }
 
     async fn call(
@@ -590,6 +760,7 @@ mod tests {
         if client {
             req = req.header(CLIENT_HEADER, "test");
         }
+        req = req.header("authorization", format!("Bearer {}", TOKEN.with(|t| t.borrow().clone())));
         let resp = app.clone().oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -735,6 +906,155 @@ mod tests {
         let (_, events) = call(&app, "GET", "/api/events", "localhost", false, "").await;
         let events: Vec<nwl_core::api::Event> = serde_json::from_value(events).unwrap();
         assert!(matches!(events[0].kind, nwl_core::api::EventKind::RuleAdded { rule: 1, .. }));
+    }
+
+    /// Sends a request with exactly these headers.
+    async fn raw(app: &Router, method: &str, uri: &str, headers: &[(&str, &str)]) -> Response {
+        let mut req = Request::builder().method(method).uri(uri).header("host", "localhost");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        app.clone().oneshot(req.body(Body::from("{}")).unwrap()).await.unwrap()
+    }
+
+    /// Every API route: (method, path).
+    const ROUTES: &[(&str, &str)] = &[
+        ("GET", "/api/status"),
+        ("GET", "/api/overview"),
+        ("GET", "/api/apps"),
+        ("GET", "/api/connections"),
+        ("POST", "/api/connections/close"),
+        ("GET", "/api/system/history"),
+        ("GET", "/api/rules"),
+        ("POST", "/api/rules"),
+        ("PUT", "/api/rules/1"),
+        ("DELETE", "/api/rules/1"),
+        ("POST", "/api/rules/1/move"),
+        ("POST", "/api/pause"),
+        ("GET", "/api/network"),
+        ("PUT", "/api/network"),
+        ("GET", "/api/icon?app=x"),
+        ("GET", "/api/settings"),
+        ("PUT", "/api/settings"),
+        ("GET", "/api/prompts"),
+        ("POST", "/api/prompts/answer"),
+        ("GET", "/api/export"),
+        ("POST", "/api/import"),
+        ("GET", "/api/quotas"),
+        ("GET", "/api/events"),
+        ("GET", "/api/usage"),
+        ("GET", "/api/remotes"),
+        ("GET", "/api/history"),
+        ("GET", "/api/history.csv"),
+        ("GET", "/api/usage.csv"),
+        ("GET", "/api/stream"),
+        ("GET", "/api/session"),
+    ];
+
+    #[tokio::test]
+    async fn every_api_route_needs_a_session() {
+        let (app, _) = app();
+        for (method, uri) in ROUTES {
+            let resp =
+                raw(&app, method, uri, &[(CLIENT_HEADER, "t"), ("content-type", "application/json")]).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {uri} without a session");
+            let resp = raw(
+                &app,
+                method,
+                uri,
+                &[(CLIENT_HEADER, "t"), ("content-type", "application/json"), ("authorization", "Bearer 00")],
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {uri} with a made-up token");
+        }
+        let health = raw(&app, "GET", "/api/health", &[]).await;
+        assert_eq!(health.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn viewers_cannot_change_anything() {
+        let (app, _) = app();
+        let viewer = format!("Bearer {}", VIEWER.with(|t| t.borrow().clone()));
+        for (method, uri) in ROUTES {
+            let resp = raw(
+                &app,
+                method,
+                uri,
+                &[(CLIENT_HEADER, "t"), ("content-type", "application/json"), ("authorization", &viewer)],
+            )
+            .await;
+            if *method == "GET" {
+                assert_ne!(resp.status(), StatusCode::FORBIDDEN, "viewer GET {uri}");
+                assert_ne!(resp.status(), StatusCode::UNAUTHORIZED, "viewer GET {uri}");
+            } else {
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "viewer {method} {uri}");
+            }
+        }
+        // Signing out is allowed.
+        let resp =
+            raw(&app, "DELETE", "/api/session", &[(CLIENT_HEADER, "t"), ("authorization", &viewer)]).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = raw(&app, "GET", "/api/status", &[("authorization", &viewer)]).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "signed out");
+    }
+
+    #[tokio::test]
+    async fn browser_login_and_cross_site() {
+        let sessions = Arc::new(Sessions::default());
+        let (app, _) = app();
+        // A code from another Sessions instance is unknown here.
+        let bad = sessions.issue_code(Role::Admin, "x");
+        let resp = raw(&app, "GET", &format!("/login?code={bad}"), &[]).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+
+        // Cross-site requests are refused even with a valid session.
+        let token = format!("Bearer {}", TOKEN.with(|t| t.borrow().clone()));
+        let resp =
+            raw(&app, "GET", "/api/status", &[("authorization", &token), ("sec-fetch-site", "cross-site")])
+                .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp =
+            raw(&app, "GET", "/api/status", &[("authorization", &token), ("sec-fetch-site", "same-origin")])
+                .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Security headers.
+        let h = resp.headers();
+        assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(h[header::CACHE_CONTROL], "no-store");
+        assert!(h[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("frame-ancestors 'none'"));
+    }
+
+    #[tokio::test]
+    async fn login_code_sets_a_cookie() {
+        let dir = std::env::temp_dir().join(format!("nwld-login-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::new(Store::open(dir).unwrap(), 10).unwrap();
+        let state = AppState {
+            engine: Arc::new(Mutex::new(engine)),
+            updates: broadcast::channel(4).0,
+            wake: mpsc::channel().0,
+            started: Instant::now(),
+            shutdown: tokio::sync::watch::channel(false).1,
+            sessions: Arc::new(Sessions::default()),
+        };
+        let code = state.sessions.issue_code(Role::Viewer, "ann");
+        let app = router(state);
+        let resp = raw(&app, "GET", &format!("/login?code={code}"), &[]).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let cookie = resp.headers()[header::SET_COOKIE].to_str().unwrap().to_string();
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"), "{cookie}");
+        let pair = cookie.split(';').next().unwrap().to_string();
+        let resp = raw(&app, "GET", "/api/session", &[("cookie", &pair)]).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["role"], "viewer");
+        assert_eq!(v["user"], "ann");
+        // The code worked once.
+        let again = raw(&app, "GET", &format!("/login?code={code}"), &[]).await;
+        assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

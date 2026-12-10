@@ -270,6 +270,23 @@ enum Cmd {
         /// The preset (id or name).
         name: Option<String>,
     },
+    /// Open the web dashboard in the browser, signed in.
+    Dashboard {
+        /// Only print the sign-in link (valid once, for a minute).
+        #[arg(long)]
+        print: bool,
+    },
+    /// Show which account and role this CLI signs in with.
+    Whoami,
+    /// Who may use NattoWok Limiter on this computer.
+    Access {
+        /// Let every local account watch (read-only).
+        #[arg(long, value_enum)]
+        viewers: Option<OnOff>,
+        /// Groups whose members may change rules (Unix), comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        admin_groups: Option<Vec<String>>,
+    },
     /// Print a backup of all rules and network choices (JSON), e.g.
     /// `nwl export > backup.json`.
     Export,
@@ -286,30 +303,67 @@ enum Cmd {
 struct Client {
     base: String,
     agent: ureq::Agent,
+    /// The session from the daemon's sign-in channel, fetched when first
+    /// needed (and again if the daemon restarted).
+    token: std::cell::RefCell<Option<String>>,
+    /// Output goes to a person: strip control characters from responses.
+    human: bool,
 }
 
 impl Client {
     fn new(base: &str) -> Self {
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
-        Self { base: base.trim_end_matches('/').to_string(), agent }
+        Self { base: base.trim_end_matches('/').to_string(), agent, token: Default::default(), human: true }
+    }
+
+    fn token(&self, fresh: bool) -> anyhow::Result<String> {
+        if !fresh {
+            if let Some(t) = self.token.borrow().as_ref() {
+                return Ok(t.clone());
+            }
+        }
+        let grant =
+            nwl_core::local_auth::request(nwl_core::local_auth::Kind::Session).map_err(anyhow::Error::msg)?;
+        *self.token.borrow_mut() = Some(grant.secret.clone());
+        Ok(grant.secret)
+    }
+
+    /// Sends a request with the session; signs in again once if the daemon
+    /// has forgotten it (restarted).
+    fn send(&self, method: &str, path: &str, body: Option<&Value>) -> anyhow::Result<ureq::Response> {
+        for fresh in [false, true] {
+            let req = self
+                .agent
+                .request(method, &format!("{}{path}", self.base))
+                .set("x-nwl-client", "cli")
+                .set("authorization", &format!("Bearer {}", self.token(fresh)?));
+            let resp = match body {
+                Some(b) => req.send_json(b.clone()),
+                None => req.call(),
+            };
+            match resp {
+                Ok(r) => return Ok(r),
+                Err(ureq::Error::Status(401, _)) if !fresh => continue,
+                Err(ureq::Error::Status(code, r)) => {
+                    let body: Value = r.into_json().unwrap_or(Value::Null);
+                    let msg = body["error"].as_str().unwrap_or("request failed");
+                    bail!("daemon returned {code}: {msg}")
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::new(e))
+                        .with_context(|| format!("cannot reach nwld at {} (is it running?)", self.base))
+                }
+            }
+        }
+        unreachable!("the second attempt returns")
     }
 
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> anyhow::Result<Value> {
-        let req = self.agent.request(method, &format!("{}{path}", self.base)).set("x-nwl-client", "cli");
-        let resp = match body {
-            Some(b) => req.send_json(b),
-            None => req.call(),
-        };
-        match resp {
-            Ok(r) => Ok(r.into_json().unwrap_or(Value::Null)),
-            Err(ureq::Error::Status(code, r)) => {
-                let body: Value = r.into_json().unwrap_or(Value::Null);
-                let msg = body["error"].as_str().unwrap_or("request failed");
-                bail!("daemon returned {code}: {msg}")
-            }
-            Err(e) => Err(anyhow::Error::new(e))
-                .with_context(|| format!("cannot reach nwld at {} (is it running?)", self.base)),
+        let mut value = self.send(method, path, body.as_ref())?.into_json().unwrap_or(Value::Null);
+        if self.human {
+            clean_value(&mut value);
         }
+        Ok(value)
     }
 
     fn get(&self, path: &str) -> anyhow::Result<Value> {
@@ -318,17 +372,44 @@ impl Client {
 
     /// A non-JSON response body (CSV).
     fn get_text(&self, path: &str) -> anyhow::Result<String> {
-        match self.agent.get(&format!("{}{path}", self.base)).call() {
-            Ok(r) => Ok(r.into_string()?),
-            Err(ureq::Error::Status(code, r)) => {
-                let body: Value = r.into_json().unwrap_or(Value::Null);
-                bail!("daemon returned {code}: {}", body["error"].as_str().unwrap_or("request failed"))
-            }
-            Err(e) => {
-                Err(anyhow::Error::new(e)).with_context(|| format!("cannot reach nwld at {}", self.base))
-            }
-        }
+        let text = self.send("GET", path, None)?.into_string()?;
+        Ok(text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')).collect())
     }
+}
+
+/// Text from other programs or the network (app names, domains, hosts) with
+/// control characters removed, so it can't drive the terminal.
+fn clean(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { '\u{FFFD}' } else { c }).collect()
+}
+
+/// [`clean`] on every string in a response.
+fn clean_value(v: &mut Value) {
+    match v {
+        Value::String(s) if s.chars().any(char::is_control) => *s = clean(s),
+        Value::Array(items) => items.iter_mut().for_each(clean_value),
+        Value::Object(map) => map.values_mut().for_each(clean_value),
+        _ => {}
+    }
+}
+
+/// Opens `url` in the default browser; false if no opener ran.
+fn open_browser(url: &str) -> bool {
+    let mut cmd = if cfg!(windows) {
+        // `start` treats its first quoted argument as a window title.
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    cmd.arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// A one-line bar chart of `values` at most `width` characters wide.
@@ -487,7 +568,8 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
-    let c = Client::new(&cli.server);
+    let mut c = Client::new(&cli.server);
+    c.human = !cli.json;
     let raw = |path: &str| -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&c.get(path)?)?);
         Ok(())
@@ -798,7 +880,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Cmd::Ask { set } => {
             if let Some(set) = set {
-                c.call("PUT", "/api/settings", Some(json!({ "ask_new_apps": matches!(set, OnOff::On) })))?;
+                let mut settings = c.get("/api/settings")?;
+                settings["ask_new_apps"] = json!(matches!(set, OnOff::On));
+                c.call("PUT", "/api/settings", Some(settings))?;
             }
             let on = c.get("/api/settings")?["ask_new_apps"] == true;
             println!("ask before new apps use the network: {}", if on { "on" } else { "off" });
@@ -866,6 +950,55 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Cmd::Export => raw("/api/export")?,
+        Cmd::Dashboard { print } => {
+            let grant = nwl_core::local_auth::request(nwl_core::local_auth::Kind::Login)
+                .map_err(anyhow::Error::msg)?;
+            let url = format!("{}/login?code={}", c.base, grant.secret);
+            if print || !open_browser(&url) {
+                println!("{url}");
+                eprintln!("(this link signs a browser in once, within a minute)");
+            }
+        }
+        Cmd::Whoami => {
+            let v = c.get("/api/session")?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!(
+                    "{} ({})",
+                    clean(v["user"].as_str().unwrap_or("?")),
+                    v["role"].as_str().unwrap_or("?")
+                );
+            }
+        }
+        Cmd::Access { viewers, admin_groups } => {
+            let mut settings = c.get("/api/settings")?;
+            if viewers.is_some() || admin_groups.is_some() {
+                if let Some(v) = viewers {
+                    settings["local_viewers"] = json!(matches!(v, OnOff::On));
+                }
+                if let Some(g) = admin_groups {
+                    settings["admin_groups"] = json!(g);
+                }
+                settings = c.call("PUT", "/api/settings", Some(settings))?;
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&settings)?);
+            } else {
+                let groups: Vec<&str> = settings["admin_groups"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|g| g.as_str())
+                    .collect();
+                println!("may change rules: root, administrators and members of: {}", groups.join(", "));
+                let viewers = settings["local_viewers"] == true;
+                println!(
+                    "other local accounts: {}",
+                    if viewers { "may watch (read-only)" } else { "no access" }
+                );
+            }
+        }
         Cmd::Import { file, merge } => {
             let text = if file.as_os_str() == "-" {
                 let mut s = String::new();
@@ -914,4 +1047,18 @@ fn encode(s: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod clean_tests {
+    use super::*;
+
+    #[test]
+    fn control_characters_are_removed() {
+        let mut v = json!({"name": "evil\u{1b}]0;pwned\u{7}", "list": ["ok", "a\u{1b}[2J"], "n": 1});
+        clean_value(&mut v);
+        assert_eq!(v["name"], "evil\u{FFFD}]0;pwned\u{FFFD}");
+        assert_eq!(v["list"][1], "a\u{FFFD}[2J");
+        assert_eq!(v["list"][0], "ok");
+    }
 }

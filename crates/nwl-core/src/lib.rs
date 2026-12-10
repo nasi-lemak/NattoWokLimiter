@@ -17,6 +17,8 @@ pub mod accounting;
 pub mod api;
 pub mod dns;
 pub mod history;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod local_auth;
 pub mod model;
 pub mod network;
 pub mod presets;

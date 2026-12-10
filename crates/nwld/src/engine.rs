@@ -148,10 +148,26 @@ fn app_only(rule: &Rule) -> bool {
 
 impl Engine {
     pub fn new(store: Store, history_len: usize) -> anyhow::Result<Self> {
-        let rules: Vec<Rule> = store.load(RULES)?.unwrap_or_default();
-        let rules = RuleSet::new(rules).map_err(|e| anyhow::anyhow!("{RULES}: {e}"))?;
+        let mut warnings = Vec::new();
+        let rules: Vec<Rule> = store.recover(RULES, &mut warnings).unwrap_or_default();
+        let rules = match RuleSet::new(rules.clone()) {
+            Ok(set) => set,
+            Err(e) => {
+                // Keep every rule that is valid on its own (e.g. after an
+                // upgrade tightened validation) and say which were left out.
+                let (good, bad): (Vec<Rule>, Vec<Rule>) =
+                    rules.into_iter().partition(|r| RuleSet::new(vec![r.clone()]).is_ok());
+                let names: Vec<String> = bad.iter().map(|r| format!("#{} {}", r.id, r.name)).collect();
+                warnings.push(format!(
+                    "{RULES}: {e}. Left out {} rule(s): {}; the others apply.",
+                    bad.len(),
+                    names.join(", ")
+                ));
+                RuleSet::new(good).unwrap_or_default()
+            }
+        };
         let suppress_new_app_events = !store.exists(KNOWN_APPS);
-        Ok(Self {
+        let mut engine = Self {
             count_loopback: false,
             resolver: None,
             remotes: RemoteTracker::new(1000),
@@ -160,13 +176,13 @@ impl Engine {
             no_rules: RuleSet::default(),
             clock: None,
             detected: Detected::default(),
-            overrides: store.load(NETWORK)?.unwrap_or_default(),
+            overrides: store.recover(NETWORK, &mut warnings).unwrap_or_default(),
             network: Network::default(),
             network_source: String::new(),
-            settings: store.load(SETTINGS)?.unwrap_or_default(),
+            settings: store.recover(SETTINGS, &mut warnings).unwrap_or_default(),
             pending: Vec::new(),
             allowed_once: Default::default(),
-            identities: store.load(IDENTITIES)?.unwrap_or_default(),
+            identities: store.recover(IDENTITIES, &mut warnings).unwrap_or_default(),
             dns: Arc::default(),
             hasher: None,
             identity_checked: HashMap::new(),
@@ -175,10 +191,10 @@ impl Engine {
             quotas_primed: false,
             rules,
             accountant: Accountant::new(history_len, 5 * 60 * 1000),
-            quotas: store.load(QUOTAS)?.unwrap_or_default(),
-            usage: store.load(USAGE)?.unwrap_or_default(),
-            history: store.load(HISTORY)?.unwrap_or_default(),
-            known_apps: store.load(KNOWN_APPS)?.unwrap_or_default(),
+            quotas: store.recover(QUOTAS, &mut warnings).unwrap_or_default(),
+            usage: store.recover(USAGE, &mut warnings).unwrap_or_default(),
+            history: store.recover(HISTORY, &mut warnings).unwrap_or_default(),
+            known_apps: store.recover(KNOWN_APPS, &mut warnings).unwrap_or_default(),
             store,
             snapshot: Snapshot::default(),
             conn_rates: HashMap::new(),
@@ -196,7 +212,12 @@ impl Engine {
             period_keys: BTreeMap::new(),
             suppress_new_app_events,
             dirty: false,
-        })
+        };
+        for w in warnings {
+            tracing::warn!("{w}");
+            engine.add_startup_warning(w);
+        }
+        Ok(engine)
     }
 
     pub fn add_startup_warning(&mut self, warning: String) {
@@ -1424,7 +1445,7 @@ mod tests {
         let dir = store.dir().to_path_buf();
         let mut e = Engine::new(store, 10).unwrap();
         e.ingest(Snapshot::default(), at(12)); // first run: nothing is new
-        e.set_settings(DaemonSettings { ask_new_apps: true }).unwrap();
+        e.set_settings(DaemonSettings { ask_new_apps: true, ..DaemonSettings::default() }).unwrap();
         e.ingest(snap(0, 0, 0), at(12));
         let steam = AppId("/opt/steam/steam".into());
         assert_eq!(e.prompts().len(), 1);
@@ -1460,9 +1481,9 @@ mod tests {
         // Turning asking off releases waiting apps.
         let mut e = Engine::new(temp_store("ask-off"), 10).unwrap();
         e.ingest(Snapshot::default(), at(12));
-        e.set_settings(DaemonSettings { ask_new_apps: true }).unwrap();
+        e.set_settings(DaemonSettings { ask_new_apps: true, ..DaemonSettings::default() }).unwrap();
         e.ingest(snap(0, 0, 0), at(12));
-        e.set_settings(DaemonSettings { ask_new_apps: false }).unwrap();
+        e.set_settings(DaemonSettings { ask_new_apps: false, ..DaemonSettings::default() }).unwrap();
         assert!(e.prompts().is_empty() && e.policy().rules.enabled().count() == 0);
     }
 

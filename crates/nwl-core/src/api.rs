@@ -253,11 +253,53 @@ pub enum Answer {
 }
 
 /// Daemon settings (`GET/PUT /api/settings`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonSettings {
     /// Hold apps using the network for the first time until the user answers.
     #[serde(default)]
     pub ask_new_apps: bool,
+    /// Local accounts in these groups get administrator sessions on Unix:
+    /// they can change rules. (`root`, and the account the daemon runs as,
+    /// always can.) Windows uses membership of Administrators instead.
+    #[serde(default = "default_admin_groups")]
+    pub admin_groups: Vec<String>,
+    /// Let every other local account watch (read-only). Off by default: what
+    /// apps connect to is private.
+    #[serde(default)]
+    pub local_viewers: bool,
+}
+
+impl Default for DaemonSettings {
+    fn default() -> Self {
+        Self { ask_new_apps: false, admin_groups: default_admin_groups(), local_viewers: false }
+    }
+}
+
+/// `nattowok-limiter` (created by the packages), plus the groups that can
+/// already use sudo on common distributions.
+pub fn default_admin_groups() -> Vec<String> {
+    ["nattowok-limiter", "sudo", "wheel", "admin"].map(String::from).to_vec()
+}
+
+/// What a session may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Read the overview, apps, connections, history and rules.
+    Viewer,
+    /// Everything, including changing rules and settings.
+    Admin,
+}
+
+/// What the daemon hands out on its local authentication channel: a bearer
+/// token (`Authorization: Bearer …`), or a one-time code for the browser
+/// (`/login?code=…`, valid for a minute).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    pub secret: String,
+    pub role: Role,
+    /// The local account it was issued to.
+    pub user: String,
 }
 
 /// The current network, what was detected and what the user overrode

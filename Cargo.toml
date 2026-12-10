@@ -22,7 +22,7 @@ tracing = "0.1"
 libc = "0.2"
 windows-sys = "0.59"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util"] }
 axum = "0.7"
 clap = { version = "4", features = ["derive", "env"] }
 ipnet = { version = "2", features = ["serde"] }

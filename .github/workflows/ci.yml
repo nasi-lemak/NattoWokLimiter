@@ -68,9 +68,15 @@ jobs:
           Start-Sleep -Seconds 8
           $svc = Get-Service NattoWokLimiter
           if ($svc.Status -ne 'Running') { Get-Content "$env:ProgramData\NattoWokLimiter\nwld.log" -ErrorAction SilentlyContinue; throw "service is $($svc.Status)" }
-          $status = Invoke-RestMethod http://127.0.0.1:7657/api/status
-          "nwld $($status.version): $($status.enforcement.monitor) / $($status.enforcement.enforcer)"
+          $health = Invoke-RestMethod http://127.0.0.1:7657/api/health
+          "nwld $($health.version) is up"
+          # The API needs a session; nwl gets one from the sign-in pipe.
+          $code = try { (Invoke-WebRequest http://127.0.0.1:7657/api/status -UseBasicParsing).StatusCode } catch { [int]$_.Exception.Response.StatusCode }
+          if ($code -ne 401) { throw "/api/status without a session returned $code" }
+          target\release\nwl.exe whoami
+          if ($LASTEXITCODE -ne 0) { throw "nwl whoami failed" }
           target\release\nwl.exe status
+          if ($LASTEXITCODE -ne 0) { throw "nwl status failed" }
           target\release\nwld.exe --uninstall-service
           if (Get-Service NattoWokLimiter -ErrorAction SilentlyContinue) { throw "service still installed" }
       - name: Installer
@@ -132,7 +138,16 @@ jobs:
           nwl --version && nwld --version && nattowok-limiter --version
           sleep 3
           systemctl is-active nwld
+          getent group nattowok-limiter
+          # The API needs a session from the sign-in socket.
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7657/api/status)" = 401
+          sudo nwl whoami | grep -q '(admin)'
+          # An account outside the admin groups is refused, until it joins one.
+          ! nwl status 2>/dev/null || id -nG | grep -qwE 'sudo|wheel|admin'
+          sudo usermod -aG nattowok-limiter "$USER"
+          nwl whoami | grep -q '(admin)'
           nwl status
+          test "$(sudo stat -c %a /var/lib/nattowok-limiter)" = 700
           # The packaged nwld serves the web dashboard.
           curl -sf http://127.0.0.1:7657/ | grep -q '<canvas id="nattowok">'
           curl -sf -o /dev/null -w '%{content_type}\n' http://127.0.0.1:7657/nattowok_bg.wasm | grep -q application/wasm

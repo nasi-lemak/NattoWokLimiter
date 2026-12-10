@@ -23,6 +23,8 @@ tokio-stream.workspace = true
 futures-util.workspace = true
 dns-lookup.workspace = true
 sha2 = "0.10"
+# Session tokens.
+getrandom = "0.3"
 # Country and network owner of remote addresses (MaxMind-format databases).
 maxminddb = "0.33"
 
@@ -33,6 +35,14 @@ http-body-util = "0.1"
 [target.'cfg(windows)'.dependencies]
 # Running as a Windows service.
 windows-service = "0.8"
+# Who connects to the sign-in pipes.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -92,6 +102,7 @@ assets = [
 ]
 # The equivalent of %systemd_post / %systemd_preun / %systemd_postun_with_restart.
 post_install_script = """
+getent group nattowok-limiter >/dev/null || groupadd -r nattowok-limiter || :
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || :
     if [ $1 -eq 1 ]; then systemctl enable --now nwld.service || :; fi
