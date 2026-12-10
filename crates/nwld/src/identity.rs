@@ -69,6 +69,10 @@ pub fn hash_file(path: &Path) -> std::io::Result<String> {
 }
 
 /// Hashes executables on a worker thread.
+/// Programs remembered (known apps, fingerprints): far more than one
+/// machine runs, but a bound for someone starting endless distinct copies.
+pub const MAX_PROGRAMS: usize = 50_000;
+
 pub struct Hasher {
     requests: Sender<PathBuf>,
     results: Receiver<(PathBuf, Fingerprint)>,
@@ -92,7 +96,9 @@ impl Hasher {
                     }
                     let Ok(sha256) = hash_file(&path) else { continue };
                     let fp = Fingerprint { sha256, size, modified, since: chrono::Utc::now().timestamp() };
-                    cache.insert(path.clone(), fp.clone());
+                    if cache.len() < MAX_PROGRAMS {
+                        cache.insert(path.clone(), fp.clone());
+                    }
                     if tx.send((path, fp)).is_err() {
                         return;
                     }

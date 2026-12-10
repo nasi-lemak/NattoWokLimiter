@@ -102,8 +102,8 @@ Status: done except rate limiting · Verified: unit, manual (Playwright: dashboa
 **B-4.6 Untrusted input hardening** · P0
 Evidence: A-01, A-04, A-07, A-17, A-39, A-42, A-44, A-46, A-49, A-53, A-54 ·
 Acceptance: each listed finding fixed with a test ·
-Status: partial: A-01, A-04, A-07, A-17, A-44, A-45, A-46 done; A-39, A-42, A-49, A-53, A-54 partly
-(rule sizes and counts capped, fingerprints only of regular files up to 2 GiB, a reused pid doesn't
+Status: partial: A-01, A-04, A-07, A-17, A-39, A-44, A-45, A-46 done (A-39: per-app state bounded
+too); A-42, A-49, A-53, A-54 partly (rule sizes and counts capped, fingerprints only of regular files up to 2 GiB, a reused pid doesn't
 inherit a closed socket's bytes, the Windows service parses only programs in protected folders,
 saturating arithmetic, path-built rules escape glob characters) · Verified: unit, CI-Win (A-01) ·
 Limits: see AUDIT.md.

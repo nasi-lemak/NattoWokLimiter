@@ -2,7 +2,7 @@
 //! history and events, and produces the policy the enforcer applies.
 //! Free of I/O except through [`Store`], so it is tested with simulated data.
 
-use crate::identity::{Fingerprint, Hasher};
+use crate::identity::{Fingerprint, Hasher, MAX_PROGRAMS};
 use crate::resolver::Resolver;
 use crate::store::{KnownApps, Store, UsageDb};
 use chrono::{DateTime, Datelike, Local, Timelike};
@@ -46,6 +46,12 @@ const IDENTITY_CHECK_SECS: i64 = 60;
 /// above any user rule's.
 const WAITING_RULE_BASE: RuleId = nwl_core::rules::RESERVED_RULE_IDS;
 const MAX_EVENTS: usize = 500;
+/// Apps held while waiting for an answer; past this, newer apps aren't
+/// held until some are answered (each waiting app is a firewall rule).
+const MAX_WAITING: usize = 500;
+/// How often a full list of known apps is checked for programs that no
+/// longer exist.
+const PRUNE_SECS: i64 = 3600;
 
 pub struct Engine {
     /// Count localhost traffic in app statistics, usage and quotas.
@@ -134,6 +140,10 @@ pub struct Engine {
     /// On the very first run every app is "new"; don't flood the event log.
     suppress_new_app_events: bool,
     dirty: bool,
+    /// When the full list of known apps was last pruned (unix seconds).
+    known_pruned_at: i64,
+    /// Limits already reported in the status, so each is reported once.
+    reported_limits: std::collections::HashSet<&'static str>,
 }
 
 /// An owned copy of [`Engine::policy`].
@@ -281,6 +291,8 @@ impl Engine {
             clock_utc: None,
             suppress_new_app_events,
             dirty: false,
+            known_pruned_at: i64::MIN / 2,
+            reported_limits: Default::default(),
         };
         for w in warnings {
             tracing::warn!("{w}");
@@ -292,6 +304,43 @@ impl Engine {
     pub fn add_startup_warning(&mut self, warning: String) {
         self.status.warnings.push(warning.clone());
         self.startup_warnings.push(warning);
+    }
+
+    /// Reports a limit that was reached, once.
+    fn report_limit(&mut self, which: &'static str, warning: String) {
+        if self.reported_limits.insert(which) {
+            tracing::warn!("{warning}");
+            self.add_startup_warning(warning);
+        }
+    }
+
+    /// Whether another app can be remembered. When the list is full, apps
+    /// whose program file is gone are forgotten first (at most hourly).
+    fn room_for_known_app(&mut self, now: i64) -> bool {
+        if self.known_apps.len() < MAX_PROGRAMS {
+            return true;
+        }
+        if now - self.known_pruned_at >= PRUNE_SECS {
+            self.known_pruned_at = now;
+            let gone = |app: &AppId| {
+                let path = std::path::Path::new(&app.0);
+                path.is_absolute() && !path.exists()
+            };
+            Arc::make_mut(&mut self.known_apps).retain(|a| !gone(a));
+            self.identities.retain(|a, _| !gone(a));
+            self.dirty = true;
+            if self.known_apps.len() < MAX_PROGRAMS {
+                return true;
+            }
+        }
+        self.report_limit(
+            "known apps",
+            format!(
+                "{MAX_PROGRAMS} programs are remembered, the most kept: newer ones are not remembered, \
+                 asked about or reported as new"
+            ),
+        );
+        false
     }
 
     pub fn set_geo(&mut self, geo: crate::geo::GeoDb) {
@@ -342,6 +391,7 @@ impl Engine {
                 let name = self.app_name(&app);
                 self.push_event(EventKind::ProgramChanged { app: app.clone(), name });
             }
+            None if self.identities.len() >= MAX_PROGRAMS => return,
             None => {}
         }
         self.identities.insert(app, fp);
@@ -354,10 +404,13 @@ impl Engine {
             self.fingerprint_ready(AppId(path.display().to_string()), fp);
         }
         let Some(hasher) = &self.hasher else { return };
+        // An entry older than the interval means the same as none.
+        self.identity_checked.retain(|_, t| now - *t < IDENTITY_CHECK_SECS);
+        let full = self.identities.len() >= MAX_PROGRAMS;
         for a in self.accountant.apps() {
             let path = std::path::Path::new(&a.app.0);
-            let due = self.identity_checked.get(&a.app).is_none_or(|t| now - t >= IDENTITY_CHECK_SECS);
-            if path.is_absolute() && due {
+            let due = !self.identity_checked.contains_key(&a.app);
+            if path.is_absolute() && due && (!full || self.identities.contains_key(&a.app)) {
                 hasher.check(path.to_path_buf());
                 self.identity_checked.insert(a.app.clone(), now);
             }
@@ -371,6 +424,11 @@ impl Engine {
 
     /// Looks up apps not seen before in the catalog.
     fn learn_apps(&mut self, apps: impl IntoIterator<Item = AppId>) {
+        // A cache: past the bound, keep only apps still being counted.
+        if self.app_info.len() > MAX_PROGRAMS {
+            let active: std::collections::HashSet<&AppId> = self.accountant.apps().map(|a| &a.app).collect();
+            self.app_info.retain(|app, _| active.contains(app));
+        }
         let Some(catalog) = &mut self.catalog else { return };
         for app in apps {
             if let std::collections::hash_map::Entry::Vacant(slot) = self.app_info.entry(app) {
@@ -716,14 +774,31 @@ impl Engine {
             // Waiting apps and apps allowed "this time" aren't known yet (and
             // not new either): an answer or a restart decides.
             let undecided = self.pending.iter().any(|p| p.app == app) || self.allowed_once.contains(&app);
-            if !undecided
+            let unknown = !undecided && !self.known_apps.contains(&app);
+            if unknown && !self.room_for_known_app(now.timestamp()) {
+                self.app_samples.insert(app, process.clone());
+                continue;
+            }
+            let ask = self.settings.ask_new_apps
+                && (self.settings.ask_system_services || !process.is_system_service());
+            if unknown && ask && !self.suppress_new_app_events && self.pending.len() >= MAX_WAITING {
+                // Not remembered either: asked once some are answered.
+                self.report_limit(
+                    "waiting apps",
+                    format!(
+                        "{MAX_WAITING} apps are waiting for an answer, the most held: newer ones run \
+                         unheld until some are answered"
+                    ),
+                );
+                self.app_samples.insert(app, process.clone());
+                continue;
+            }
+            if unknown
                 && Arc::make_mut(&mut self.known_apps).insert(app.clone())
                 && !self.suppress_new_app_events
             {
                 let name = self.app_name(&app);
-                if self.settings.ask_new_apps
-                    && (self.settings.ask_system_services || !process.is_system_service())
-                {
+                if ask {
                     // Known only once answered: a restart asks again.
                     Arc::make_mut(&mut self.known_apps).remove(&app);
                     let since = chrono::Utc::now().timestamp_millis();
@@ -2279,6 +2354,51 @@ mod tests {
         e.ingest(snap(0, 0, 0), at(12));
         e.set_settings(DaemonSettings { ask_new_apps: false, ..DaemonSettings::default() }).unwrap();
         assert!(e.prompts().is_empty() && e.policy().rules.enabled().count() == 0);
+    }
+
+    /// Someone starting endless distinct programs: waiting apps and known
+    /// apps stop growing at their bounds, and the status says so once.
+    #[test]
+    fn per_app_state_is_bounded() {
+        let many = |n: usize, prefix: &str| {
+            let mut s = Snapshot { mono_ms: 1000, ..Default::default() };
+            for i in 0..n as u32 {
+                let exe = format!("{prefix}{i}");
+                s.processes.insert(
+                    i + 100,
+                    ProcessInfo { pid: i + 100, name: "p".into(), exe: Some(exe.into()), uid: None },
+                );
+            }
+            s
+        };
+        let limits = |e: &Engine| e.status.warnings.iter().filter(|w| w.contains("the most")).count();
+
+        let mut e = Engine::new(temp_store("bounded-waiting"), 10).unwrap();
+        e.ingest(Snapshot::default(), at(12));
+        e.set_settings(DaemonSettings { ask_new_apps: true, ..DaemonSettings::default() }).unwrap();
+        e.ingest(many(MAX_WAITING + 50, "/nonexistent/a"), at(12));
+        e.ingest(many(MAX_WAITING + 50, "/nonexistent/a"), at(12));
+        assert_eq!(e.prompts().len(), MAX_WAITING);
+        assert_eq!(limits(&e), 1, "reported once: {:?}", e.status.warnings);
+        assert_eq!(e.known_apps.len(), 0, "the ones not held aren't remembered either");
+
+        // A full list: programs that no longer exist make room...
+        let mut e = Engine::new(temp_store("bounded-known"), 10).unwrap();
+        e.ingest(Snapshot::default(), at(12));
+        let gone = (0..MAX_PROGRAMS).map(|i| AppId(format!("/nonexistent/old{i}")));
+        e.known_apps = Arc::new(gone.collect());
+        e.ingest(snap(1000, 0, 0), at(12));
+        assert!(e.known_apps.contains(&AppId("/opt/steam/steam".into())));
+        assert_eq!(e.known_apps.len(), 1);
+        assert!(e.events_since(0).iter().any(|ev| matches!(ev.kind, EventKind::NewApp { .. })));
+        // ...names that can't be checked don't, and newer apps go unrecorded.
+        let mut e = Engine::new(temp_store("bounded-full"), 10).unwrap();
+        e.ingest(Snapshot::default(), at(12));
+        e.known_apps = Arc::new((0..MAX_PROGRAMS).map(|i| AppId(format!("name{i}"))).collect());
+        e.ingest(snap(1000, 0, 0), at(12));
+        assert_eq!(e.known_apps.len(), MAX_PROGRAMS);
+        assert!(!e.events_since(0).iter().any(|ev| matches!(ev.kind, EventKind::NewApp { .. })));
+        assert_eq!(limits(&e), 1);
     }
 
     #[test]

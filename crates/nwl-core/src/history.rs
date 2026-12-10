@@ -33,11 +33,30 @@ pub struct Bucket {
     pub apps: BTreeMap<AppId, Bytes>,
 }
 
+/// Programs listed by name in one period (a history bucket, a day of
+/// usage); the rest are added up under [`OTHER_APPS`]. Someone running
+/// thousands of distinct programs can't grow the history without bound.
+pub const MAX_APPS_PER_PERIOD: usize = 1000;
+/// Where programs past [`MAX_APPS_PER_PERIOD`] are counted.
+pub const OTHER_APPS: &str = "(other programs)";
+
+/// Adds `b` to `app` in a per-period table, or to [`OTHER_APPS`] when the
+/// table is full.
+pub fn add_capped(apps: &mut BTreeMap<AppId, Bytes>, app: &AppId, b: Bytes) {
+    if let Some(to) = apps.get_mut(app) {
+        return add(to, b);
+    }
+    let other = AppId(OTHER_APPS.into());
+    let named = apps.len() - usize::from(apps.contains_key(&other));
+    let key = if named < MAX_APPS_PER_PERIOD - 1 { app.clone() } else { other };
+    add(apps.entry(key).or_default(), b);
+}
+
 impl Bucket {
     fn add(&mut self, other: &Bucket) {
         add(&mut self.system, other.system);
         for (app, b) in &other.apps {
-            add(self.apps.entry(app.clone()).or_default(), *b);
+            add_capped(&mut self.apps, app, *b);
         }
     }
 }
@@ -138,7 +157,7 @@ impl TrafficHistory {
         let mut sample = Bucket { system, apps: BTreeMap::new() };
         for (app, b) in apps {
             if b != [0, 0] {
-                add(sample.apps.entry(app.clone()).or_default(), b);
+                add_capped(&mut sample.apps, app, b);
             }
         }
         if sample.system == [0, 0] && sample.apps.is_empty() {
@@ -373,5 +392,20 @@ mod tests {
         assert!(one.ends_with("1794960000,/none,0,0\n"));
         assert_eq!(Range::parse("7d"), Some(Range::Week));
         assert_eq!(Range::parse("nope"), None);
+    }
+
+    #[test]
+    fn programs_past_the_limit_are_added_up() {
+        let mut h = TrafficHistory::default();
+        let apps: Vec<AppId> = (0..MAX_APPS_PER_PERIOD + 500).map(|i| AppId(format!("/tmp/p{i}"))).collect();
+        h.record(1_000_000, [0, 0], apps.iter().map(|a| (a, [1, 2])));
+        let bucket = h.minutes.values().next().unwrap();
+        assert_eq!(bucket.apps.len(), MAX_APPS_PER_PERIOD);
+        let total: u64 = bucket.apps.values().map(|b| b[0]).sum();
+        assert_eq!(total, apps.len() as u64, "nothing is lost");
+        assert_eq!(bucket.apps[&AppId(OTHER_APPS.into())], [501, 1002]);
+        // A program already listed keeps its own row.
+        h.record(1_000_001, [0, 0], [(&apps[0], [5, 5])]);
+        assert_eq!(h.minutes.values().next().unwrap().apps[&apps[0]], [6, 7]);
     }
 }

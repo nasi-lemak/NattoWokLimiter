@@ -274,9 +274,8 @@ impl UsageDb {
     pub const RETAIN_DAYS: usize = 400;
 
     pub fn record(&mut self, day: &str, app: &AppId, up: u64, down: u64) {
-        let entry = self.days.entry(day.to_string()).or_default().entry(app.clone()).or_default();
-        entry[0] += up;
-        entry[1] += down;
+        let apps = self.days.entry(day.to_string()).or_default();
+        nwl_core::history::add_capped(apps, app, [up, down]);
         while self.days.len() > Self::RETAIN_DAYS {
             self.days.pop_first();
         }

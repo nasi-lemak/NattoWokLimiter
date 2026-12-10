@@ -487,9 +487,13 @@ impl WindowsMonitor {
     }
 }
 
+/// Bound on programs remembered by the enforcer itself.
+const MAX_SEEN_PROGRAMS: usize = 100_000;
+
 pub struct WindowsEnforcer {
     /// Every executable seen so far, so app rules keep applying to programs
-    /// that are not running right now (firewall rules are by path).
+    /// that are not running right now (firewall rules are by path); at most
+    /// [`MAX_SEEN_PROGRAMS`] beyond the engine's own list.
     known_apps: BTreeSet<AppId>,
     /// The plan installed last (without its generation).
     installed: Option<String>,
@@ -542,6 +546,12 @@ impl Enforcer for WindowsEnforcer {
     }
 
     fn apply(&mut self, policy: &Policy<'_>) -> Result<EnforceReport> {
+        // The engine's list is bounded; programs only this set has seen are
+        // dropped when it grows past the same bound, keeping what is
+        // running now.
+        if self.known_apps.len() > MAX_SEEN_PROGRAMS {
+            self.known_apps.clear();
+        }
         self.known_apps
             .extend(policy.snapshot.processes.values().filter(|p| p.exe.is_some()).map(|p| p.app_id()));
         self.known_apps.extend(policy.known_apps.iter().cloned());
