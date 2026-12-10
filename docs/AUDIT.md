@@ -65,6 +65,7 @@ keeps the evidence.
 | A-46 | fixed (tested) | d06165a | `csv_fields_are_never_formulas` |
 | A-47 | fixed (tested) | dff17a3 | `browser_login_and_cross_site` |
 | A-48 | fixed (tested) | ec2750e | `stays_under_the_cap` (4 MiB, one older file) |
+| A-49 | mitigated | 595d6d1 | only programs inside the Windows and Program Files folders (after resolving links) are parsed (`windows_paths_inside_protected_folders`; `only_programs_in_protected_folders_are_read` on Windows CI). Others show their file name and no icon (B-12.5) |
 | A-50 | fixed (tested) | a6854ad | legacy-attached `nwl_*` programs are detached at start; linked ones are untouched (`stale_legacy_programs_are_detached`, real kernel as root; the legacy path itself was exercised on a 5.7+ kernel, not on an old one) |
 | A-51 | fixed (tested) | 4c23394 | app cgroups carry a `trusted.` xattr mark; cleanup and sync skip unmarked `nwl-*` cgroups (`cleanup_only_touches_cgroups_nwld_made`, real-kernel `linux_enforce` as root) |
 | A-52 | mitigated | 369a15f | roaming, over or near the data limit count as metered (`roaming_and_data_limits_count_as_metered`, runs on Windows CI). A VPN's own profile still decides |

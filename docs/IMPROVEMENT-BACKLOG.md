@@ -93,9 +93,11 @@ Status: done except rate limiting · Verified: unit, manual (Playwright: dashboa
 **B-4.6 Untrusted input hardening** · P0
 Evidence: A-01, A-04, A-07, A-17, A-39, A-42, A-44, A-46, A-49, A-53, A-54 ·
 Acceptance: each listed finding fixed with a test ·
-Status: partial: A-01, A-04, A-07, A-17, A-44, A-45, A-46 done; A-39, A-53, A-54 partly
-(rule sizes and counts capped, saturating arithmetic, path-built rules escape glob characters);
-A-42, A-49 open · Verified: unit, CI-Win (A-01) · Limits: see AUDIT.md.
+Status: partial: A-01, A-04, A-07, A-17, A-44, A-45, A-46 done; A-39, A-42, A-49, A-53, A-54 partly
+(rule sizes and counts capped, fingerprints only of regular files up to 2 GiB, a reused pid doesn't
+inherit a closed socket's bytes, the Windows service parses only programs in protected folders,
+saturating arithmetic, path-built rules escape glob characters) · Verified: unit, CI-Win (A-01) ·
+Limits: see AUDIT.md.
 
 **B-4.7 Remote access off by default** · P0 · Status: done (loopback only, enforced at start) ·
 Verified: unit · Limits: remote management is B-26.
@@ -284,6 +286,11 @@ partial: allow, allow once, block. "Allow once" is no longer remembered or repor
 programs run by root or system accounts (uid < 1000), or on Windows programs in the Windows folder,
 unless `ask_system_services` is set (dashboard checkbox, `nwl ask --system-services on`) ·
 Verified: unit · Limits: a program a user runs with sudo counts as a system service.
+
+**B-12.5 Names and icons of user-installed Windows programs** · P2 · Evidence: A-49 ·
+Acceptance: programs outside the Windows and Program Files folders get their name and icon, read
+by a process without SYSTEM rights (a restricted, low-integrity helper, or the desktop app) ·
+Status: not started; the service shows them by file name (595d6d1).
 
 ## 13. Bandwidth management
 
