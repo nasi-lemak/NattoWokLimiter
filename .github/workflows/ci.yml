@@ -112,7 +112,7 @@ jobs:
           WaitFor { (OurQos).Count -eq 1 } "a QoS policy"
           $q = (OurQos)[0]
           if ($q.AppPathNameMatchCondition -ne $odd) { throw "QoS policy has program '$($q.AppPathNameMatchCondition)'" }
-          if ($q.ThrottleRateActionBitsPerSecond -ne 8000000) { throw "QoS rate is $($q.ThrottleRateActionBitsPerSecond)" }
+          if ($q.ThrottleRateAction -ne 8000000) { throw "QoS rate is $($q.ThrottleRateAction)" }
           # The limit's download half isn't possible here and must say so.
           $status = target\release\nwl.exe --json status | ConvertFrom-Json
           if (-not ($status.enforcement.gaps | Where-Object reason -like '*download*')) { throw "download gap not reported" }
