@@ -45,10 +45,11 @@ pub struct Datagram {
 }
 
 /// Reads a UDP event. The payload is `PID, size, daddr, saddr, dport,
-/// sport`: the `d` fields are the remote end and the `s` fields the local
-/// one, for sends and receives alike, and ports are in network byte order.
-/// The pid is the socket's owner (receives are often logged on another
-/// process's thread, so the event header's pid is not used).
+/// sport`, describing the datagram: for a send the local port is `sport`,
+/// for a receive it is `dport` (checked on Windows: loopback traffic in the
+/// CI test). Ports are in network byte order. The pid is the socket's
+/// owner (receives are often logged on another process's thread, so the
+/// event header's pid is not used).
 pub fn parse(id: u16, data: &[u8]) -> Option<Datagram> {
     let (sent, addr_len) = match id {
         42 => (true, 4),
@@ -57,12 +58,13 @@ pub fn parse(id: u16, data: &[u8]) -> Option<Datagram> {
         59 => (false, 16),
         _ => return None,
     };
-    let sport = 8 + 2 * addr_len + 2;
+    let dport = 8 + 2 * addr_len;
+    let local = if sent { dport + 2 } else { dport };
     let field = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().expect("4 bytes"));
-    if data.len() < sport + 2 {
+    if data.len() < dport + 4 {
         return None;
     }
-    let port = u16::from_be_bytes([data[sport], data[sport + 1]]);
+    let port = u16::from_be_bytes([data[local], data[local + 1]]);
     Some(Datagram { socket: Socket { pid: field(0), port }, sent, bytes: field(4) })
 }
 
@@ -219,14 +221,15 @@ impl Book {
 mod tests {
     use super::*;
 
-    fn event(pid: u32, size: u32, remote: [u8; 4], local: [u8; 4], rport: u16, lport: u16) -> Vec<u8> {
+    /// A datagram from `src` to `dst`, as the provider lays it out.
+    fn event(pid: u32, size: u32, dst: [u8; 4], src: [u8; 4], dport: u16, sport: u16) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend(pid.to_le_bytes());
         v.extend(size.to_le_bytes());
-        v.extend(remote);
-        v.extend(local);
-        v.extend(rport.to_be_bytes());
-        v.extend(lport.to_be_bytes());
+        v.extend(dst);
+        v.extend(src);
+        v.extend(dport.to_be_bytes());
+        v.extend(sport.to_be_bytes());
         v.extend(7u32.to_le_bytes()); // connid / seqnum follow; ignored
         v
     }
@@ -238,21 +241,26 @@ mod tests {
             parse(42, &sent),
             Some(Datagram { socket: Socket { pid: 1234, port: 50000 }, sent: true, bytes: 512 })
         );
-        assert_eq!(parse(43, &sent).map(|d| d.sent), Some(false));
+        // A receive: the datagram's destination port is ours.
+        let received = event(1234, 80, [10, 0, 0, 2], [1, 1, 1, 1], 50000, 53);
+        assert_eq!(
+            parse(43, &received),
+            Some(Datagram { socket: Socket { pid: 1234, port: 50000 }, sent: false, bytes: 80 })
+        );
         // IPv6: 16-byte addresses.
         let mut v6 = Vec::new();
         v6.extend(9u32.to_le_bytes());
         v6.extend(1200u32.to_le_bytes());
         v6.extend([0u8; 32]);
+        v6.extend(61000u16.to_be_bytes()); // to us
         v6.extend(443u16.to_be_bytes());
-        v6.extend(61000u16.to_be_bytes());
         assert_eq!(
             parse(59, &v6),
             Some(Datagram { socket: Socket { pid: 9, port: 61000 }, sent: false, bytes: 1200 })
         );
         // TCP events and short payloads are not read.
         assert_eq!(parse(10, &sent), None);
-        assert_eq!(parse(42, &sent[..15]), None);
+        assert_eq!(parse(42, &sent[..19]), None);
         assert_eq!(parse(58, &sent), None);
     }
 
