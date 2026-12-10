@@ -54,6 +54,7 @@ keeps the evidence.
 | A-37 | fixed (CI) | dff17a3 | files `0600`; `.deb` CI checks the state directory is `700` |
 | A-40 | fixed (tested) | dff17a3 | entries are scoped to their owner's home |
 | A-41 | mitigated | d06165a | `period_keys` (small step back keeps the period), `a_clock_briefly_far_ahead_keeps_the_history`; DST/time zone untested |
+| A-42 | mitigated | 0880c71 | closed sockets keep their owner's start time; a reused pid leaves the bytes unattributed (`a_reused_pid_is_not_the_old_owner`). Not changed: the microsecond window in cgroup sync between reading a process and moving it, and Windows, which samples only open connections |
 | A-43 | fixed | 3ccfc74 | `panic = "abort"` in release builds |
 | A-44 | fixed (tested) | d06165a | ids at or above 2^48 are reassigned (`ids_and_sizes_are_bounded`) |
 | A-45 | fixed (tested) | dff17a3 | `control_characters_are_removed` |
