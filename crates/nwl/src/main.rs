@@ -620,6 +620,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 None if e["enforcing"] == true => println!("applied   not yet"),
                 None => {}
             }
+            if let Some(m) = e["monitoring_error"].as_str() {
+                println!(
+                    "MONITORING DOWN  {} (rules stay in force; usage and quotas aren't counted)",
+                    clean(m)
+                );
+            }
             for w in e["warnings"].as_array().into_iter().flatten() {
                 println!("warning   {}", clean(w.as_str().unwrap_or("")));
             }

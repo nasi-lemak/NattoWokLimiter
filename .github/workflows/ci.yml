@@ -195,6 +195,19 @@ jobs:
           nwl whoami | grep -q '(admin)'
           nwl status
           test "$(sudo stat -c %a /var/lib/nattowok-limiter)" = 700
+          # Under the hardened unit, eBPF counting and nftables still work.
+          nwl --json status | python3 -c '
+          import json, sys
+          e = json.load(sys.stdin)["enforcement"]
+          assert "eBPF" in e["monitor"], e
+          assert e["enforcing"] and not e["error"] and not e.get("monitoring_error"), e
+          assert not [w for w in e["warnings"] if "unavailable" in w], e
+          '
+          nwl add '{"name":"ci block","match":{"app":"/usr/bin/nonexistent-ci-app"},"action":{"type":"block"}}'
+          sleep 3
+          sudo nft list table inet nattowok | grep -q 'nwl essential'
+          nwl status
+          sudo journalctl -u nwld --no-pager | tail -n 20
           # The packaged nwld serves the web dashboard.
           curl -sf http://127.0.0.1:7657/ | grep -q '<canvas id="nattowok">'
           curl -sf -o /dev/null -w '%{content_type}\n' http://127.0.0.1:7657/nattowok_bg.wasm | grep -q application/wasm

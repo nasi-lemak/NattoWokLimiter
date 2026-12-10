@@ -198,6 +198,8 @@ impl NwlApp {
                         (format!("{demo}Paused: nothing is blocked or limited"), col_accent())
                     } else if !e.enforcing {
                         (format!("{demo}Monitor only"), col_accent())
+                    } else if e.monitoring_error.is_some() {
+                        (format!("{demo}Enforcing · traffic monitoring failed"), col_accent())
                     } else if !e.gaps.is_empty() {
                         let n =
                             e.gaps.iter().map(|g| g.rule).collect::<std::collections::BTreeSet<_>>().len();

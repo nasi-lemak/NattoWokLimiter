@@ -108,6 +108,7 @@ pub struct Engine {
     events: VecDeque<Event>,
     next_event_id: u64,
     pub status: EnforcementStatus,
+    snapshot_failures: u32,
     /// Warnings fixed at startup (degraded backends), shown alongside the
     /// enforcer's per-tick warnings.
     startup_warnings: Vec<String>,
@@ -244,6 +245,7 @@ impl Engine {
             // `after=<last id seen>`), with room for a million events a second.
             next_event_id: (chrono::Utc::now().timestamp().max(1) as u64) * 1_000_000,
             status: EnforcementStatus::default(),
+            snapshot_failures: 0,
             startup_warnings: Vec::new(),
             period_keys: BTreeMap::new(),
             suppress_new_app_events,
@@ -561,7 +563,10 @@ impl Engine {
         }
     }
 
-    pub fn ingest(&mut self, snap: Snapshot, now: DateTime<Local>) {
+    /// Moves schedules and quota periods to `now`. Part of every
+    /// [`ingest`](Self::ingest); called alone when no snapshot could be taken,
+    /// so a broken monitor doesn't freeze schedules or quota resets.
+    pub fn advance_clock(&mut self, now: DateTime<Local>) {
         for p in [Period::Day, Period::Week, Period::Month] {
             let key = next_period_key(self.period_keys.get(period_name(p)).map(String::as_str), p, &now);
             self.period_keys.insert(period_name(p), key);
@@ -569,6 +574,27 @@ impl Engine {
         let day = Day::from_index(now.weekday().num_days_from_monday() as usize);
         self.clock = Some((day, (now.hour() * 60 + now.minute()) as u16));
         self.refresh_effective();
+        if self.quotas_primed {
+            self.refresh_exhausted();
+        }
+    }
+
+    /// A snapshot failed. After a few in a row the status says monitoring is
+    /// down (enforcement carries on).
+    pub fn snapshot_failed(&mut self, error: &str, now: DateTime<Local>) {
+        self.snapshot_failures += 1;
+        self.advance_clock(now);
+        if self.snapshot_failures >= 3 {
+            let message =
+                format!("reading traffic failed {} times in a row: {error}", self.snapshot_failures);
+            self.status.monitoring_error = Some(message.chars().take(500).collect());
+        }
+    }
+
+    pub fn ingest(&mut self, snap: Snapshot, now: DateTime<Local>) {
+        self.snapshot_failures = 0;
+        self.status.monitoring_error = None;
+        self.advance_clock(now);
         let day = self.key_for(Period::Day);
         let elapsed_ms = snap.mono_ms.saturating_sub(self.snapshot.mono_ms).max(1);
         let system_before = (self.accountant.system().total_up, self.accountant.system().total_down);
@@ -1180,6 +1206,26 @@ mod tests {
         e.ingest(snap(3000, 100, 1300), at(13));
         assert!(e.policy().exhausted_quotas.is_empty(), "new day, new quota");
         assert_eq!(e.quota_status()[0].used, 100);
+    }
+
+    #[test]
+    fn schedules_run_while_traffic_cant_be_read() {
+        let mut e = Engine::new(temp_store("snapfail"), 10).unwrap();
+        e.add_rule(rule(
+            r#"{"match":{"app":"steam"},"action":{"type":"block"},"schedule":{"days":["mon"],"from":"09:00","until":"13:00"}}"#,
+        ))
+        .unwrap();
+        e.ingest(snap(0, 0, 0), at(12));
+        assert_eq!(e.policy().rules.enabled().count(), 1);
+        let later = Local.with_ymd_and_hms(2026, 10, 12, 14, 0, 0).unwrap();
+        e.snapshot_failed("netlink went away", later);
+        assert_eq!(e.policy().rules.enabled().count(), 0, "the window closed without a snapshot");
+        assert_eq!(e.status.monitoring_error, None, "one failure isn't news");
+        e.snapshot_failed("netlink went away", later);
+        e.snapshot_failed("netlink went away", later);
+        assert!(e.status.monitoring_error.as_deref().unwrap().contains("3 times"));
+        e.ingest(snap(1000, 0, 0), later);
+        assert_eq!(e.status.monitoring_error, None);
     }
 
     #[test]

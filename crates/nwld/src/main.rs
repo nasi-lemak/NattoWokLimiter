@@ -5,6 +5,8 @@ mod auth;
 mod engine;
 mod geo;
 mod identity;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod logfile;
 mod resolver;
 mod store;
 #[cfg(windows)]
@@ -148,7 +150,12 @@ fn run_engine(
                     last_save = Instant::now();
                 }
             }
-            Err(e) => tracing::warn!("snapshot failed: {e}"),
+            Err(e) => {
+                tracing::warn!("snapshot failed: {e}");
+                // Schedules and quota periods still move on.
+                lock().snapshot_failed(&e.to_string(), chrono::Local::now());
+                apply(&mut enforcer, &mut monitor);
+            }
         }
         let deadline = started + interval;
         loop {
@@ -272,7 +279,7 @@ fn main() -> anyhow::Result<()> {
             // No console under the service manager: log to a file.
             let dir = state_dir(&args);
             std::fs::create_dir_all(&dir)?;
-            let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("nwld.log"))?;
+            let log = logfile::RotatingLog::open(dir.join("nwld.log"))?;
             tracing_subscriber::fmt()
                 .with_env_filter(filter())
                 .with_ansi(false)

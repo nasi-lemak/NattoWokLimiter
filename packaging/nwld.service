@@ -22,5 +22,27 @@ ProtectHome=read-only
 ProtectSystem=full
 PrivateTmp=true
 
+# What nwld needs, and nothing else: nftables, socket diagnostics and
+# closing sockets (NET_ADMIN); the DNS watcher's packet socket (NET_RAW);
+# loading eBPF counters (BPF, PERFMON; SYS_ADMIN on kernels before 5.8,
+# also for cgroup moves); naming and hashing other users' programs
+# (SYS_PTRACE for /proc/<pid>/exe, DAC_READ_SEARCH); locking eBPF maps
+# on older kernels (IPC_LOCK, SYS_RESOURCE); DAC_OVERRIDE for cgroup files.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_IPC_LOCK CAP_SYS_RESOURCE
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+# Not ProtectControlGroups or ProtectKernelTunables: nwld writes to
+# /sys/fs/cgroup to place apps.
+
 [Install]
 WantedBy=multi-user.target

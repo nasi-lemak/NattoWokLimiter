@@ -176,6 +176,11 @@ pub struct EnforcementStatus {
     /// `policy_version` while a change is being applied or failing.
     #[serde(default)]
     pub applied_version: String,
+    /// Set while traffic can't be read (several snapshots in a row failed):
+    /// rules stay installed and schedules keep running, but usage, quotas,
+    /// new-app detection and the connection list are not being updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitoring_error: Option<String>,
 }
 
 /// A rule, or part of it, that isn't enforced.
