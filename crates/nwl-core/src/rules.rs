@@ -50,6 +50,10 @@ pub struct Rule {
     /// When set, the rule only applies on matching networks (e.g. metered).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::network::NetworkCondition>,
+    /// A temporary rule: when it stops applying and is removed (unix
+    /// seconds, UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -530,7 +534,15 @@ impl Rule {
         if let Some(n) = &self.network {
             parts.push(n.to_string());
         }
+        if let Some(t) = self.expires_at.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) {
+            parts.push(format!("until {}", t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")));
+        }
         parts.join(" · ")
+    }
+
+    /// Whether a temporary rule has run out at `now` (unix seconds).
+    pub fn expired(&self, now: i64) -> bool {
+        self.expires_at.is_some_and(|t| t <= now)
     }
 }
 

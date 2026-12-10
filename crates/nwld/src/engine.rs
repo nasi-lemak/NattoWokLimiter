@@ -411,6 +411,10 @@ impl Engine {
             Some((day, minute)) => self.rules.effective_at(day, minute, &self.network),
             None => self.rules.clone(),
         };
+        let now = chrono::Utc::now().timestamp();
+        for rule in &mut self.effective.rules {
+            rule.enabled &= !rule.expired(now);
+        }
         // Apps waiting for an answer are blocked, before any other rule.
         // Domain rules apply to the addresses their domains resolve to now.
         // This runs every tick; scanning the DNS cache again is only needed
@@ -437,6 +441,7 @@ impl Engine {
             action: Action::Block { direction: Direction::Both },
             schedule: None,
             network: None,
+            expires_at: None,
         });
         self.effective.rules.splice(0..0, waiting);
     }
@@ -604,6 +609,7 @@ impl Engine {
         }
         let day = Day::from_index(now.weekday().num_days_from_monday() as usize);
         self.clock = Some((day, (now.hour() * 60 + now.minute()) as u16));
+        self.remove_expired(now.timestamp());
         self.refresh_effective();
         if self.quotas_primed {
             self.refresh_exhausted();
@@ -1083,6 +1089,19 @@ impl Engine {
         self.rules_changed();
         self.push_event(EventKind::RuleRemoved { rule: id, name: rule.name.clone() });
         Ok(rule)
+    }
+
+    /// Removes temporary rules whose time is up.
+    fn remove_expired(&mut self, now: i64) {
+        let expired: Vec<Rule> = self.rules.rules.iter().filter(|r| r.expired(now)).cloned().collect();
+        if expired.is_empty() {
+            return;
+        }
+        self.rules.rules.retain(|r| !r.expired(now));
+        self.rules_changed();
+        for rule in expired {
+            self.push_event(EventKind::RuleExpired { rule: rule.id, name: rule.name });
+        }
     }
 
     /// Moves a rule to `index` in evaluation order.
@@ -1586,6 +1605,33 @@ mod tests {
         assert!(app.blocked);
         e.remove_rule(id).unwrap();
         assert!(!e.apps()[0].blocked);
+    }
+
+    #[test]
+    fn temporary_rules_expire() {
+        let mut e = Engine::new(temp_store("expire"), 10).unwrap();
+        let now = chrono::Local::now();
+        let temp = |name: &str, at: i64| {
+            rule(&format!(r#"{{"name":"{name}","action":{{"type":"block"}},"expires_at":{at}}}"#))
+        };
+        let brief = e.add_rule(temp("brief", now.timestamp() + 60)).unwrap();
+        let gone = e.add_rule(temp("gone", now.timestamp() - 1)).unwrap();
+        e.advance_clock(now);
+        assert!(e.effective.get(brief).is_some_and(|r| r.enabled), "applies until it runs out");
+        assert!(e.rules.get(gone).is_none(), "already over: removed");
+        assert!(e.rules.get(brief).unwrap().scope_summary().contains("until "));
+
+        e.advance_clock(now + chrono::Duration::minutes(2));
+        assert!(e.rules.get(brief).is_none());
+        let expired: Vec<RuleId> = e
+            .events_since(0)
+            .into_iter()
+            .filter_map(|ev| match ev.kind {
+                EventKind::RuleExpired { rule, .. } => Some(rule),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(expired, [gone, brief]);
     }
 
     #[test]

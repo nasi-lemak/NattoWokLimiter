@@ -13,6 +13,8 @@ pub const LIMIT_PRESETS: [u64; 3] = [256_000, 1_000_000, 5_000_000];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuickAction {
     Block,
+    /// Block for this many seconds (a temporary rule).
+    BlockFor(u64),
     Unblock,
     /// Limit download and upload to this many bytes/s.
     Limit(u64),
@@ -69,6 +71,21 @@ pub fn request(target: &Target, action: &QuickAction) -> Option<Request> {
             ),
             done: format!("Blocked {name}"),
         },
+        QuickAction::BlockFor(_) if target.block_rule.is_some() => return None,
+        QuickAction::BlockFor(secs) => {
+            let until = chrono::Utc::now().timestamp() + *secs as i64;
+            Request {
+                method: "POST",
+                path: "/api/rules?index=0".into(),
+                body: Some(json!({
+                    "name": format!("Block {name} for {}", span(*secs)),
+                    "match": {"app": glob_escape(&target.app.0)},
+                    "action": {"type": "block"},
+                    "expires_at": until,
+                })),
+                done: format!("Blocked {name} for {}", span(*secs)),
+            }
+        }
         QuickAction::Unblock => Request {
             method: "DELETE",
             path: format!("/api/rules/{}", target.block_rule?),
@@ -111,6 +128,16 @@ pub fn request(target: &Target, action: &QuickAction) -> Option<Request> {
     })
 }
 
+/// `15 minutes`, `1 hour`, `2 hours`.
+pub fn span(secs: u64) -> String {
+    let (n, unit) = if secs >= 3600 && secs.is_multiple_of(3600) {
+        (secs / 3600, "hour")
+    } else {
+        (secs.div_ceil(60), "minute")
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,6 +157,12 @@ mod tests {
         assert_eq!((r.method, r.path.as_str()), ("POST", "/api/rules?index=0"));
         assert_eq!(r.body.unwrap()["match"]["app"], "/usr/bin/rclone");
         assert_eq!(request(&target(Some(4), None), &QuickAction::Block), None, "already blocked");
+        let r = request(&target(None, None), &QuickAction::BlockFor(3600)).unwrap();
+        let body = r.body.unwrap();
+        assert_eq!(body["name"], "Block rclone for 1 hour");
+        let until = body["expires_at"].as_i64().unwrap();
+        assert!((until - chrono::Utc::now().timestamp() - 3600).abs() < 5);
+        assert_eq!(span(900), "15 minutes");
         assert_eq!(request(&target(Some(4), None), &QuickAction::Unblock).unwrap().path, "/api/rules/4");
         assert_eq!(request(&target(None, None), &QuickAction::Unblock), None);
 

@@ -67,6 +67,38 @@ struct When {
     /// Only on the network with this name (Wi-Fi: its SSID); repeat for several.
     #[arg(long = "network", value_name = "NAME")]
     networks: Vec<String>,
+    /// A temporary rule, removed after this long: `30m`, `2h`, `1h30m`, `3d`.
+    #[arg(long = "for", value_name = "DURATION", value_parser = parse_duration)]
+    lasting: Option<u64>,
+}
+
+/// `90s`, `30m`, `2h`, `1h30m`, `3d` as seconds (at least a minute, at most a year).
+fn parse_duration(text: &str) -> Result<u64, String> {
+    let bad = || format!("'{text}' isn't a duration like 30m, 2h, 1h30m or 3d");
+    let (mut total, mut number) = (0u64, String::new());
+    for c in text.trim().chars() {
+        if c.is_ascii_digit() {
+            number.push(c);
+            continue;
+        }
+        let unit = match c.to_ascii_lowercase() {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86_400,
+            _ => return Err(bad()),
+        };
+        let n: u64 = number.parse().map_err(|_| bad())?;
+        total = total.saturating_add(n.saturating_mul(unit));
+        number.clear();
+    }
+    if !number.is_empty() || total == 0 {
+        return Err(bad());
+    }
+    if !(60..=366 * 86_400).contains(&total) {
+        return Err(format!("'{text}': a temporary rule lasts from a minute to a year"));
+    }
+    Ok(total)
 }
 
 impl When {
@@ -517,6 +549,10 @@ fn with_schedule(mut rule: Value, when: &When) -> anyhow::Result<Value> {
     let network = when.network();
     if !network.is_null() {
         rule["network"] = network;
+    }
+    if let Some(secs) = when.lasting {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+        rule["expires_at"] = json!(now + secs);
     }
     Ok(rule)
 }
@@ -1203,6 +1239,17 @@ fn encode(s: &str) -> String {
 #[cfg(test)]
 mod clean_tests {
     use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("30m"), Ok(1800));
+        assert_eq!(parse_duration("1h30m"), Ok(5400));
+        assert_eq!(parse_duration("3d"), Ok(259_200));
+        assert_eq!(parse_duration("90s"), Ok(90));
+        for bad in ["", "10", "5x", "30s", "h", "400d"] {
+            assert!(parse_duration(bad).is_err(), "{bad}");
+        }
+    }
 
     /// Every command parses and its arguments can be read; catches clashes
     /// such as a subcommand argument named like a global flag (which made

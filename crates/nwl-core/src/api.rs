@@ -101,6 +101,11 @@ pub enum EventKind {
         rule: RuleId,
         name: String,
     },
+    /// A temporary rule ran out and was removed.
+    RuleExpired {
+        rule: RuleId,
+        name: String,
+    },
     EnforcementError {
         message: String,
     },

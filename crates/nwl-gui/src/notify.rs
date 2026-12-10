@@ -93,6 +93,8 @@ impl Settings {
                 EventKind::Imported { .. } => false,
                 EventKind::AskNewApp { .. } => self.new_app,
                 EventKind::ProgramChanged { .. } => self.program_changed,
+                // Happens on its own, later: worth saying.
+                EventKind::RuleExpired { .. } => true,
                 // The user made these changes themselves.
                 EventKind::RuleAdded { .. }
                 | EventKind::RuleChanged { .. }
@@ -166,6 +168,10 @@ pub fn text(kind: &EventKind) -> Option<(String, String)> {
             };
             (title, body)
         }
+        EventKind::RuleExpired { rule, name } => (
+            "Temporary rule ended".to_string(),
+            format!("{} no longer applies and was removed.", rule_label(*rule, name)),
+        ),
         EventKind::RuleAdded { .. }
         | EventKind::RuleChanged { .. }
         | EventKind::RuleRemoved { .. }

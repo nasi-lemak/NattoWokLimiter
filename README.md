@@ -154,6 +154,7 @@ nwl limit APP [--down RATE] [--up RATE]          [WHEN]
 nwl quota APP SIZE [--per day|week|month] [--direction in|out|both] [WHEN]
       WHEN: --days mon,tue,…|weekdays|weekends  --from HH:MM --until HH:MM
             --metered | --unmetered  --network NAME
+            --for 30m|2h|1h30m|3d   temporary: removed when the time is up
 nwl add '<rule json>'            any rule, see below
 nwl rm ID | enable ID | disable ID
 nwl pause | resume               stop / restart all blocking and limiting

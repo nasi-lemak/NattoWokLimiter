@@ -124,16 +124,27 @@ impl NwlApp {
                             } else {
                                 egui::Button::new("Block")
                             };
-                            if ui
-                                .add(block)
-                                .on_hover_text(if a.block_rule.is_some() {
-                                    "Click to unblock"
-                                } else {
-                                    "Block all traffic of this app"
-                                })
-                                .clicked()
-                            {
+                            let block = ui.add(block).on_hover_text(if a.block_rule.is_some() {
+                                "Click to unblock"
+                            } else {
+                                "Block all traffic of this app (right-click: for a while)"
+                            });
+                            if block.clicked() {
                                 clicked = Some((i, "block"));
+                            }
+                            if a.block_rule.is_none() {
+                                block.context_menu(|ui| {
+                                    for (label, what) in [
+                                        ("Block for 15 minutes", "block-900"),
+                                        ("Block for 1 hour", "block-3600"),
+                                        ("Block for 8 hours", "block-28800"),
+                                    ] {
+                                        if ui.button(label).clicked() {
+                                            clicked = Some((i, what));
+                                            ui.close();
+                                        }
+                                    }
+                                });
                             }
                         });
                         if row.response().clicked() && clicked.is_none() {
@@ -147,6 +158,11 @@ impl NwlApp {
         if let Some((i, what)) = clicked {
             let a = &apps[i];
             match what {
+                timed if timed.starts_with("block-") => {
+                    if let Ok(secs) = timed["block-".len()..].parse() {
+                        self.quick_action(&a.into(), &crate::actions::QuickAction::BlockFor(secs));
+                    }
+                }
                 "block" => {
                     use crate::actions::QuickAction;
                     let action =
