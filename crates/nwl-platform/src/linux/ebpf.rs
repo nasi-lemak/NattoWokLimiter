@@ -742,9 +742,12 @@ mod tests {
     #[test]
     fn stale_legacy_programs_are_detached() {
         let _guard = test_lock();
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return crate::linux::skip_unless_required("root");
+        }
         let Some(mount) = cgroup2_mount() else { return crate::linux::skip_unless_required("cgroup2") };
         let cgroup = open_dir(Path::new(&mount)).unwrap();
-        let before = attached(&mount, BPF_CGROUP_INET_EGRESS);
         let map_fd = {
             let mut m =
                 Attr::new().u32(0, BPF_MAP_TYPE_LRU_HASH).u32(4, 8).u32(8, VALUE_SIZE as u32).u32(12, 16);
@@ -753,6 +756,7 @@ mod tests {
                 Err(e) => return crate::linux::skip_unless_required(&format!("eBPF: {e}")),
             }
         };
+        let before = attached(&mount, BPF_CGROUP_INET_EGRESS);
         let insns = counter_program(map_fd.as_raw_fd(), OFF_TX, false);
         let prog =
             load_program(&insns, BPF_PROG_TYPE_CGROUP_SKB, "nwl_count_out", BPF_CGROUP_INET_EGRESS).unwrap();
