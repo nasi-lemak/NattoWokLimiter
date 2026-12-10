@@ -216,8 +216,9 @@ pub struct Matcher {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
     /// Remote domains (`example.com` includes its subdomains; `*` globs).
-    /// They stand for the addresses DNS answers gave for them, added to
-    /// `remote`; see [`RuleSet::resolve_domains`].
+    /// They stand for the addresses DNS answers gave for them; with
+    /// `remote` too, both must hold (an answer inside those networks). See
+    /// [`RuleSet::resolve_domains`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<crate::dns::DomainPattern>,
 }
@@ -632,15 +633,19 @@ impl RuleSet {
         set
     }
 
-    /// Turns domain conditions into addresses: each rule's `domains` add the
-    /// addresses `resolve` currently knows for them to its `remote`. A
-    /// domain rule with no address yet is disabled, since an empty `remote`
-    /// would cover every address.
+    /// Turns domain conditions into addresses: each rule's `remote` becomes
+    /// the addresses `resolve` currently knows for its `domains`, keeping
+    /// only those inside the rule's own `remote` networks when it lists any
+    /// (both conditions hold, like every other pair of conditions). A
+    /// domain rule with no such address yet is disabled, since an empty
+    /// `remote` would cover every address.
     pub fn resolve_domains(&mut self, resolve: impl Fn(&[crate::dns::DomainPattern]) -> Vec<IpAddr>) {
         for rule in self.rules.iter_mut().filter(|r| !r.matcher.domains.is_empty()) {
+            let networks = std::mem::take(&mut rule.matcher.remote);
             for ip in resolve(&rule.matcher.domains) {
                 let ip = normalize_ip(ip);
-                if !rule.matcher.remote.iter().any(|n| n.contains(&ip)) {
+                let inside = networks.is_empty() || networks.iter().any(|n| n.contains(&ip));
+                if inside && !rule.matcher.remote.iter().any(|n| n.contains(&ip)) {
                     rule.matcher.remote.push(IpNet::from(ip));
                 }
             }
@@ -983,8 +988,17 @@ mod tests {
         assert_eq!(set.rules[0].matcher.remote.len(), 2);
         assert!(set.rules[0].matcher.matches(&ctx));
         assert!(!set.rules[1].enabled, "disabled until its domain resolves");
+        // Domain and networks: an answer for the domain inside the networks.
         let cdn: Vec<String> = set.rules[2].matcher.remote.iter().map(|n| n.to_string()).collect();
-        assert_eq!(cdn, ["10.0.0.0/8", "192.0.2.9/32"], "addresses inside `remote` aren't repeated");
+        assert_eq!(cdn, ["10.1.2.3/32"], "both conditions hold");
+        let elsewhere = conn("10.9.9.9:443", 5000);
+        assert!(!set.rules[2].matcher.matches(&MatchCtx { conn: &elsewhere, process: None }));
+        let mut outside = RuleSet::new(vec![rule(
+            r#"{"match":{"domains":["cdn.example"],"remote":["172.16.0.0/12"]},"action":{"type":"allow"}}"#,
+        )])
+        .unwrap();
+        outside.resolve_domains(|_: &[DomainPattern]| vec!["10.1.2.3".parse().unwrap()]);
+        assert!(!outside.rules[0].enabled, "no answer inside the networks: matches nothing");
         assert!(RuleSet::default()
             .add(rule(r#"{"match":{"domains":["bad domain"]},"action":{"type":"block"}}"#))
             .is_err());

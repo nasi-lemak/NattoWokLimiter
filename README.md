@@ -230,7 +230,8 @@ its subdomains, `*` makes a glob. A domain stands for the addresses DNS answers 
 nwld watches DNS responses (a kernel filter passes only UDP from port 53, so nothing else is read),
 and on every platform it looks up exact domains named in rules once a minute. Connections show the
 domain the app looked up. Encrypted DNS (DNS over HTTPS, used by some browsers) can't be seen, so
-those lookups stay unnamed; a domain rule with no known address yet applies to nothing.
+those lookups stay unnamed; a domain rule with no known address yet applies to nothing. A rule
+with both `domains` and `remote` needs both: an address the domain resolved to, inside those networks.
 
 **Countries and network owners** come from MaxMind-format databases: GeoLite2 (free account at
 maxmind.com, `geoipupdate` keeps it current) or DB-IP Lite (no account, CC BY 4.0, from db-ip.com),
