@@ -128,6 +128,9 @@ pub struct Engine {
     /// enforcer's per-tick warnings.
     startup_warnings: Vec<String>,
     period_keys: BTreeMap<&'static str, String>,
+    /// The clock (UTC) at the last [`advance_clock`](Self::advance_clock),
+    /// to tell a clock correction from a time-zone change.
+    clock_utc: Option<i64>,
     /// On the very first run every app is "new"; don't flood the event log.
     suppress_new_app_events: bool,
     dirty: bool,
@@ -164,24 +167,27 @@ pub fn period_key(period: Period, now: &DateTime<Local>) -> String {
     }
 }
 
-/// The period key for `now`, given the current one. When the clock steps
-/// back a little (an NTP correction around midnight) the period doesn't
-/// start over, which would hand out a fresh quota; a large step back (the
-/// clock had been far ahead) is believed.
-fn next_period_key(current: Option<&str>, period: Period, now: &DateTime<Local>) -> String {
+/// The period key for `now`, given the current one. A period never goes
+/// back, which would hand out a fresh quota: not when the clock steps back
+/// a little (an NTP correction around midnight), nor when the local date
+/// moves back because the time zone changed (travelling west). Only a
+/// large step back of the clock itself (`clock_was_ahead`: it had been far
+/// ahead) is believed.
+fn next_period_key(
+    current: Option<&str>,
+    period: Period,
+    now: &DateTime<Local>,
+    clock_was_ahead: bool,
+) -> String {
     let key = period_key(period, now);
     match current {
-        Some(current) if current > key.as_str() => {
-            let soon = *now + chrono::Duration::hours(2);
-            if current <= period_key(period, &soon).as_str() {
-                current.to_string()
-            } else {
-                key
-            }
-        }
+        Some(current) if current > key.as_str() && !clock_was_ahead => current.to_string(),
         _ => key,
     }
 }
+
+/// How far the clock has to step back to count as having been wrong.
+const CLOCK_STEP_BACK_SECS: i64 = 2 * 3600;
 
 fn period_name(p: Period) -> &'static str {
     match p {
@@ -272,6 +278,7 @@ impl Engine {
             snapshot_failures: 0,
             startup_warnings: Vec::new(),
             period_keys: BTreeMap::new(),
+            clock_utc: None,
             suppress_new_app_events,
             dirty: false,
         };
@@ -609,8 +616,11 @@ impl Engine {
     /// [`ingest`](Self::ingest); called alone when no snapshot could be taken,
     /// so a broken monitor doesn't freeze schedules or quota resets.
     pub fn advance_clock(&mut self, now: DateTime<Local>) {
+        let clock_was_ahead = self.clock_utc.is_some_and(|t| now.timestamp() < t - CLOCK_STEP_BACK_SECS);
+        self.clock_utc = Some(now.timestamp());
         for p in [Period::Day, Period::Week, Period::Month] {
-            let key = next_period_key(self.period_keys.get(period_name(p)).map(String::as_str), p, &now);
+            let current = self.period_keys.get(period_name(p)).map(String::as_str);
+            let key = next_period_key(current, p, &now, clock_was_ahead);
             self.period_keys.insert(period_name(p), key);
         }
         let day = Day::from_index(now.weekday().num_days_from_monday() as usize);
@@ -2323,10 +2333,27 @@ mod tests {
         assert_eq!(period_key(Period::Day, &t), "2026-10-12");
         assert_eq!(period_key(Period::Week, &t), "2026-W42");
         assert_eq!(period_key(Period::Month, &t), "2026-10");
-        let next = |current: &str, t: DateTime<Local>| next_period_key(Some(current), Period::Day, &t);
+        let next = |current: &str, t: DateTime<Local>, was_ahead| {
+            next_period_key(Some(current), Period::Day, &t, was_ahead)
+        };
         let late = Local.with_ymd_and_hms(2026, 10, 11, 23, 59, 0).unwrap();
-        assert_eq!(next("2026-10-12", late), "2026-10-12", "a small step back keeps the day");
-        assert_eq!(next("2027-03-01", t), "2026-10-12", "a clock far ahead was wrong");
-        assert_eq!(next("2026-10-11", t), "2026-10-12");
+        assert_eq!(next("2026-10-12", late, false), "2026-10-12", "a small step back keeps the day");
+        assert_eq!(
+            next("2026-10-12", late - chrono::Duration::hours(9), false),
+            "2026-10-12",
+            "a time zone to the west keeps it too"
+        );
+        assert_eq!(next("2027-03-01", t, true), "2026-10-12", "a clock far ahead was wrong");
+        assert_eq!(next("2026-10-11", t, false), "2026-10-12");
+
+        // Through the engine: the clock (UTC) decides, not the local date.
+        let mut e = Engine::new(temp_store("tz"), 10).unwrap();
+        let early = Local.with_ymd_and_hms(2026, 10, 12, 0, 30, 0).unwrap();
+        e.advance_clock(early);
+        assert_eq!(e.key_for(Period::Day), "2026-10-12");
+        e.advance_clock(early - chrono::Duration::hours(1));
+        assert_eq!(e.key_for(Period::Day), "2026-10-12", "an NTP step back");
+        e.advance_clock(early - chrono::Duration::days(30));
+        assert_eq!(e.key_for(Period::Day), "2026-09-12", "the clock had been a month ahead");
     }
 }
