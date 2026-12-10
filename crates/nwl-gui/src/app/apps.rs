@@ -196,6 +196,13 @@ impl NwlApp {
                 if ui.small_button("×").on_hover_text("Close").clicked() {
                     self.expanded = None;
                 }
+                if ui
+                    .small_button("Test a connection…")
+                    .on_hover_text("See which rule decides for this app")
+                    .clicked()
+                {
+                    self.tester = Some(check::Tester::for_app(&app.0));
+                }
             });
             // Its program's fingerprint: changes when it is updated or replaced.
             if let Some(sha) = view.as_ref().and_then(|v| v.sha256.clone()) {

@@ -28,6 +28,7 @@ use std::time::Duration;
 use web_time::Instant;
 
 mod apps;
+mod check;
 mod connections;
 mod dialogs;
 mod history;
@@ -68,6 +69,8 @@ pub struct NwlApp {
     applied_theme: &'static str,
     import: Option<ImportDialog>,
     show_presets: bool,
+    tester: Option<check::Tester>,
+    show_capabilities: bool,
     /// Image URIs of app icons registered with egui.
     icon_uris: std::collections::HashMap<AppId, String>,
     history_range: Range,
@@ -123,6 +126,8 @@ impl NwlApp {
             icon_uris: Default::default(),
             import: None,
             show_presets: false,
+            tester: None,
+            show_capabilities: false,
             history_range: Range::Day,
             history_app: None,
             tray: {
@@ -171,6 +176,7 @@ impl NwlApp {
     fn header(&mut self, ui: &mut Ui) {
         let d = lock(&self.data);
         let mut toggle_pause: Option<bool> = None;
+        let mut open_capabilities = false;
         let mut set_metered: Option<(Option<bool>, String)> = None;
         let mut new_theme: Option<String> = None;
         ui.horizontal(|ui| {
@@ -213,7 +219,12 @@ impl NwlApp {
                 }
                 (None, true) => ("Connecting…".to_string(), col_accent()),
             };
-            crate::theme::pill(ui, text, color, true);
+            let pill = crate::theme::pill(ui, text, color, true)
+                .interact(egui::Sense::click())
+                .on_hover_text("What blocking, limiting and monitoring can do on this computer");
+            if pill.clicked() && d.connected {
+                open_capabilities = true;
+            }
             if let Some(s) = d.status.as_ref().filter(|s| d.connected && s.enforcement.enforcing) {
                 let paused = s.enforcement.paused;
                 let (label, hint) = if paused {
@@ -250,6 +261,11 @@ impl NwlApp {
             });
         });
         drop(d);
+        if open_capabilities {
+            self.show_capabilities = true;
+            lock(&self.data).capabilities = None;
+            let _ = self.poller.send(Request::Capabilities);
+        }
         if let Some(paused) = toggle_pause {
             self.set_paused(paused);
         }
@@ -692,6 +708,8 @@ impl eframe::App for NwlApp {
         self.about_window(&ctx);
         self.import_window(&ctx);
         self.presets_window(&ctx);
+        self.tester_window(&ctx);
+        self.capabilities_window(&ctx);
         self.prompt_window(&ctx);
 
         let (toast, undo) = {

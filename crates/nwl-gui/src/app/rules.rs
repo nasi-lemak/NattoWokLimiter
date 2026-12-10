@@ -286,6 +286,9 @@ impl NwlApp {
                 {
                     self.form = RuleForm { open: !self.form.open, ..RuleForm::default() };
                 }
+                if ui.button("Test…").on_hover_text("See which rule decides for a connection").clicked() {
+                    self.tester = Some(check::Tester::default());
+                }
                 if ui.button("Presets…").on_hover_text("Ready-made rule sets").clicked() {
                     self.show_presets = !self.show_presets;
                 }

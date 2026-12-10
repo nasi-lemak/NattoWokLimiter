@@ -831,9 +831,11 @@ impl Engine {
                         format!("limits: download {}, upload {}", rate(download), rate(upload))
                     }
                     Action::Allow if decides => "decides: allows".into(),
-                    Action::Block { direction } if decides => {
-                        format!("decides: blocks ({direction:?})").to_lowercase()
-                    }
+                    Action::Block { direction } if decides => match direction {
+                        Direction::Both => "decides: blocks".into(),
+                        Direction::In => "decides: blocks incoming traffic".into(),
+                        Direction::Out => "decides: blocks outgoing traffic".into(),
+                    },
                     _ => match decision.access_rule {
                         Some(first) => format!("would apply, but rule {first} decides first"),
                         None => "would apply".into(),
@@ -845,6 +847,12 @@ impl Engine {
             rules.push(RuleTrace { rule: rule.id, name: rule.name.clone(), applies, outcome, not_enforced });
         }
 
+        if req.port.is_none() && self.effective.rules.iter().any(|r| !r.matcher.remote_ports.is_empty()) {
+            notes.push("no port was given, so rules for particular ports don't apply".into());
+        }
+        if self.status.enforcer.starts_with("simulated") {
+            notes.push("demo mode: the rules are evaluated, but nothing is really blocked".into());
+        }
         if self.status.paused {
             notes.push("rules are paused: right now nothing is blocked or limited".into());
         } else if !self.status.enforcing {

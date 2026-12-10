@@ -58,6 +58,10 @@ pub struct Data {
     /// A file dropped on the window: its name and text (read asynchronously
     /// in the browser).
     pub dropped_file: Option<(String, Result<String, String>)>,
+    /// The answer to the last "Test a connection".
+    pub simulation: Option<Result<nwl_core::api::SimulateResult, String>>,
+    /// What the backends can do (fetched when the window opens).
+    pub capabilities: Option<Result<nwl_core::api::Capabilities, String>>,
     last_mono: u64,
     last_event: u64,
     primed: bool,
@@ -94,6 +98,10 @@ pub enum Request {
     History(Option<(Range, Option<AppId>)>),
     /// Run an API call, then refresh.
     Call(Call),
+    /// Try a connection against the rules.
+    Simulate(nwl_core::api::SimulateRequest),
+    /// Fetch the capability matrix.
+    Capabilities,
 }
 
 /// An API call made for the user, with what to say when it worked.
@@ -179,6 +187,17 @@ async fn handle(client: &Client, data: &Shared, request: Request, timers: &mut T
             timers.history_due = Instant::now();
         }
         Request::Call(call) => run_call(client, data, call).await,
+        Request::Simulate(req) => {
+            let body = serde_json::to_value(&req).ok();
+            let result = client.call("POST", "/api/simulate", body).await.and_then(|v| {
+                serde_json::from_value(v).map_err(|e| format!("unexpected answer from the daemon: {e}"))
+            });
+            lock(data).simulation = Some(result);
+        }
+        Request::Capabilities => {
+            let result = client.get("/api/capabilities").await;
+            lock(data).capabilities = Some(result);
+        }
     }
 }
 
