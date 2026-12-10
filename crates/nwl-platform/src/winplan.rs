@@ -278,9 +278,9 @@ fn qos(plan: &mut Plan, rule: &Rule, bits_per_sec: u64, program: Option<&str>, n
     }
     plan.qos.push(QosPolicy {
         rule: rule.id,
-        // Windows keeps QoS policies under registry keys named after them, so
-        // the name is plain ASCII (a rule name could hold a path's `\`).
-        name: format!("rule {} #{n}", rule.id),
+        // QoS policy names may not hold any of `\()/#*[]` (a rule name could
+        // hold a path): letters, digits and spaces only.
+        name: format!("rule {} part {n}", rule.id),
         bits_per_sec,
         program: program.map(String::from),
         remote: m.remote.first().map(|n| n.to_string()),
@@ -413,10 +413,7 @@ mod tests {
         let p = plan(&set, &[], &known);
         assert_eq!(p.firewall.len(), 2);
         assert_eq!(p.firewall[0].name, "rule 1: no steam");
-        assert!(p
-            .qos
-            .iter()
-            .all(|q| q.name.bytes().all(|b| b.is_ascii_alphanumeric() || b" #".contains(&b))));
+        assert!(p.qos.iter().all(|q| q.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ')));
         assert_eq!(p.firewall[0].direction, "Outbound");
         assert_eq!(p.firewall[0].program.as_deref(), Some(r"C:\Program Files (x86)\Steam\steam.exe"));
         assert_eq!((p.firewall[0].protocol, p.firewall[1].protocol), (Some("TCP"), Some("UDP")));
