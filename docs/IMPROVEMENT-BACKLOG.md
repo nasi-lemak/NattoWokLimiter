@@ -379,10 +379,14 @@ pagination, deletion · Status: not started (evaluated; rules and settings stay 
 
 ## 20. Concurrency
 
-**B-20.1 No slow work under the engine lock** · P0 · Evidence: A-10 · Status: partial: policy
-installation runs outside the lock on an owned copy; `/proc` scanning inside the monitor and
-statistics saves still run on the engine thread (saves under the lock) · Verified: unit, manual
-(rule-to-kernel latency, BENCHMARKS.md).
+**B-20.1 No slow work under the engine lock** · P0 · Evidence: A-10 · Status: done: policy
+installation runs outside the lock on an owned copy; the monitor's `/proc` and socket scans run
+before the lock is taken; periodic statistics saves are serialized under the lock and written and
+flushed to disk after it is released (a failed write marks everything for the next save) ·
+Limits: rule changes still save the rules file (small) under the lock, so the API answers only
+once a change is on disk; serializing the history (large) still happens under the lock ·
+Verified: unit (`saves_are_prepared_then_written`), manual (rule-to-kernel latency,
+BENCHMARKS.md; state files written by the demo daemon).
 **B-20.2 Bounded wake-ups, coalesced reapply** · P1 · Evidence: A-10, A-39 · Status: partial:
 re-apply requests coalesced to one queued (unit test: 20 changes → 1 wake-up); close requests
 still unbounded (admins only, each waits ≤ 5 s).

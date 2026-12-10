@@ -144,8 +144,17 @@ fn run_engine(
                 lock().ingest(snap, chrono::Local::now());
                 apply(&mut enforcer, &mut monitor);
                 if last_save.elapsed() > Duration::from_secs(10) {
-                    if let Err(e) = lock().save_periodic() {
+                    // Serialized under the lock, written (and flushed to
+                    // disk) after it is released, so API calls don't wait.
+                    let (store, pending) = {
+                        let mut engine = lock();
+                        (engine.store(), engine.prepare_save(false))
+                    };
+                    let written =
+                        pending.and_then(|files| files.into_iter().try_for_each(|f| store.write(f)));
+                    if let Err(e) = written {
                         tracing::error!("saving state: {e:#}");
+                        lock().save_failed();
                     }
                     last_save = Instant::now();
                 }

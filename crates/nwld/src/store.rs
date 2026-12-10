@@ -15,6 +15,13 @@ pub struct Store {
     written: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
+/// Serialized state waiting to be written (see [`Store::encode`]).
+pub struct Pending {
+    name: String,
+    bytes: Vec<u8>,
+    hash: u64,
+}
+
 fn digest(bytes: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -58,15 +65,33 @@ impl Store {
     /// fallback if the new one turns out unreadable). Small files are
     /// pretty-printed so people can read them; large ones are compact.
     pub fn save<T: Serialize>(&self, name: &str, value: &T) -> anyhow::Result<()> {
+        match self.encode(name, value)? {
+            Some(pending) => self.write(pending),
+            None => Ok(()),
+        }
+    }
+
+    /// The first half of [`save`](Self::save): serializes `value`, or
+    /// `None` when the file already holds exactly that. Cheap enough to run
+    /// under the engine lock; [`write`](Self::write), which waits for the
+    /// disk, isn't.
+    pub fn encode<T: Serialize>(&self, name: &str, value: &T) -> anyhow::Result<Option<Pending>> {
         let mut bytes = serde_json::to_vec(value)?;
         if bytes.len() < 64 * 1024 {
             bytes = serde_json::to_vec_pretty(value)?;
         }
         let hash = digest(&bytes);
-        let mut written = self.written.lock().unwrap_or_else(|p| p.into_inner());
+        let written = self.written.lock().unwrap_or_else(|p| p.into_inner());
         if written.get(name) == Some(&hash) && self.path(name).exists() {
-            return Ok(());
+            return Ok(None);
         }
+        Ok(Some(Pending { name: name.to_string(), bytes, hash }))
+    }
+
+    /// The second half of [`save`](Self::save): writes and flushes the file.
+    pub fn write(&self, pending: Pending) -> anyhow::Result<()> {
+        let Pending { name, bytes, hash } = pending;
+        let name = name.as_str();
         let tmp = self.path(&format!("{name}.tmp"));
         let _ = fs::remove_file(&tmp);
         let mut options = fs::OpenOptions::new();
@@ -83,7 +108,7 @@ impl Store {
         }
         fs::rename(&tmp, &target)?;
         sync_dir(&self.dir);
-        written.insert(name.to_string(), hash);
+        self.written.lock().unwrap_or_else(|p| p.into_inner()).insert(name.to_string(), hash);
         Ok(())
     }
 

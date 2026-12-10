@@ -54,7 +54,7 @@ pub struct Engine {
     /// Bytes per remote address per app, for this session.
     remotes: RemoteTracker,
     spikes: SpikeDetector,
-    store: Store,
+    store: std::sync::Arc<Store>,
     /// Rules as configured.
     pub rules: RuleSet,
     /// What the enforcer gets while paused.
@@ -254,7 +254,7 @@ impl Engine {
             history_saved: None,
             resolved: (None, HashMap::new()),
             known_apps: Arc::new(store.recover(KNOWN_APPS, &mut warnings).unwrap_or_default()),
-            store,
+            store: std::sync::Arc::new(store),
             snapshot: Snapshot::default(),
             conn_rates: HashMap::new(),
             cut: Default::default(),
@@ -1039,28 +1039,51 @@ impl Engine {
         self.save_state(true)
     }
 
-    /// Saves what changed, every few seconds: quota usage and the small
-    /// files each time (unchanged files aren't rewritten), the traffic
-    /// history, which is large, at most every [`HISTORY_SAVE_SECS`].
-    pub fn save_periodic(&mut self) -> anyhow::Result<()> {
-        self.save_state(false)
+    fn save_state(&mut self, everything: bool) -> anyhow::Result<()> {
+        for pending in self.prepare_save(everything)? {
+            if let Err(e) = self.store.write(pending) {
+                self.save_failed();
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
-    fn save_state(&mut self, everything: bool) -> anyhow::Result<()> {
+    /// Serializes the state that changed and counts it as saved: every few
+    /// seconds quota usage and the small files (unchanged files aren't
+    /// rewritten), the traffic history, which is large, at most every
+    /// [`HISTORY_SAVE_SECS`]; with `everything`, all of it. The caller writes it with
+    /// [`store`](Self::store) after releasing the engine lock, so API calls
+    /// don't wait for the disk, and calls [`save_failed`](Self::save_failed)
+    /// if that fails.
+    pub fn prepare_save(&mut self, everything: bool) -> anyhow::Result<Vec<crate::store::Pending>> {
         if !self.dirty {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        self.store.save(QUOTAS, &self.quotas)?;
-        self.store.save(USAGE, &self.usage)?;
-        self.store.save(KNOWN_APPS, &*self.known_apps)?;
-        self.store.save(IDENTITIES, &self.identities)?;
+        let mut out = Vec::new();
+        out.extend(self.store.encode(QUOTAS, &self.quotas)?);
+        out.extend(self.store.encode(USAGE, &self.usage)?);
+        out.extend(self.store.encode(KNOWN_APPS, &*self.known_apps)?);
+        out.extend(self.store.encode(IDENTITIES, &self.identities)?);
         let history_due = self.history_saved.is_none_or(|t| t.elapsed().as_secs() >= HISTORY_SAVE_SECS);
         if everything || history_due {
-            self.store.save(HISTORY, &self.history)?;
+            out.extend(self.store.encode(HISTORY, &self.history)?);
             self.history_saved = Some(std::time::Instant::now());
         }
         self.dirty = false;
-        Ok(())
+        Ok(out)
+    }
+
+    /// A prepared save couldn't be written: try everything again next time.
+    pub fn save_failed(&mut self) {
+        self.dirty = true;
+        self.history_saved = None;
+    }
+
+    /// Where state is saved, for writing a [`prepare_save`](Self::prepare_save)
+    /// outside the engine lock.
+    pub fn store(&self) -> std::sync::Arc<Store> {
+        self.store.clone()
     }
 
     fn save_rules(&self) -> anyhow::Result<()> {
@@ -1694,6 +1717,29 @@ mod tests {
         assert!(app.blocked);
         e.remove_rule(id).unwrap();
         assert!(!e.apps()[0].blocked);
+    }
+
+    #[test]
+    fn saves_are_prepared_then_written() {
+        let mut e = Engine::new(temp_store("prepared"), 10).unwrap();
+        let dir = e.store().dir().to_path_buf();
+        e.dirty = true;
+        let files = e.prepare_save(true).unwrap();
+        assert!(!files.is_empty());
+        assert!(!dir.join(HISTORY).exists(), "nothing written until the caller writes");
+        assert!(e.prepare_save(true).unwrap().is_empty(), "counted as saved");
+        // The write failed (say the disk is full): everything again next time.
+        drop(files);
+        e.save_failed();
+        let files = e.prepare_save(false).unwrap();
+        let names = files.len();
+        assert!(names >= 2, "history is due again after a failure");
+        let store = e.store();
+        files.into_iter().try_for_each(|f| store.write(f)).unwrap();
+        assert!(dir.join(HISTORY).exists() && dir.join(QUOTAS).exists());
+        // Written and unchanged: nothing to do even when asked.
+        e.dirty = true;
+        assert!(e.prepare_save(true).unwrap().is_empty());
     }
 
     #[test]
