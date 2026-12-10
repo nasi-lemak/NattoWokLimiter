@@ -323,7 +323,7 @@ mod backend {
 
     impl ksni::Tray for Item {
         fn id(&self) -> String {
-            "nattowok".into()
+            "nattowok-limiter".into()
         }
         fn title(&self) -> String {
             "NattoWok Limiter".into()

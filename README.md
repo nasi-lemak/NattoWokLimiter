@@ -30,7 +30,7 @@ $ nwl quota spotify 2GB --per month
 
 There are three front ends over the same daemon:
 
-* **`nattowok`**, the native desktop app (Rust, egui): live traffic graph, per-app sparklines,
+* **`nattowok-limiter`**, the native desktop app (Rust, egui): live traffic graph, per-app sparklines,
   one-click block and limit, a connection inspector with host names and RTT, a rules editor with
   schedules and network conditions (e.g. only on a phone hotspot), traffic history graphs from the
   last hour to the last 90 days with CSV export, data usage per day and an event log. It can start
@@ -99,7 +99,7 @@ cargo build --release
 
 # Try it without touching your system: simulated apps that obey your rules.
 ./target/release/nwld --demo
-./target/release/nattowok        # desktop app, or open http://127.0.0.1:7657
+./target/release/nattowok-limiter  # desktop app, or open http://127.0.0.1:7657
 
 # Real system (Linux): monitor + enforce
 sudo ./target/release/nwld
@@ -120,19 +120,19 @@ on install), the application-menu entry and icons. CI builds them on every push 
 cargo install cargo-deb cargo-generate-rpm
 rustup target add wasm32-unknown-unknown && cargo xtask web   # the web dashboard
 cargo build --release
-cargo deb -p nwld --no-build            # target/debian/nattowok_*.deb
-cargo generate-rpm -p crates/nwld       # target/generate-rpm/nattowok-*.rpm
+cargo deb -p nwld --no-build            # target/debian/nattowok-limiter_*.deb
+cargo generate-rpm -p crates/nwld       # target/generate-rpm/nattowok-limiter-*.rpm
 
-sudo apt install ./target/debian/nattowok_*.deb           # Debian, Ubuntu, Mint, ...
-sudo dnf install ./target/generate-rpm/nattowok-*.rpm     # Fedora, openSUSE, ...
+sudo apt install ./target/debian/nattowok-limiter_*.deb           # Debian, Ubuntu, Mint, ...
+sudo dnf install ./target/generate-rpm/nattowok-limiter-*.rpm     # Fedora, openSUSE, ...
 ```
 
 Then start **NattoWok Limiter** from the application menu. Its icon sits in the tray, and closing the
 window keeps it there. Without packages, copy the three binaries to `/usr/bin` and install
-[`packaging/nwld.service`](packaging/nwld.service) and [`packaging/nattowok.desktop`](packaging/nattowok.desktop).
+[`packaging/nwld.service`](packaging/nwld.service) and [`packaging/nattowok-limiter.desktop`](packaging/nattowok-limiter.desktop).
 ### Install on Windows
 
-Run `nattowok-setup-x86_64.exe` (from a release, or the `windows-x86_64` CI artifact). It installs the
+Run `nattowok-limiter-setup-x86_64.exe` (from a release, or the `windows-x86_64` CI artifact). It installs the
 service (started now and with Windows), the CLI and the desktop app with Start menu entries, and
 removes all of it on uninstall. Without the installer, `nwld.exe --install-service` (as
 Administrator) registers the service; `--uninstall-service` removes it. Logs are in
@@ -174,8 +174,8 @@ Use `--json` for machine-readable output. `APP` is an executable name (`firefox`
 
 ## Rules
 
-Rules live in `rules.json` in the state directory (`/var/lib/nattowok` as root,
-`~/.local/state/nattowok` otherwise, `%ProgramData%\NattoWokLimiter` on Windows). They are normally
+Rules live in `rules.json` in the state directory (`/var/lib/nattowok-limiter` as root,
+`~/.local/state/nattowok-limiter` otherwise, `%ProgramData%\NattoWokLimiter` on Windows). They are normally
 managed through the UI, CLI or API.
 
 ```json
@@ -249,7 +249,7 @@ never reaches your ISP, and throttling it breaks local apps.
              │      REST + SSE API, web dashboard        │
              └─────────────────┬─────────────────────────┘
                                │ http://127.0.0.1:7657
-         nattowok (desktop) ───┼─── browser ─── nwl (CLI)
+ nattowok-limiter (desktop) ───┼─── browser ─── nwl (CLI)
 ```
 
 * **`nwl-core`**: platform-independent data model, rule engine with schedules, accounting (rates,
@@ -274,7 +274,7 @@ never reaches your ISP, and throttling it breaks local apps.
     developing the UI.
 * **`nwld`**: the daemon. It runs the sampling loop, persists state, resolves host names in the
   background, and serves the API and dashboard. When it stops, it removes everything it installed.
-* **`nwl-gui`** (binary `nattowok`): the desktop app, and compiled to WebAssembly, the web dashboard.
+* **`nwl-gui`** (binary `nattowok-limiter`): the desktop app, and compiled to WebAssembly, the web dashboard.
   It polls the API in the background (a thread on the desktop, a task on the page's event loop in
   the browser), so the UI never waits on the network, and table rows hold still while the pointer is
   over them so buttons don't move under the cursor.

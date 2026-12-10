@@ -5,17 +5,17 @@ how much data they use. This guide is for using it; the [README](../README.md) h
 details.
 
 It has two parts: a **background service** (`nwld`) that watches the network and applies your
-rules, and the **app** (`nattowok`) where you see everything and make changes. The same app also
+rules, and the **app** (`nattowok-limiter`) where you see everything and make changes. The same app also
 runs in your browser at <http://127.0.0.1:7657>, and there's a command line tool (`nwl`).
 
 ## Install
 
-**Windows:** run `nattowok-setup-x86_64.exe` and follow the steps. It installs the service, which
+**Windows:** run `nattowok-limiter-setup-x86_64.exe` and follow the steps. It installs the service, which
 starts right away and with Windows, and adds NattoWok Limiter to the Start menu. Uninstalling
 removes everything.
 
-**Linux (Debian, Ubuntu, Mint…):** `sudo apt install ./nattowok_*.deb`
-**Linux (Fedora, openSUSE…):** `sudo dnf install ./nattowok-*.rpm`
+**Linux (Debian, Ubuntu, Mint…):** `sudo apt install ./nattowok-limiter_*.deb`
+**Linux (Fedora, openSUSE…):** `sudo dnf install ./nattowok-limiter-*.rpm`
 
 The service starts on its own. Open **NattoWok Limiter** from your applications menu.
 
@@ -110,7 +110,7 @@ database:
    <https://www.maxmind.com> (free account).
 2. Unpack the `.mmdb` files into the service's data folder, in a `geoip` folder:
    * Windows: `C:\ProgramData\NattoWokLimiter\geoip\`
-   * Linux: `/var/lib/nattowok/geoip/` (or `/var/lib/GeoIP/`)
+   * Linux: `/var/lib/nattowok-limiter/geoip/` (or `/var/lib/GeoIP/`)
 3. Restart the service (Windows: restart "NattoWok Limiter" in Services; Linux:
    `sudo systemctl restart nwld`).
 

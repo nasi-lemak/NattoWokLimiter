@@ -20,7 +20,7 @@ Security problems: please don't open a public issue; use GitHub's private vulner
 Rust 1.95 or newer (`rustup update`). Then:
 
 ```sh
-cargo build                    # nwld (daemon), nwl (CLI), nattowok (desktop app)
+cargo build                    # nwld (daemon), nwl (CLI), nattowok-limiter (desktop app)
 cargo run -p nwld -- --demo    # simulated apps and traffic: no root, nothing installed
 cargo run -p nwl-gui           # the desktop app, against the daemon above
 ```

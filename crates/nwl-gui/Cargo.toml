@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "nattowok"
+name = "nattowok-limiter"
 path = "src/main.rs"
 
 [dependencies]

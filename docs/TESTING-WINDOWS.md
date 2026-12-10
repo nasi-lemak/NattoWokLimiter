@@ -9,7 +9,7 @@ Windows 10 or 11, an account with Administrator rights.
 
 ## 1. Install (2 min)
 
-1. Get `nattowok-setup-x86_64.exe` (from the `windows-x86_64` CI artifact or a release).
+1. Get `nattowok-limiter-setup-x86_64.exe` (from the `windows-x86_64` CI artifact or a release).
 2. Run it. Windows SmartScreen may warn because the installer isn't signed yet: **More info → Run
    anyway**.
 3. Finish the installer with **Open NattoWok Limiter** ticked.

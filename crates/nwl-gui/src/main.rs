@@ -1,4 +1,4 @@
-//! `nattowok`: the NattoWokLimiter desktop app. A native window over the
+//! `nattowok-limiter`: the NattoWokLimiter desktop app. A native window over the
 //! daemon's API; start `nwld` first.
 //!
 //! Compiled to WebAssembly, the same app is the web dashboard nwld serves
@@ -20,7 +20,7 @@ mod tray;
 use std::sync::{Arc, Mutex};
 
 #[cfg(not(target_arch = "wasm32"))]
-const USAGE: &str = "usage: nattowok [--server URL] [--hidden]
+const USAGE: &str = "usage: nattowok-limiter [--server URL] [--hidden]
 
   --hidden   start in the tray (used when starting at login); the window
              opens anyway if the desktop shows no tray icon
@@ -43,7 +43,7 @@ fn main() -> eframe::Result {
             }
             "-V" | "--version" => {
                 println!(
-                    "nattowok {}\n{}\nSource: {}",
+                    "nattowok-limiter {}\n{}\nSource: {}",
                     env!("CARGO_PKG_VERSION"),
                     nwl_core::NOTICE,
                     nwl_core::SOURCE
@@ -57,13 +57,15 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("NattoWok Limiter")
-            .with_app_id("nattowok")
+            .with_app_id("nattowok-limiter")
             .with_inner_size([1180.0, 820.0])
             .with_min_inner_size([760.0, 520.0])
             .with_visible(!hidden)
             .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!("../../../packaging/icons/nattowok-64.png"))
-                    .expect("bundled icon is a valid PNG"),
+                eframe::icon_data::from_png_bytes(include_bytes!(
+                    "../../../packaging/icons/nattowok-limiter-64.png"
+                ))
+                .expect("bundled icon is a valid PNG"),
             ),
         ..Default::default()
     };

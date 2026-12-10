@@ -45,6 +45,12 @@ on Linux and Windows, from a desktop app, a web dashboard, a CLI or a REST API.
 - Windows: an installer that sets up the background service, Start menu entries and uninstall.
 - Licensed GPL-3.0-or-later.
 
+### Names
+
+- The desktop app is `nattowok-limiter` (package `nattowok-limiter`, state in
+  `/var/lib/nattowok-limiter`), so it installs side by side with NattoWokScanner, whose program is
+  `nattowok`. An existing `/var/lib/nattowok` is moved over on first start.
+
 ### Known limitations
 
 - macOS: not supported yet (the demo runs).

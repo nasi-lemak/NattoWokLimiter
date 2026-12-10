@@ -1,7 +1,7 @@
 ; Windows installer for NattoWok Limiter (Inno Setup 6).
-; Built by CI: iscc /DAppVersion=x.y.z packaging\windows\nattowok.iss
+; Built by CI: iscc /DAppVersion=x.y.z packaging\windows\nattowok-limiter.iss
 ; Installs nwld (as the "NattoWokLimiter" service, started now and with
-; Windows), the nwl CLI and the nattowok desktop app, with Start menu entries.
+; Windows), the nwl CLI and the nattowok-limiter desktop app, with Start menu entries.
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -18,14 +18,14 @@ DefaultGroupName=NattoWok Limiter
 DisableProgramGroupPage=yes
 LicenseFile=..\..\LICENSE
 OutputDir=..\..\target\installer
-OutputBaseFilename=nattowok-setup-x86_64
+OutputBaseFilename=nattowok-limiter-setup-x86_64
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-UninstallDisplayIcon={app}\nattowok.exe
+UninstallDisplayIcon={app}\nattowok-limiter.exe
 ; The service holds nwld.exe open; it is stopped before files are replaced.
 CloseApplications=yes
 
@@ -36,25 +36,29 @@ Name: "autostart"; Description: "Start the app with Windows, in the tray"; Flags
 [Files]
 Source: "..\..\target\release\nwld.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\nwl.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\target\release\nattowok.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\release\nattowok-limiter.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
+[InstallDelete]
+; The desktop app was called nattowok.exe before the rename (avoids clashing with NattoWokScanner).
+Type: files; Name: "{app}\nattowok.exe"
+
 [Icons]
-Name: "{group}\NattoWok Limiter"; Filename: "{app}\nattowok.exe"
+Name: "{group}\NattoWok Limiter"; Filename: "{app}\nattowok-limiter.exe"
 Name: "{group}\Uninstall NattoWok Limiter"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\NattoWok Limiter"; Filename: "{app}\nattowok.exe"; Tasks: desktopicon
+Name: "{autodesktop}\NattoWok Limiter"; Filename: "{app}\nattowok-limiter.exe"; Tasks: desktopicon
 
 [Registry]
 ; Same entry the app's own "start when I log in" setting writes.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; \
-  ValueName: "NattoWok Limiter"; ValueData: """{app}\nattowok.exe"" --hidden"; \
+  ValueName: "NattoWok Limiter"; ValueData: """{app}\nattowok-limiter.exe"" --hidden"; \
   Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 Filename: "{app}\nwld.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated; \
   StatusMsg: "Starting the NattoWok Limiter service..."
-Filename: "{app}\nattowok.exe"; Description: "Open NattoWok Limiter"; \
+Filename: "{app}\nattowok-limiter.exe"; Description: "Open NattoWok Limiter"; \
   Flags: postinstall nowait skipifsilent
 
 [UninstallRun]

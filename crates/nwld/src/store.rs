@@ -52,6 +52,10 @@ impl Store {
 }
 
 /// Default state directory for this platform and privilege level.
+///
+/// Linux used `nattowok` before the rename to `nattowok-limiter` (which avoids
+/// clashing with NattoWokScanner); an existing old directory is moved over, so
+/// rules and history carry across.
 pub fn default_state_dir() -> PathBuf {
     #[cfg(windows)]
     {
@@ -62,15 +66,28 @@ pub fn default_state_dir() -> PathBuf {
     {
         // SAFETY: geteuid has no preconditions.
         let is_root = unsafe { libc::geteuid() } == 0;
-        if is_root {
-            return PathBuf::from("/var/lib/nattowok");
-        }
-        if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
-            return PathBuf::from(state).join("nattowok");
-        }
-        let home = std::env::var_os("HOME").unwrap_or_else(|| ".".into());
-        PathBuf::from(home).join(".local/state/nattowok")
+        let base = if is_root {
+            PathBuf::from("/var/lib")
+        } else if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
+            PathBuf::from(state)
+        } else {
+            let home = std::env::var_os("HOME").unwrap_or_else(|| ".".into());
+            PathBuf::from(home).join(".local/state")
+        };
+        migrate_dir(&base.join("nattowok"), &base.join("nattowok-limiter"))
     }
+}
+
+/// Moves `old` to `new` when only `old` exists; returns `new` either way.
+#[cfg(not(windows))]
+fn migrate_dir(old: &std::path::Path, new: &std::path::Path) -> PathBuf {
+    if !new.exists() && old.join("rules.json").is_file() {
+        match std::fs::rename(old, new) {
+            Ok(()) => tracing::info!("moved state from {} to {}", old.display(), new.display()),
+            Err(e) => tracing::warn!("couldn't move state from {}: {e}", old.display()),
+        }
+    }
+    new.to_path_buf()
 }
 
 /// Bytes per application per local calendar day: the long-term history

@@ -2,7 +2,7 @@
 //!
 //! Uses each platform's per-user mechanism, so no administrator rights are
 //! needed and only this user is affected:
-//! * Linux and BSD: an XDG autostart entry, `~/.config/autostart/nattowok.desktop`;
+//! * Linux and BSD: an XDG autostart entry, `~/.config/autostart/nattowok-limiter.desktop`;
 //! * Windows: the `HKCU\…\CurrentVersion\Run` registry value;
 //! * macOS: a LaunchAgent, `~/Library/LaunchAgents/com.nattowok.limiter.plist`.
 
@@ -31,7 +31,7 @@ fn desktop_entry(exe: &Path) -> String {
          Name=NattoWok Limiter\n\
          Comment=Network monitor and limiter, in the tray\n\
          Exec={exe} --hidden\n\
-         Icon=nattowok\n\
+         Icon=nattowok-limiter\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n"
     )
@@ -66,7 +66,7 @@ fn entry_path() -> Option<PathBuf> {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| home().map(|h| h.join(".config")))
-            .map(|c| c.join("autostart/nattowok.desktop"))
+            .map(|c| c.join("autostart/nattowok-limiter.desktop"))
     }
 }
 
@@ -150,14 +150,14 @@ mod tests {
 
     #[test]
     fn entries() {
-        let entry = desktop_entry(Path::new("/usr/bin/nattowok"));
-        assert!(entry.contains("\nExec=/usr/bin/nattowok --hidden\n"));
+        let entry = desktop_entry(Path::new("/usr/bin/nattowok-limiter"));
+        assert!(entry.contains("\nExec=/usr/bin/nattowok-limiter --hidden\n"));
         assert!(entry.starts_with("[Desktop Entry]\nType=Application\n"));
-        let spaced = desktop_entry(Path::new("/opt/My Apps/nattowok"));
-        assert!(spaced.contains("\nExec=\"/opt/My Apps/nattowok\" --hidden\n"));
-        let plist = launch_agent(Path::new("/Applications/A&B.app/nattowok"));
-        assert!(
-            plist.contains("<string>/Applications/A&amp;B.app/nattowok</string><string>--hidden</string>")
-        );
+        let spaced = desktop_entry(Path::new("/opt/My Apps/nattowok-limiter"));
+        assert!(spaced.contains("\nExec=\"/opt/My Apps/nattowok-limiter\" --hidden\n"));
+        let plist = launch_agent(Path::new("/Applications/A&B.app/nattowok-limiter"));
+        assert!(plist.contains(
+            "<string>/Applications/A&amp;B.app/nattowok-limiter</string><string>--hidden</string>"
+        ));
     }
 }

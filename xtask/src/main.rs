@@ -45,7 +45,15 @@ fn web(dev: bool) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let status = Command::new(cargo)
         .current_dir(&root)
-        .args(["build", "--package", "nwl-gui", "--bin", "nattowok", "--target", "wasm32-unknown-unknown"])
+        .args([
+            "build",
+            "--package",
+            "nwl-gui",
+            "--bin",
+            "nattowok-limiter",
+            "--target",
+            "wasm32-unknown-unknown",
+        ])
         .args(["--profile", profile])
         .status()
         .map_err(|e| format!("running cargo: {e}"))?;
@@ -57,7 +65,7 @@ fn web(dev: bool) -> Result<(), String> {
 
     let target_dir = std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
     let profile_dir = if dev { "debug" } else { "web" };
-    let wasm = target_dir.join("wasm32-unknown-unknown").join(profile_dir).join("nattowok.wasm");
+    let wasm = target_dir.join("wasm32-unknown-unknown").join(profile_dir).join("nattowok-limiter.wasm");
     let staging = target_dir.join("web-bindgen");
     let _ = std::fs::remove_dir_all(&staging);
     wasm_bindgen_cli_support::Bindgen::new()

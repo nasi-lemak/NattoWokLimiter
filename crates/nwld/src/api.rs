@@ -111,7 +111,7 @@ async fn guard(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-const FAVICON: &[u8] = include_bytes!("../../../packaging/icons/nattowok-64.png");
+const FAVICON: &[u8] = include_bytes!("../../../packaging/icons/nattowok-limiter-64.png");
 
 /// The page that runs the dashboard: a canvas and the module that starts the
 /// app in it.
