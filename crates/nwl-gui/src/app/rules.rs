@@ -20,6 +20,8 @@ pub(super) struct RuleForm {
     pub(super) quota: String,
     pub(super) period: Period,
     pub(super) quota_direction: Direction,
+    /// Once the quota is used up: empty blocks, a rate slows to it.
+    pub(super) quota_then: String,
     pub(super) app: String,
     pub(super) remote: String,
     pub(super) ports: String,
@@ -54,6 +56,7 @@ impl Default for RuleForm {
             quota: String::new(),
             period: Period::Month,
             quota_direction: Direction::Both,
+            quota_then: String::new(),
             app: String::new(),
             remote: String::new(),
             ports: String::new(),
@@ -111,11 +114,12 @@ impl RuleForm {
                 f.download = download.map(|r| exact_rate(r.0)).unwrap_or_default();
                 f.upload = upload.map(|r| exact_rate(r.0)).unwrap_or_default();
             }
-            Action::Quota { limit, period, direction } => {
+            Action::Quota { limit, period, direction, then_limit } => {
                 f.action = FormAction::Quota;
                 f.quota = exact_size(limit.0);
                 f.period = *period;
                 f.quota_direction = *direction;
+                f.quota_then = then_limit.map(|r| exact_rate(r.0)).unwrap_or_default();
             }
         }
         let m = &rule.matcher;
@@ -189,7 +193,14 @@ impl RuleForm {
             }
             FormAction::Quota => {
                 let limit = self.quota.parse::<ByteSize>().map_err(|e| e.to_string())?;
-                json!({"type": "quota", "limit": limit.0, "period": self.period, "direction": self.quota_direction})
+                let mut q = json!({"type": "quota", "limit": limit.0, "period": self.period, "direction": self.quota_direction});
+                if let Some(r) = opt_rate(&self.quota_then)? {
+                    if r == 0 {
+                        return Err("Leave \"then\" empty to block once the quota is used up.".into());
+                    }
+                    q["then_limit"] = json!(r);
+                }
+                q
             }
         };
         // When editing, keep what the form doesn't show (id, enabled, local
@@ -505,6 +516,15 @@ impl NwlApp {
                                 });
                             direction_combo(ui, "qdir", &mut f.quota_direction);
                         });
+                        ui.end_row();
+                        ui.label("Then");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut f.quota_then)
+                                .hint_text("block (or slow to e.g. 100kB/s)"),
+                        )
+                        .on_hover_text(
+                            "What happens once the quota is used up: leave empty to block, or enter a rate to slow to",
+                        );
                         ui.end_row();
                     }
                     FormAction::Allow => {}
@@ -895,6 +915,8 @@ mod tests {
                 "network":{"metered":true,"names":["Pixel 8","Office"]}}"#,
             r#"{"id":7,"name":"","enabled":true,"match":{"app":"/usr/bin/dropbox"},
                 "action":{"type":"quota","limit":"500MB","period":"day","direction":"out"}}"#,
+            r#"{"id":8,"name":"","enabled":true,"match":{"app":"steam"},
+                "action":{"type":"quota","limit":"20GB","period":"month","then_limit":"100kB/s"}}"#,
             r#"{"id":9,"name":"x","enabled":true,"match":{},"action":{"type":"block","direction":"in"},
                 "schedule":{"days":["sat","sun"]}}"#,
             r#"{"id":2,"name":"ok","enabled":true,"match":{"remote":["192.168.1.0/24"]},"action":{"type":"allow"}}"#,
@@ -908,5 +930,17 @@ mod tests {
         assert_eq!(exact_size(5_000_000), "5.00 MB");
         assert_eq!(exact_size(1_234_567), "1234567");
         assert_eq!(exact_rate(1_234_567), "1234567B/s");
+    }
+
+    #[test]
+    fn a_quota_can_slow_instead_of_block() {
+        let mut f = RuleForm { action: FormAction::Quota, quota: "1GB".into(), ..RuleForm::default() };
+        assert!(f.build().unwrap()["action"].get("then_limit").is_none(), "empty: blocks");
+        f.quota_then = "100kB/s".into();
+        assert_eq!(f.build().unwrap()["action"]["then_limit"], 100_000);
+        f.quota_then = "0".into();
+        assert!(f.build().is_err());
+        f.quota_then = "fast".into();
+        assert!(f.build().is_err());
     }
 }

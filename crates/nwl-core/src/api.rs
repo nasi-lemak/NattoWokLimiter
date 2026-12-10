@@ -71,6 +71,9 @@ pub enum EventKind {
     QuotaExhausted {
         rule: RuleId,
         name: String,
+        /// Its traffic is slowed to this rate; `None`: it is blocked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slowed_to: Option<crate::rate::Rate>,
     },
     /// An app is moving data far above its usual rate.
     TrafficSpike {

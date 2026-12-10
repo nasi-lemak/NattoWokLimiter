@@ -32,6 +32,9 @@ pub struct QuotaStatus {
     pub used: u64,
     pub limit: u64,
     pub exhausted: bool,
+    /// What happens once it is used up: slowed to this rate; `None` blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub then_limit: Option<crate::rate::Rate>,
     /// When counting began in this period, if after its start (a new rule,
     /// or the daemon installed mid-period).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,7 +142,7 @@ impl QuotaTracker {
         rules
             .enabled()
             .filter_map(|r| match r.action {
-                Action::Quota { limit, period, .. } => {
+                Action::Quota { limit, period, then_limit, .. } => {
                     let key = key_for(period);
                     let used = self.used(r.id, &key);
                     let counting_since =
@@ -151,6 +154,7 @@ impl QuotaTracker {
                         used,
                         limit: limit.0,
                         exhausted: used >= limit.0,
+                        then_limit,
                         counting_since,
                         forecast: Forecast::default(),
                     })

@@ -175,7 +175,8 @@ impl NwlApp {
                     let (text, color) = match &e.kind {
                         EventKind::NewApp { app, name } => (format!("{name} used the network for the first time ({app})"), None),
                         EventKind::QuotaWarning { rule, name, percent } => (format!("Rule #{rule} {name} has used {percent}% of its quota"), Some(col_accent())),
-                        EventKind::QuotaExhausted { rule, name } => (format!("Quota reached for rule #{rule} {name}: traffic blocked until the period resets"), Some(col_bad())),
+                        EventKind::QuotaExhausted { rule, name, slowed_to: None } => (format!("Quota reached for rule #{rule} {name}: traffic blocked until the period resets"), Some(col_bad())),
+                        EventKind::QuotaExhausted { rule, name, slowed_to: Some(rate) } => (format!("Quota reached for rule #{rule} {name}: traffic slowed to {rate} until the period resets"), Some(col_bad())),
                         EventKind::RuleAdded { rule, name } => (format!("Rule #{rule} added {name}"), None),
                         EventKind::RuleChanged { rule, name } => (format!("Rule #{rule} changed {name}"), None),
                         EventKind::RuleRemoved { rule, name } => (format!("Rule #{rule} removed {name}"), None),

@@ -207,6 +207,10 @@ pub enum Action {
         period: Period,
         #[serde(default)]
         direction: Direction,
+        /// Once the quota is used up, slow its traffic to this rate (in the
+        /// quota's direction) instead of blocking it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        then_limit: Option<Rate>,
     },
 }
 
@@ -539,13 +543,14 @@ impl Rule {
                 }
                 s
             }
-            Action::Quota { limit, period, direction } => {
+            Action::Quota { limit, period, direction, then_limit } => {
                 let period = match period {
                     Period::Day => "day",
                     Period::Week => "week",
                     Period::Month => "month",
                 };
-                format!("quota {limit} per {period}{}", dir(*direction))
+                let then = then_limit.map(|r| format!(", then {r}")).unwrap_or_default();
+                format!("quota {limit} per {period}{}{then}", dir(*direction))
             }
         }
     }
@@ -863,6 +868,9 @@ fn validate(rule: &Rule) -> Result<(), RuleError> {
             invalid("a limit rate of 0 would block everything; use a block rule instead")
         }
         Action::Quota { limit, .. } if limit.0 == 0 => invalid("a quota must be larger than 0"),
+        Action::Quota { then_limit: Some(r), .. } if r.0 == 0 => {
+            invalid("slowing to 0 would block: leave out `then_limit` to block once the quota is used up")
+        }
         Action::Quota { .. } if rule.matcher.app.is_none() && rule.matcher.remote.is_empty() => {
             invalid("a quota must be scoped to an app or remote network")
         }
@@ -1101,6 +1109,20 @@ mod tests {
             r#"{"action":{"type":"quota","limit":"20GB","period":"month","direction":"in"},"match":{"remote":["10.0.0.0/8"]},"schedule":{"days":["sat"]}}"#,
         );
         assert_eq!(q.action_summary(), "quota 20.00 GB per month incoming");
+        let slow = rule(
+            r#"{"match":{"app":"steam"},"action":{"type":"quota","limit":"20GB","period":"month","then_limit":"100kB/s"}}"#,
+        );
+        assert_eq!(slow.action_summary(), "quota 20.00 GB per month, then 100.00 kB/s");
+        let mut set = RuleSet::default();
+        set.add(slow.clone()).unwrap();
+        let mut stop = slow;
+        stop.action = match stop.action {
+            Action::Quota { limit, period, direction, .. } => {
+                Action::Quota { limit, period, direction, then_limit: Some(Rate(0)) }
+            }
+            other => other,
+        };
+        assert!(set.add(stop).is_err(), "slowing to nothing is a block in disguise");
         assert_eq!(q.scope_summary(), "all apps · to 10.0.0.0/8 · Sat");
     }
 

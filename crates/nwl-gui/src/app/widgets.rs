@@ -155,7 +155,10 @@ pub(super) fn quota_text(q: &nwl_core::quota::QuotaStatus) -> String {
         Period::Month => "this month",
     };
     if q.exhausted {
-        format!("{} used up {when}", format_bytes(q.limit))
+        match q.then_limit {
+            Some(r) => format!("{} used up {when}, slowed to {r}", format_bytes(q.limit)),
+            None => format!("{} used up {when}", format_bytes(q.limit)),
+        }
     } else {
         format!("{} of {} {when}", format_bytes(q.used), format_bytes(q.limit))
     }

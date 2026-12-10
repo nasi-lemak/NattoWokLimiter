@@ -268,6 +268,10 @@ enum Cmd {
         /// Which traffic counts against the quota.
         #[arg(long, value_enum, default_value_t = Dir::Both)]
         direction: Dir,
+        /// Once it is used up, slow its traffic to this rate instead of
+        /// blocking it, e.g. `--then 100kB/s`.
+        #[arg(long, value_name = "RATE")]
+        then: Option<Rate>,
         #[command(flatten)]
         when: When,
     },
@@ -888,7 +892,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 .map(|q| {
                     let bytes = |v: &Value| format_bytes(v.as_u64().unwrap_or(0));
                     let outlook = if q["exhausted"] == true {
-                        format!("used up; starts over {}", when(&q["resets_at"]))
+                        let slowed = q["then_limit"]
+                            .as_u64()
+                            .map(|r| format!(", slowed to {}/s", format_bytes(r)))
+                            .unwrap_or_default();
+                        format!("used up{slowed}; starts over {}", when(&q["resets_at"]))
                     } else if !q["runs_out_at"].is_null() {
                         format!("runs out {} at this pace", when(&q["runs_out_at"]))
                     } else if !q["projected"].is_null() {
@@ -989,20 +997,17 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 when.confirm,
             )?
         }
-        Cmd::Quota { app, limit, per, direction, when } => {
+        Cmd::Quota { app, limit, per, direction, then, when } => {
             let period = match per {
                 Per::Day => "day",
                 Per::Week => "week",
                 Per::Month => "month",
             };
-            add_rule(
-                &c,
-                with_schedule(
-                    json!({"name": format!("{app} {limit} per {period}"), "match": {"app": app}, "action": {"type": "quota", "limit": limit.0, "period": period, "direction": direction.as_str()}}),
-                    &when,
-                )?,
-                when.confirm,
-            )?
+            let mut rule = json!({"name": format!("{app} {limit} per {period}"), "match": {"app": app}, "action": {"type": "quota", "limit": limit.0, "period": period, "direction": direction.as_str()}});
+            if let Some(rate) = then {
+                rule["action"]["then_limit"] = json!(rate.0);
+            }
+            add_rule(&c, with_schedule(rule, &when)?, when.confirm)?
         }
         Cmd::Add { rule, confirm } => {
             let rule: Value = serde_json::from_str(&rule).context("rule must be JSON")?;

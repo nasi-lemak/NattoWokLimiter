@@ -201,7 +201,7 @@ mod e2e {
         }
 
         /// Like `run`, with the client first placed in `cgroup` (a path
-        /// under /sys/fs/cgroup), as systemd would have started it.
+        /// under the cgroup2 mount), as systemd would have started it.
         fn run_in(&mut self, rules: &RuleSet, secs: f64, warmup: f64, cgroup: Option<&Path>) -> String {
             self.spawn(rules, &format!("down,{},{secs},{warmup}", self.port), cgroup)
         }
@@ -317,6 +317,17 @@ mod e2e {
         let rate = h.bytes(&app(r#"{"type":"limit","download":"1MB/s"}"#), secs, 2.0) / secs;
         check("download limit 1 MB/s", (0.85e6..=1.15e6).contains(&rate), format!("{rate:.0} B/s"));
 
+        // A used-up quota set to slow traffic reaches the enforcer as a limit
+        // with an id far above any user rule's.
+        let mut slowed = app(r#"{"type":"limit","download":"1MB/s"}"#);
+        slowed.rules[0].id = (1 << 49) + 1;
+        let rate = h.bytes(&slowed, secs, 2.0) / secs;
+        check(
+            "limit with a reserved id (quota slowing)",
+            (0.85e6..=1.15e6).contains(&rate),
+            format!("{rate:.0} B/s"),
+        );
+
         // Uploads are queued (tc), not dropped: senders slow down instead of
         // getting errors.
         let limit_up = app(r#"{"type":"limit","upload":"1MB/s"}"#);
@@ -371,7 +382,7 @@ mod e2e {
         h.enforcer.clear().unwrap();
 
         // systemd escapes dashes in unit names (`app-gnome-google\x2dchrome-…`).
-        let escaped = Path::new("/sys/fs/cgroup").join(r"e2e-app\x2dnwl-test.scope");
+        let escaped = cgroup2_root().join(r"e2e-app\x2dnwl-test.scope");
         std::fs::create_dir_all(&escaped).unwrap();
         let blocked = h.run_in(&app(r#"{"type":"block"}"#), 1.0, 0.0, Some(&escaped));
         check("block in a systemd-escaped cgroup", blocked.starts_with("error"), blocked);
@@ -420,7 +431,7 @@ mod e2e {
 
         let qdiscs = Command::new("tc").args(["qdisc", "show"]).output().unwrap();
         let leftovers = nft_tables().contains("nattowok")
-            || has_nwl_cgroups(Path::new("/sys/fs/cgroup"))
+            || has_nwl_cgroups(&cgroup2_root())
             || String::from_utf8_lossy(&qdiscs.stdout).contains("4e57:");
         check("no leftovers", !leftovers, "nft table, tc queues and cgroups removed".into());
         let _ = std::fs::remove_dir_all(client.parent().unwrap());
@@ -429,6 +440,21 @@ mod e2e {
     fn nft_tables() -> String {
         let out = Command::new("nft").args(["list", "tables"]).output().unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Where cgroup2 is mounted: `/sys/fs/cgroup`, or a directory under it
+    /// on hybrid hierarchies (`/sys/fs/cgroup/unified`), where a directory
+    /// made at the top would be a plain directory, not a cgroup.
+    fn cgroup2_root() -> PathBuf {
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        mountinfo
+            .lines()
+            .find_map(|line| {
+                let (left, right) = line.split_once(" - ")?;
+                let mount = left.split(' ').nth(4)?;
+                (right.split(' ').next()? == "cgroup2").then(|| PathBuf::from(mount))
+            })
+            .expect("cgroup2 mounted")
     }
 
     fn has_nwl_cgroups(dir: &Path) -> bool {

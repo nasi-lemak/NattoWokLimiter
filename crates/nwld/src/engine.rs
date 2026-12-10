@@ -45,7 +45,15 @@ const IDENTITY_CHECK_SECS: i64 = 60;
 /// Ids of the temporary rules that hold apps waiting for an answer, far
 /// above any user rule's.
 const WAITING_RULE_BASE: RuleId = nwl_core::rules::RESERVED_RULE_IDS;
+/// Ids of the limit rules that stand in for used-up quotas set to slow
+/// traffic instead of blocking it: this plus the quota's id.
+const THROTTLE_RULE_BASE: RuleId = nwl_core::rules::RESERVED_RULE_IDS << 1;
 const MAX_EVENTS: usize = 500;
+
+/// The quota a stand-in limit rule slows traffic for, if `id` is one.
+pub fn throttled_quota(id: RuleId) -> Option<RuleId> {
+    id.checked_sub(THROTTLE_RULE_BASE).filter(|&q| q < nwl_core::rules::RESERVED_RULE_IDS)
+}
 /// Most rules one member may own.
 pub const MAX_MEMBER_RULES: usize = 20;
 /// Apps held while waiting for an answer; past this, newer apps aren't
@@ -122,7 +130,10 @@ pub struct Engine {
     /// per app; `None` when there is nothing better than the program name.
     catalog: Option<Box<dyn AppCatalog>>,
     app_info: HashMap<AppId, Option<AppInfo>>,
+    /// Used-up quotas that block (enforced as blocks).
     exhausted: Vec<RuleId>,
+    /// Every used-up quota, including those that slow traffic instead.
+    used_up: Vec<RuleId>,
     /// Recently deleted quota rules and their usage, so that undoing a
     /// delete (re-adding the identical rule) keeps what was counted.
     removed_quotas: VecDeque<(Rule, QuotaUsage)>,
@@ -280,6 +291,7 @@ impl Engine {
             catalog: None,
             app_info: HashMap::new(),
             exhausted: Vec::new(),
+            used_up: Vec::new(),
             removed_quotas: VecDeque::new(),
             events: VecDeque::new(),
             // Event ids keep increasing across restarts (clients poll with
@@ -509,6 +521,36 @@ impl Engine {
             rule.enabled &= !rule.expired(now);
         }
         effective.resolve_domains(resolve);
+        // A used-up quota set to slow traffic becomes a limit on what it
+        // counted (the quota itself then blocks nothing).
+        let throttles: Vec<Rule> = effective
+            .rules
+            .iter()
+            .filter(|r| self.used_up.contains(&r.id))
+            .filter_map(|r| match r.action {
+                Action::Quota { direction, then_limit: Some(rate), .. } => Some(Rule {
+                    id: THROTTLE_RULE_BASE + r.id,
+                    name: if r.name.is_empty() {
+                        format!("Quota {} used up", r.id)
+                    } else {
+                        format!("{} (used up)", r.name)
+                    },
+                    enabled: r.enabled,
+                    matcher: r.matcher.clone(),
+                    action: Action::Limit {
+                        download: (direction != Direction::Out).then_some(rate),
+                        upload: (direction != Direction::In).then_some(rate),
+                    },
+                    schedule: None,
+                    network: None,
+                    expires_at: None,
+                    unconfirmed: None,
+                    owner: r.owner,
+                }),
+                _ => None,
+            })
+            .collect();
+        effective.rules.extend(throttles);
         let waiting = self.pending.iter().enumerate().map(|(i, p)| Rule {
             id: WAITING_RULE_BASE + i as RuleId,
             name: format!("Waiting for your answer: {}", p.name),
@@ -554,10 +596,15 @@ impl Engine {
             let dns = self.dns.lock().unwrap_or_else(|p| p.into_inner());
             self.effective_with(&candidate, |patterns| dns.addresses(patterns, now))
         };
+        let after_blocking = self.blocking_quotas(&candidate);
         let describe = |rules: &RuleSet, d: &nwl_core::rules::Decision| {
-            let named = |id: RuleId| match rules.get(id) {
+            let plain = |id: RuleId| match rules.get(id) {
                 Some(r) if !r.name.is_empty() => format!("rule {id} ({})", r.name),
                 _ => format!("rule {id}"),
+            };
+            let named = |id: RuleId| match throttled_quota(id) {
+                Some(quota) => format!("{}, its quota used up", plain(quota)),
+                None => plain(id),
             };
             // A direction is blocked when the rule deciding it isn't an
             // allow rule (a block rule, or a used-up quota).
@@ -588,7 +635,7 @@ impl Engine {
             let process = conn.pid.and_then(|pid| self.snapshot.processes.get(&pid));
             let ctx = MatchCtx { conn, process };
             let was = self.effective.decide(&ctx, &self.exhausted);
-            let will = after.decide(&ctx, &self.exhausted);
+            let will = after.decide(&ctx, &after_blocking);
             let (was, will) = (describe(&self.effective, &was), describe(&after, &will));
             if was == will {
                 continue;
@@ -952,18 +999,34 @@ impl Engine {
         self.dirty = true;
     }
 
+    /// The used-up quotas that block if `rules` were the rule set: those
+    /// not set to slow traffic instead.
+    fn blocking_quotas(&self, rules: &RuleSet) -> Vec<RuleId> {
+        self.used_up
+            .iter()
+            .copied()
+            .filter(|&id| {
+                !matches!(rules.get(id).map(|r| &r.action), Some(Action::Quota { then_limit: Some(_), .. }))
+            })
+            .collect()
+    }
+
     fn refresh_exhausted(&mut self) {
         let keys = self.period_keys.clone();
         let status =
             self.quotas.status(&self.effective, |p| keys.get(period_name(p)).cloned().unwrap_or_default());
-        let mut exhausted = Vec::new();
+        let mut used_up = Vec::new();
         for s in &status {
             let name = self.rules.get(s.rule).map(|r| r.name.clone()).unwrap_or_default();
             let announce = self.quotas_primed;
             if s.exhausted {
-                exhausted.push(s.rule);
-                if !self.exhausted.contains(&s.rule) && announce {
-                    self.push_event(EventKind::QuotaExhausted { rule: s.rule, name });
+                used_up.push(s.rule);
+                if !self.used_up.contains(&s.rule) && announce {
+                    self.push_event(EventKind::QuotaExhausted {
+                        rule: s.rule,
+                        name,
+                        slowed_to: s.then_limit,
+                    });
                 }
             } else if u128::from(s.used) * 10 >= u128::from(s.limit) * 8
                 && self.warned.get(&s.rule) != Some(&s.period_key)
@@ -974,7 +1037,15 @@ impl Engine {
                 }
             }
         }
-        self.exhausted = exhausted;
+        let slowed = |used_up: &[RuleId], blocking: &[RuleId]| -> Vec<RuleId> {
+            used_up.iter().copied().filter(|id| !blocking.contains(id)).collect()
+        };
+        let slowed_before = slowed(&self.used_up, &self.exhausted);
+        self.used_up = used_up;
+        self.exhausted = self.blocking_quotas(&self.rules);
+        if slowed(&self.used_up, &self.exhausted) != slowed_before {
+            self.refresh_effective();
+        }
     }
 
     /// A copy of what to enforce, so the enforcer can run without holding
@@ -1055,6 +1126,10 @@ impl Engine {
         };
         let mut rules = Vec::new();
         for rule in &self.effective.rules {
+            if throttled_quota(rule.id).is_some() {
+                // Described with the quota it stands in for.
+                continue;
+            }
             let own = self.rules.get(rule.id);
             let (applies, outcome) = if own.is_some_and(|r| !r.enabled) {
                 (false, "off".to_string())
@@ -1073,12 +1148,14 @@ impl Engine {
                     _ => "",
                 };
                 let outcome = match &rule.action {
-                    Action::Quota { limit, period, .. } => {
+                    Action::Quota { limit, period, then_limit, .. } => {
                         let used = self.quotas.used(rule.id, &self.key_for(*period));
                         let used =
                             format!("{} of {} used this {}", format_bytes(used), limit, period_name(*period));
                         if decides {
                             format!("decides: blocks, the quota is used up ({used})")
+                        } else if let Some(rate) = then_limit.filter(|_| self.used_up.contains(&rule.id)) {
+                            format!("slows to {rate}: the quota is used up ({used})")
                         } else {
                             format!("counts toward the quota ({used})")
                         }
@@ -1132,8 +1209,11 @@ impl Engine {
                 None => "allowed (no allow or block rule applies)".to_string(),
             },
         };
-        let verdict = if !decision.blocked && !decision.limits.is_empty() {
-            let ids: Vec<String> = decision.limits.iter().map(|id| id.to_string()).collect();
+        // A used-up quota that slows traffic is named as itself.
+        let limits: Vec<RuleId> =
+            decision.limits.iter().map(|&id| throttled_quota(id).unwrap_or(id)).collect();
+        let verdict = if !decision.blocked && !limits.is_empty() {
+            let ids: Vec<String> = limits.iter().map(|id| id.to_string()).collect();
             format!("{verdict}, limited by rule {}", ids.join(", "))
         } else {
             verdict
@@ -1142,7 +1222,7 @@ impl Engine {
             verdict,
             blocked: decision.blocked,
             decided_by: decision.access_rule,
-            limits: decision.limits,
+            limits,
             quotas: decision.quotas,
             rules,
             notes,
@@ -1214,7 +1294,19 @@ impl Engine {
                 self.status.failing_since = None;
                 self.status.applied_at = Some(chrono::Utc::now().timestamp());
                 self.status.warnings = self.startup_warnings.iter().cloned().chain(report.warnings).collect();
-                self.status.gaps = report.gaps;
+                // A limit standing in for a used-up quota is reported as
+                // the quota, the rule the user wrote.
+                self.status.gaps = report
+                    .gaps
+                    .into_iter()
+                    .map(|mut g| {
+                        if let Some(q) = throttled_quota(g.rule) {
+                            g.rule = q;
+                            g.reason = format!("slowing once used up: {}", g.reason);
+                        }
+                        g
+                    })
+                    .collect();
             }
             Err(message) => {
                 if self.status.error.as_deref() != Some(message.as_str()) {
@@ -1579,7 +1671,8 @@ impl Engine {
                     rate_down,
                     blocked: decision.blocked,
                     access_rule: decision.access_rule,
-                    limits: decision.limits,
+                    // A used-up quota that slows traffic is shown as itself.
+                    limits: decision.limits.iter().map(|&id| throttled_quota(id).unwrap_or(id)).collect(),
                 })
             })
             .collect();
@@ -1796,6 +1889,80 @@ mod tests {
         e.ingest(snap(3000, 100, 1300), at(13));
         assert!(e.policy().exhausted_quotas.is_empty(), "new day, new quota");
         assert_eq!(e.quota_status()[0].used, 100);
+    }
+
+    #[test]
+    fn used_up_quota_can_slow_instead_of_block() {
+        use nwl_core::rate::Rate;
+        let mut e = Engine::new(temp_store("quota-slow"), 10).unwrap();
+        let slow = r#"{"name":"steam daily","match":{"app":"steam"},"action":{"type":"quota","limit":1000,"period":"day","direction":"in","then_limit":50000}}"#;
+        let id = e.add_rule(rule(slow)).unwrap();
+        e.ingest(snap(0, 0, 0), at(12));
+        e.ingest(snap(1000, 50, 600), at(12));
+        let stand_ins = |e: &Engine| -> Vec<Rule> {
+            e.policy().rules.rules.iter().filter(|r| throttled_quota(r.id).is_some()).cloned().collect()
+        };
+        assert!(stand_ins(&e).is_empty(), "not used up yet");
+
+        e.ingest(snap(2000, 100, 1200), at(12));
+        assert!(e.policy().exhausted_quotas.is_empty(), "it doesn't block");
+        let limit = &stand_ins(&e)[0];
+        assert_eq!(throttled_quota(limit.id), Some(id));
+        assert_eq!(limit.matcher, e.rules.get(id).unwrap().matcher);
+        assert_eq!(limit.action, Action::Limit { download: Some(Rate(50_000)), upload: None });
+        assert!(!e.apps()[0].blocked);
+        let conn = &e.connections(None)[0];
+        assert!(!conn.blocked);
+        assert_eq!(conn.limits, [id], "shown as the quota");
+        let status = &e.quota_status()[0];
+        assert!(status.exhausted);
+        assert_eq!(status.then_limit, Some(Rate(50_000)));
+        assert!(e
+            .events_since(0)
+            .iter()
+            .any(|ev| matches!(ev.kind, EventKind::QuotaExhausted { slowed_to: Some(Rate(50_000)), .. })));
+        let trace = e.simulate(&nwl_core::api::SimulateRequest { app: "steam".into(), ..Default::default() });
+        let quota = trace.rules.iter().find(|r| r.rule == id).unwrap();
+        assert!(quota.outcome.starts_with("slows to 50.00 kB/s"), "{}", quota.outcome);
+        assert!(trace.rules.iter().all(|r| throttled_quota(r.rule).is_none()));
+        assert_eq!(trace.limits, [id]);
+        assert!(trace.verdict.ends_with(&format!("limited by rule {id}")), "{}", trace.verdict);
+
+        // Blocking instead, previewed and then made: the usage is kept.
+        let block = rule(&slow.replace(r#","then_limit":50000"#, ""));
+        let preview = e.preview(nwl_core::api::RuleChange::Replace { id, rule: block.clone() }).unwrap();
+        assert_eq!(preview.changes.len(), 1);
+        assert!(preview.changes[0]
+            .before
+            .starts_with(&format!("allowed; limited by rule {id} (steam daily), its quota used up")));
+        assert!(
+            preview.changes[0].after.starts_with(&format!("blocked by rule {id}")),
+            "{}",
+            preview.changes[0].after
+        );
+        e.replace_rule(id, block).unwrap();
+        assert_eq!(e.policy().exhausted_quotas, &[id]);
+        assert!(stand_ins(&e).is_empty());
+        assert!(e.apps()[0].blocked);
+        e.replace_rule(id, rule(slow)).unwrap();
+        assert!(e.policy().exhausted_quotas.is_empty());
+        assert_eq!(stand_ins(&e).len(), 1);
+
+        // Gaps in enforcing the stand-in are reported against the quota.
+        let version = e.policy_version();
+        e.record_enforcement(
+            &version,
+            Ok(EnforceReport {
+                gaps: vec![nwl_core::api::RuleGap { rule: limit.id, reason: "no limits here".into() }],
+                ..Default::default()
+            }),
+        );
+        assert_eq!(e.status.gaps[0].rule, id);
+        assert_eq!(e.status.gaps[0].reason, "slowing once used up: no limits here");
+
+        e.ingest(snap(3000, 100, 1300), at(13));
+        assert!(stand_ins(&e).is_empty(), "new day, full speed");
+        assert!(e.policy().exhausted_quotas.is_empty());
     }
 
     #[test]
@@ -2356,6 +2523,7 @@ mod tests {
             limit: nwl_core::rate::ByteSize(99),
             period: Period::Day,
             direction: Direction::Both,
+            then_limit: None,
         };
         e.add_rule(other).unwrap();
         assert_eq!(e.quota_status()[0].used, 0);

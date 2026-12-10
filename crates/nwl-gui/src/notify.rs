@@ -130,12 +130,18 @@ pub fn text(kind: &EventKind) -> Option<(String, String)> {
             format!("{percent}% of quota used"),
             format!("{} is close to its limit for this period.", rule_label(*rule, name)),
         ),
-        EventKind::QuotaExhausted { rule, name } => (
+        EventKind::QuotaExhausted { rule, name, slowed_to } => (
             "Quota reached".to_string(),
-            format!(
-                "{} is used up; its traffic is blocked until the period resets.",
-                rule_label(*rule, name)
-            ),
+            match slowed_to {
+                Some(rate) => format!(
+                    "{} is used up; its traffic is slowed to {rate} until the period resets.",
+                    rule_label(*rule, name)
+                ),
+                None => format!(
+                    "{} is used up; its traffic is blocked until the period resets.",
+                    rule_label(*rule, name)
+                ),
+            },
         ),
         EventKind::EnforcementError { message } => {
             ("Rules are not being applied".to_string(), message.clone())
