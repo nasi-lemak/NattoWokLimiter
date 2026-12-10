@@ -38,6 +38,9 @@ const BPF_MAP_GET_NEXT_KEY: u32 = 4;
 const BPF_PROG_LOAD: u32 = 5;
 const BPF_PROG_ATTACH: u32 = 8;
 const BPF_PROG_DETACH: u32 = 9;
+const BPF_PROG_GET_FD_BY_ID: u32 = 13;
+const BPF_OBJ_GET_INFO_BY_FD: u32 = 15;
+const BPF_PROG_QUERY: u32 = 16;
 const BPF_MAP_LOOKUP_BATCH: u32 = 24;
 const BPF_LINK_CREATE: u32 = 28;
 
@@ -401,6 +404,49 @@ fn attach(cgroup: &OwnedFd, prog: &OwnedFd, attach_type: u32) -> Result<Attachme
     }
 }
 
+/// Program names start with this (`nwl_sock_owner`, `nwl_count_in`, ...).
+const NAME_PREFIX: &[u8] = b"nwl_";
+
+/// Detaches our programs that an earlier run attached the legacy way and
+/// never detached (it crashed or was killed). Linked programs go away with
+/// their process; legacy ones stay attached and would count twice.
+/// `BPF_PROG_DETACH` without a link only matches legacy attachments, so a
+/// program another running process attached through a link is untouched.
+/// Returns how many were detached.
+fn detach_stale(cgroup: &OwnedFd) -> usize {
+    let mut detached = 0;
+    for hook in [BPF_CGROUP_INET_SOCK_CREATE, BPF_CGROUP_INET_INGRESS, BPF_CGROUP_INET_EGRESS] {
+        let mut ids = [0u32; 64];
+        let mut q = Attr::new()
+            .u32(0, cgroup.as_raw_fd() as u32)
+            .u32(4, hook)
+            .u64(16, ids.as_mut_ptr() as u64)
+            .u32(24, ids.len() as u32);
+        if bpf(BPF_PROG_QUERY, &mut q).is_err() {
+            continue;
+        }
+        let count = (q.get_u32(24) as usize).min(ids.len());
+        for &id in &ids[..count] {
+            let Ok(prog) = bpf_fd(BPF_PROG_GET_FD_BY_ID, &mut Attr::new().u32(0, id)) else { continue };
+            // struct bpf_prog_info: the name is 16 bytes at offset 64.
+            let mut info = [0u8; 80];
+            let mut a = Attr::new()
+                .u32(0, prog.as_raw_fd() as u32)
+                .u32(4, info.len() as u32)
+                .u64(8, info.as_mut_ptr() as u64);
+            if bpf(BPF_OBJ_GET_INFO_BY_FD, &mut a).is_err() || !info[64..80].starts_with(NAME_PREFIX) {
+                continue;
+            }
+            let mut d =
+                Attr::new().u32(0, cgroup.as_raw_fd() as u32).u32(4, prog.as_raw_fd() as u32).u32(8, hook);
+            if bpf(BPF_PROG_DETACH, &mut d).is_ok() {
+                detached += 1;
+            }
+        }
+    }
+    detached
+}
+
 fn open_dir(path: &Path) -> Result<OwnedFd> {
     let c = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| Error::Other("path contains NUL".into()))?;
@@ -439,6 +485,10 @@ impl SocketCounters {
             .name(28, "nwl_sock_bytes");
         let map = bpf_fd(BPF_MAP_CREATE, &mut map_attr).map_err(|e| Error::io("creating eBPF map", e))?;
         let cgroup = open_dir(cgroup_root)?;
+        let stale = detach_stale(&cgroup);
+        if stale > 0 {
+            tracing::warn!("detached {stale} eBPF program(s) left attached by an earlier run");
+        }
         let fd = map.as_raw_fd();
 
         let mut programs = Vec::new();
@@ -631,7 +681,6 @@ mod tests {
     /// systemd's, may be there too).
     fn attached(mount: &str, attach_type: u32) -> u32 {
         let fd = open_dir(Path::new(mount)).unwrap();
-        const BPF_PROG_QUERY: u32 = 16;
         let mut a = Attr::new().u32(0, fd.as_raw_fd() as u32).u32(4, attach_type);
         bpf(BPF_PROG_QUERY, &mut a).unwrap();
         a.get_u32(24) // prog_cnt
@@ -686,6 +735,48 @@ mod tests {
         let after: Vec<u32> = hooks.iter().map(|&h| attached(&mount, h)).collect();
         let expected: Vec<u32> = during.iter().map(|n| n - 1).collect();
         assert_eq!(after, expected, "dropping detaches every program");
+    }
+
+    /// A legacy attachment left by a crashed run is detached; a linked one
+    /// (another running instance) is not. Needs root; skipped otherwise.
+    #[test]
+    fn stale_legacy_programs_are_detached() {
+        let _guard = test_lock();
+        let Some(mount) = cgroup2_mount() else { return crate::linux::skip_unless_required("cgroup2") };
+        let cgroup = open_dir(Path::new(&mount)).unwrap();
+        let before = attached(&mount, BPF_CGROUP_INET_EGRESS);
+        let map_fd = {
+            let mut m =
+                Attr::new().u32(0, BPF_MAP_TYPE_LRU_HASH).u32(4, 8).u32(8, VALUE_SIZE as u32).u32(12, 16);
+            match bpf_fd(BPF_MAP_CREATE, &mut m) {
+                Ok(fd) => fd,
+                Err(e) => return crate::linux::skip_unless_required(&format!("eBPF: {e}")),
+            }
+        };
+        let insns = counter_program(map_fd.as_raw_fd(), OFF_TX, false);
+        let prog =
+            load_program(&insns, BPF_PROG_TYPE_CGROUP_SKB, "nwl_count_out", BPF_CGROUP_INET_EGRESS).unwrap();
+        let mut a = Attr::new()
+            .u32(0, cgroup.as_raw_fd() as u32)
+            .u32(4, prog.as_raw_fd() as u32)
+            .u32(8, BPF_CGROUP_INET_EGRESS)
+            .u32(12, BPF_F_ALLOW_MULTI);
+        bpf(BPF_PROG_ATTACH, &mut a).unwrap();
+        // The "crash": our descriptors close, the attachment stays.
+        drop((prog, map_fd));
+        assert_eq!(attached(&mount, BPF_CGROUP_INET_EGRESS), before + 1);
+
+        // A running instance attached through links keeps its programs.
+        let running = SocketCounters::attach(Path::new(&mount), false).unwrap();
+        assert_eq!(
+            attached(&mount, BPF_CGROUP_INET_EGRESS),
+            before + 1,
+            "the stale one was detached at start"
+        );
+        assert_eq!(detach_stale(&cgroup), 0, "linked programs are left alone");
+        assert_eq!(attached(&mount, BPF_CGROUP_INET_EGRESS), before + 1);
+        drop(running);
+        assert_eq!(attached(&mount, BPF_CGROUP_INET_EGRESS), before);
     }
 
     #[test]
