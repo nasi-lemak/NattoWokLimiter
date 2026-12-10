@@ -160,25 +160,49 @@ pub struct EnforcerOptions {
 /// output (capped) becomes the error message.
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) fn run_piped(
-    mut cmd: std::process::Command,
+    cmd: std::process::Command,
     input: &[u8],
     timeout: std::time::Duration,
     what: &str,
 ) -> Result<()> {
+    run_helper(cmd, input, timeout, what, false).map(drop)
+}
+
+/// Like [`run_piped`], returning the helper's output (capped at 4 MiB).
+#[cfg(target_os = "linux")]
+pub(crate) fn run_captured(
+    cmd: std::process::Command,
+    timeout: std::time::Duration,
+    what: &str,
+) -> Result<String> {
+    run_helper(cmd, &[], timeout, what, true)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn run_helper(
+    mut cmd: std::process::Command,
+    input: &[u8],
+    timeout: std::time::Duration,
+    what: &str,
+    capture: bool,
+) -> Result<String> {
     use std::io::{Read, Write};
     use std::process::Stdio;
     let mut child = cmd
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(if capture { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Error::io(format!("start {what}"), e))?;
-    let mut stderr = child.stderr.take().expect("piped");
-    let errors = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = (&mut stderr).take(64 * 1024).read_to_string(&mut text);
-        text
-    });
+    let read = |mut from: Box<dyn Read + Send>, cap: u64| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = (&mut from).take(cap).read_to_string(&mut text);
+            text
+        })
+    };
+    let errors = read(Box::new(child.stderr.take().expect("piped")), 64 * 1024);
+    let output = child.stdout.take().map(|out| read(Box::new(out), 4 << 20));
     {
         let mut stdin = child.stdin.take().expect("piped");
         let _ = stdin.write_all(input);
@@ -197,10 +221,11 @@ pub(crate) fn run_piped(
         }
     };
     let errors = errors.join().unwrap_or_default();
+    let output = output.map(|o| o.join().unwrap_or_default()).unwrap_or_default();
     if !status.success() {
         return Err(Error::Other(format!("{what} failed: {}", errors.trim())));
     }
-    Ok(())
+    Ok(output)
 }
 
 /// The native monitor for this OS.
@@ -286,7 +311,8 @@ mod tests {
         #[cfg(target_os = "linux")]
         for on in [true, false] {
             monitors.push(linux::monitor_capabilities(on));
-            enforcers.push(linux::enforcer_capabilities(on));
+            enforcers.push(linux::enforcer_capabilities(on, true));
+            enforcers.push(linux::enforcer_capabilities(on, false));
         }
         for caps in &monitors {
             assert_eq!(ids(caps), MONITORING_IDS);
@@ -308,7 +334,7 @@ mod tests {
             |caps: Vec<Capability>, id: &str| caps.into_iter().find(|c| c.id == id).unwrap().support;
         assert_eq!(support(linux::monitor_capabilities(false), "udp_bytes"), Support::No);
         assert_eq!(support(linux::monitor_capabilities(true), "udp_bytes"), Support::Yes);
-        assert_eq!(support(linux::enforcer_capabilities(false), "block_app"), Support::No);
-        assert_eq!(support(linux::enforcer_capabilities(true), "block_app"), Support::Yes);
+        assert_eq!(support(linux::enforcer_capabilities(false, true), "block_app"), Support::No);
+        assert_eq!(support(linux::enforcer_capabilities(true, true), "block_app"), Support::Yes);
     }
 }

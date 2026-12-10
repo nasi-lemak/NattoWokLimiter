@@ -5,8 +5,8 @@ After=network.target nftables.service
 
 [Service]
 ExecStart=/usr/bin/nwld
-# After any exit (including a crash or SIGKILL), remove the nftables table
-# and cgroups it installed; rules are kept and apply again on start.
+# After any exit (including a crash or SIGKILL), remove the nftables table,
+# tc upload queues and cgroups it installed; rules are kept and apply again on start.
 ExecStopPost=-/usr/bin/nwld --clear
 Restart=on-failure
 # nwld moves processes of targeted apps into child cgroups and manages its
@@ -22,7 +22,7 @@ ProtectHome=read-only
 ProtectSystem=full
 PrivateTmp=true
 
-# What nwld needs, and nothing else: nftables, socket diagnostics and
+# What nwld needs, and nothing else: nftables, tc, socket diagnostics and
 # closing sockets (NET_ADMIN); the DNS watcher's packet socket (NET_RAW);
 # loading eBPF counters (BPF, PERFMON; SYS_ADMIN on kernels before 5.8,
 # also for cgroup moves); naming and hashing other users' programs

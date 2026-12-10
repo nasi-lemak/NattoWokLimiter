@@ -47,7 +47,7 @@ what an ISP meters); `tcp_info` and EStats count TCP payload.
 | Block by user (`uid`) | ✔ implemented (`meta skuid`) | ✘ | ✘ |
 | `allow` before a later `block` (first match wins) | ✔ implemented (rule order kept in the table) | ✘ Windows Firewall applies blocks first; the block is **not installed** and reported | ✘ |
 | Download limit per app | ✔ verified (policing, 1 MB/s within ±15 % in the kernel harness) | ✘ (needs a packet driver) | ✘ |
-| Upload limit per app | ✔ implemented (policing) | ◐ QoS throttle; installation verified in CI, rate not yet measured; applies per program, so a rule matching N programs allows N × the rate (A-35) | ✘ |
+| Upload limit per app | ✔ verified (queued with tc HTB; TCP and UDP 1 MB/s within ±15 %, no send errors, in the kernel harness; policing on interfaces with their own queueing) | ◐ QoS throttle; installation verified in CI, rate not yet measured; applies per program, so a rule matching N programs allows N × the rate (A-35) | ✘ |
 | Global limit (no app) | ✔ implemented | ✘ upload reported; download ✘ | ✘ |
 | Quota (block when used up) | ✔ implemented (engine tested; enforcement = block) | ✔ implemented (enforcement = block both directions) | ✘ |
 | Domain rule | ◐ addresses from DNS answers and lookups (see limits) | ◐ addresses from lookups only | ✘ |
@@ -61,14 +61,24 @@ what an ISP meters); `tcp_info` and EStats count TCP payload.
 | Containers / other network namespaces | ✘ not covered (A-32) | — | — |
 | Forwarded (router) traffic | ✘ host traffic only | ✘ | ✘ |
 
-### Policing, not shaping
+### Queued uploads, policed downloads
 
-Linux limits are *policing*: packets above the rate are dropped, which TCP answers by slowing down.
-It works in both directions without extra devices, but it is rougher than a queue: the first
-second can overshoot (the kernel's bucket holds one second of rate), UDP senders see drops, and
-very low rates (below about 1 Mbit/s) are uneven. True shaping (EDT pacing with `fq`, or HTB/IFB)
-is planned; see the backlog (B-6.2). Download "limits" act on packets that have already crossed the
-link; they slow the sender down, they can't prevent the bytes from arriving.
+Linux upload limits are *queued*: nwld puts a tc HTB tree (handle `4e57:`) on every interface
+that is up and still on the kernel's default queueing, with one class per upload limit, and the
+nftables table tags each limit's packets with its class (`meta priority`). Senders block as on a
+slower link instead of getting errors; in the kernel harness a UDP sender held to 1 MB/s saw no
+send errors, where policing gave it millions of `EPERM`s and a 30 % overshoot. Traffic no limit
+covers goes through an unlimited class. An interface someone else configured (SQM, a VPN's own
+setup) is left alone; uploads there are policed, and status says so. Traffic that two upload
+limits match is queued by the first and policed by the others. Needs `tc` (iproute2); without it
+uploads are policed. The tree is removed on clear, at start after a crash, and by the systemd
+unit's `ExecStopPost`.
+
+Download limits are *policing*: packets above the rate are dropped, which TCP answers by slowing
+down; the first second can overshoot (the kernel's bucket holds one second of rate), and UDP
+downloads lose packets. They act on packets that have already crossed the link: they slow the
+sender down, they can't prevent the bytes from arriving. Download queueing (IFB) is in the
+backlog (B-6.2).
 
 ## Safety and recovery
 

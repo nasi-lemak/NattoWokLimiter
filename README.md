@@ -49,7 +49,7 @@ There are three front ends over the same daemon:
 | Traffic of short-lived sockets and processes (a 30 ms `getent`) still credited | ✅ eBPF | ❌ |
 | Connection list: owner, state, rates, RTT, which rule applies | ✅ | ✅ (no RTT yet) |
 | Block an app / network / port (in, out or both) | ✅ nftables | ✅ Windows Firewall |
-| Bandwidth limits per app or network, download **and** upload | ✅ nftables policing | ⚠️ upload only (QoS policy) |
+| Bandwidth limits per app or network, download **and** upload | ✅ uploads queued (tc), downloads policed (nftables) | ⚠️ upload only (QoS policy) |
 | Data quotas per day/week/month, warning at 80%, auto-block when reached | ✅ | ✅ |
 | Schedules: rules active on chosen days and times (overnight windows too) | ✅ | ✅ |
 | Network rules: apply only on metered networks (phone hotspots, mobile data) or on named networks; mark any network metered | ✅ via NetworkManager | ✅ connection cost (untested) |
@@ -271,7 +271,9 @@ never reaches your ISP, and throttling it breaks local apps.
     crash. Without root, or with `--no-ebpf`, `tcp_info` gives TCP-only counters. To enforce,
     processes of targeted apps move into a child cgroup *inside their current cgroup*, so systemd
     units and desktop scopes still own them. One atomic nftables table then matches those sockets with
-    `socket cgroupv2` and drops or polices their packets, using shared named `limit` objects.
+    `socket cgroupv2` and drops or polices their packets, using shared named `limit` objects. Upload
+    limits are queued instead: the table tags each limit's packets with its class of a tc HTB tree
+    that nwld puts on every interface still on the kernel's default queueing (others keep policing).
   * **Windows**: sockets come from `GetExtendedTcpTable`/`GetExtendedUdpTable`, bytes from TCP
     extended statistics, and totals from `GetIfTable2`. Rules become Windows Firewall rules and QoS
     policies, installed by one PowerShell script and grouped under `NattoWokLimiter`.
@@ -339,9 +341,10 @@ exactly are reported per rule (`nwl status`, `nwl rules`, and in the app), never
 * **Linux**: per-app counts of every protocol need root (eBPF). Without it they cover TCP only, and
   the UI says so. With eBPF, counted bytes are IP packet sizes (payload plus headers, including
   retransmissions), which is what an ISP meters; the TCP-only fallback counts payload. A new process
-  of a limited app is classified within one tick (1 s by default). Limits police (drop
-  above the rate) instead of queueing. That works well for TCP, but the first second of a transfer can
-  exceed the limit, because the kernel's bucket holds one second of rate.
+  of a limited app is classified within one tick (1 s by default). Upload limits queue (tc HTB,
+  needs `tc` from iproute2), so senders slow down as on a slower link. Download limits police (drop
+  above the rate): that works well for TCP, but the first second can exceed the limit, because the
+  kernel's bucket holds one second of rate, and UDP downloads lose packets instead of slowing down.
 * **Linux**: app rules apply from the next sample (1 s), not the first packet; connections opened
   before a block are closed when it applies.
 * **Windows**: no download limits yet (they need a packet driver). Windows Firewall applies block

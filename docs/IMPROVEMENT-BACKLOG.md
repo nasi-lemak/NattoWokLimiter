@@ -183,7 +183,13 @@ Limits: until then the docs and UI say "not a first-packet firewall".
 
 **B-6.2 True shaping** · P1 · Evidence: A-30 · Acceptance: queue-based upload and download
 shaping (EDT/`fq` or HTB+IFB), no changes to unrelated qdiscs, TCP and UDP benchmarked ·
-Status: not started (policing today, documented) · Limits: ingress shaping only slows senders.
+Status: partial: uploads are queued (tc HTB, one class per limit rule, classified by nftables
+`meta priority`), only on interfaces still on the kernel's default queueing; others keep policing
+and say so. Removed on clear, at start after a crash and by `ExecStopPost`. Open: download
+shaping (IFB), and limits below the HTB timer's resolution · Limits: ingress shaping only slows
+senders · Verified: kernel harness in its own network namespace (TCP 1.00–1.04 MB/s and UDP
+0.97 MB/s for 1 MB/s, no send errors; someone else's qdisc untouched; nothing left after
+clear); packages CI checks the tree appears under the hardened unit and goes with the package.
 
 **B-6.3 eBPF loader evaluation** · P1 · Status: decided: keep the dependency-free raw loader
 (no toolchain or BTF needed); revisit if programs grow · Verified: kernel.

@@ -13,6 +13,7 @@ pub mod ebpf;
 pub mod netman;
 pub mod nft;
 pub mod procfs;
+pub mod shape;
 pub mod sockdiag;
 
 pub use cgroup::CgroupManager;
@@ -32,10 +33,11 @@ use crate::{
     EnforceReport, Enforcer, EnforcerOptions, Error, Monitor, MonitorOptions, Policy, Result, RuleGap,
 };
 use nwl_core::model::{ConnKey, Connection, ProcessInfo, Protocol, Snapshot};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use nwl_core::rules::RuleSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -356,6 +358,23 @@ pub struct LinuxEnforcer {
     verify_every: Duration,
     /// When the table was found changed outside NattoWok Limiter.
     tampered_at: Option<Instant>,
+    /// Upload queueing with tc (see [`shape`]); `None` without `tc`.
+    shaper: Option<Shaper>,
+}
+
+/// What tc holds for upload queueing.
+#[derive(Default)]
+struct Shaper {
+    /// Interfaces carrying our tree, all with `classes`.
+    shaped: BTreeSet<String>,
+    classes: Vec<shape::Class>,
+    /// Interfaces up at the last pass.
+    seen_up: BTreeSet<String>,
+    /// Up interfaces someone else configured, with their qdisc kind: left
+    /// to policing.
+    foreign: Vec<(String, String)>,
+    /// `fq_codel` leaves can be added (off after the first failure).
+    fq_codel: bool,
 }
 
 /// `nft` must answer within this; a hung `nft` must not freeze the engine.
@@ -381,6 +400,18 @@ impl LinuxEnforcer {
                 "nftables can't match sockets by cgroup (needs Linux 5.13+); app rules won't be enforced"
             );
         }
+        let shaper = tc_available().then(|| {
+            // Left behind by a crash: back to the kernel's default.
+            if let Ok(roots) = tc_roots() {
+                remove_trees(&roots);
+            }
+            Shaper { fq_codel: true, ..Default::default() }
+        });
+        if shaper.is_none() {
+            tracing::warn!(
+                "`tc` not found (install iproute2): upload limits drop packets instead of queueing them"
+            );
+        }
         Ok(Self {
             opts,
             cgroups,
@@ -390,7 +421,75 @@ impl LinuxEnforcer {
             verified_at: Instant::now(),
             verify_every: VERIFY_EVERY,
             tampered_at: None,
+            shaper,
         })
+    }
+
+    /// Brings tc in line with the upload limits: our tree on every up
+    /// interface still on default queueing. `recheck` looks at the kernel
+    /// even when nothing changed here (someone may have replaced a qdisc).
+    fn sync_shaping(&mut self, rules: &RuleSet, recheck: bool, warnings: &mut Vec<String>) {
+        let include_loopback = self.opts.include_loopback;
+        let Some(sh) = self.shaper.as_mut() else { return };
+        let classes = shape::classes(rules);
+        let up = if classes.is_empty() {
+            BTreeSet::new()
+        } else {
+            shape::up_interfaces(Path::new("/sys/class/net"), include_loopback)
+        };
+        let idle = classes.is_empty() && sh.classes.is_empty() && sh.shaped.is_empty();
+        if idle || (classes == sh.classes && up == sh.seen_up && !recheck) {
+            push_foreign(&sh.foreign, warnings);
+            return;
+        }
+        let roots = match tc_roots() {
+            Ok(roots) => roots,
+            Err(e) => {
+                warnings.push(format!(
+                    "can't read the interfaces' queueing setup ({e}); upload limits drop packets"
+                ));
+                return;
+            }
+        };
+        let mut shaped = BTreeSet::new();
+        let mut foreign = Vec::new();
+        for dev in &up {
+            let fresh = classes == sh.classes && sh.shaped.contains(dev);
+            match roots.get(dev) {
+                Some(shape::Root::Ours) if fresh => {
+                    shaped.insert(dev.clone());
+                }
+                Some(root @ (shape::Root::Ours | shape::Root::Default)) => {
+                    let batch = shape::install(dev, &classes, *root == shape::Root::Ours);
+                    match run_tc(&batch) {
+                        Ok(()) => {
+                            if sh.fq_codel && run_tc(&shape::leaves(dev, &classes)).is_err() {
+                                tracing::info!("fq_codel unavailable; upload queues use plain FIFOs");
+                                sh.fq_codel = false;
+                            }
+                            shaped.insert(dev.clone());
+                        }
+                        Err(e) => {
+                            // Don't leave half a tree; policing covers it.
+                            let _ = run_tc(&format!("qdisc del dev {dev} root\n"));
+                            warnings.push(format!(
+                                "upload queueing on {dev} failed ({e}); upload limits there drop packets instead"
+                            ));
+                        }
+                    }
+                }
+                Some(shape::Root::Other(kind)) => foreign.push((dev.clone(), kind.clone())),
+                None => {}
+            }
+        }
+        // Interfaces gone down (or every upload limit removed).
+        let gone: BTreeMap<String, shape::Root> = roots
+            .into_iter()
+            .filter(|(dev, root)| *root == shape::Root::Ours && !shaped.contains(dev))
+            .collect();
+        remove_trees(&gone);
+        push_foreign(&foreign, warnings);
+        *sh = Shaper { shaped, classes, seen_up: up, foreign, fq_codel: sh.fq_codel };
     }
 
     /// How often the installed table is checked (tests use zero).
@@ -407,6 +506,46 @@ impl LinuxEnforcer {
             return true; // can't tell; don't churn
         };
         out.status.success() && count_rules(&String::from_utf8_lossy(&out.stdout)) == self.installed_rules
+    }
+}
+
+fn tc_available() -> bool {
+    Command::new("tc")
+        .arg("-V")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn tc_roots() -> Result<BTreeMap<String, shape::Root>> {
+    let mut cmd = Command::new("tc");
+    cmd.args(["qdisc", "show"]);
+    crate::run_captured(cmd, NFT_TIMEOUT, "tc").map(|out| shape::parse_roots(&out))
+}
+
+fn run_tc(batch: &str) -> Result<()> {
+    let mut cmd = Command::new("tc");
+    cmd.args(["-batch", "-"]);
+    crate::run_piped(cmd, batch.as_bytes(), NFT_TIMEOUT, "tc")
+}
+
+/// Removes our tree from each device listed as ours, one at a time so one
+/// failure doesn't keep the others.
+fn remove_trees(roots: &BTreeMap<String, shape::Root>) {
+    for line in shape::remove_all(roots).lines() {
+        if let Err(e) = run_tc(&format!("{line}\n")) {
+            tracing::warn!("{line}: {e}");
+        }
+    }
+}
+
+fn push_foreign(foreign: &[(String, String)], warnings: &mut Vec<String>) {
+    for (dev, kind) in foreign {
+        warnings.push(format!(
+            "upload limits on {dev} drop packets above the rate instead of queueing them: it has its own \
+             queueing setup ({kind}), which is left alone"
+        ));
     }
 }
 
@@ -433,10 +572,20 @@ fn run_nft(script: &str) -> Result<()> {
 }
 
 /// The enforcer's capabilities, with or without cgroup matching in nftables.
-pub fn enforcer_capabilities(apps: bool) -> Vec<crate::Capability> {
+pub fn enforcer_capabilities(apps: bool, queueing: bool) -> Vec<crate::Capability> {
     use crate::{Capability as C, Support::*};
     let no_cgroup = "nftables here can't match cgroups (`socket cgroupv2`, Linux 5.13+): app rules are reported as not enforced";
     let policing = "policing: packets above the rate are dropped; sockets opened before the app was placed aren't limited";
+    let upload = if queueing {
+        "queued per rule (tc HTB) on interfaces still on default queueing, so senders slow down instead of \
+         getting errors; policed on interfaces with their own queueing setup; sockets opened before the app was \
+         placed aren't limited"
+    } else {
+        "policing (install iproute2 for queueing): packets above the rate are dropped and UDP senders get errors; \
+         sockets opened before the app was placed aren't limited"
+    };
+    let upload_check =
+        if queueing { "kernel test (TCP and UDP at 1 MB/s within 15 %, no send errors)" } else { "" };
     vec![
             if apps {
                 C::new("block_app", Yes, "nftables `socket cgroupv2`", "kernel test")
@@ -451,8 +600,17 @@ pub fn enforcer_capabilities(apps: bool) -> Vec<crate::Capability> {
             } else {
                 C::new("limit_download", No, no_cgroup, "")
             },
-            if apps { C::new("limit_upload", Partial, policing, "") } else { C::new("limit_upload", No, no_cgroup, "") },
-            C::new("limit_global", Partial, "policing", ""),
+            if apps {
+                C::new("limit_upload", Partial, upload, upload_check)
+            } else {
+                C::new("limit_upload", No, no_cgroup, "")
+            },
+            C::new(
+                "limit_global",
+                Partial,
+                if queueing { "uploads queued (tc HTB), downloads policed" } else { "policing" },
+                "",
+            ),
             C::new("quota", Yes, "a used-up quota becomes a block", ""),
             C::new("domain_rules", Partial, "addresses from this machine's DNS answers and lookups; shared addresses (CDNs) match other sites too", "kernel test (forged answers ignored)"),
             C::new("essential_traffic", Yes, "DHCP, DHCPv6, neighbour discovery, MLD, path MTU; the API on loopback", "kernel test"),
@@ -462,7 +620,7 @@ pub fn enforcer_capabilities(apps: bool) -> Vec<crate::Capability> {
 
 impl Enforcer for LinuxEnforcer {
     fn capabilities(&self) -> Vec<crate::Capability> {
-        enforcer_capabilities(self.cgroup_match)
+        enforcer_capabilities(self.cgroup_match, self.shaper.is_some())
     }
 
     fn name(&self) -> &'static str {
@@ -482,6 +640,8 @@ impl Enforcer for LinuxEnforcer {
             }
             BTreeMap::new()
         };
+        let recheck = self.installed.is_some() && self.verified_at.elapsed() >= self.verify_every;
+        self.sync_shaping(policy.rules, recheck, &mut report.warnings);
         let ruleset = nft::render(&nft::RenderInput {
             table: nft::TABLE,
             rules: policy.rules,
@@ -489,6 +649,10 @@ impl Enforcer for LinuxEnforcer {
             app_cgroups: &targets,
             include_loopback: self.opts.include_loopback,
             api_port: self.opts.api_port,
+            shaping: self
+                .shaper
+                .as_ref()
+                .map(|s| nft::Shaping { interfaces: &s.shaped, classes: &s.classes }),
         });
         let mut key = ruleset.clone();
         for cg in targets.values().flatten() {
@@ -528,6 +692,13 @@ impl Enforcer for LinuxEnforcer {
         self.installed = None;
         self.tampered_at = None;
         self.cgroups.release_all();
+        if let Some(sh) = self.shaper.as_mut() {
+            // Whatever the kernel lists as ours, not only what we remember.
+            if let Ok(roots) = tc_roots() {
+                remove_trees(&roots);
+            }
+            *sh = Shaper { fq_codel: sh.fq_codel, ..Default::default() };
+        }
         result
     }
 }

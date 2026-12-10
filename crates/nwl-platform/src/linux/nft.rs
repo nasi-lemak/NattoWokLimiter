@@ -14,10 +14,12 @@
 //! 4. drops for exhausted quotas;
 //! 5. access rules in order, `accept` / `drop`, first match wins.
 //!
-//! Egress is policed in the `output` hook, ingress in `input`. Policing
-//! (dropping above the rate) is used instead of queueing: TCP reacts to the
-//! drops by slowing down, and it works identically in both directions without
-//! an IFB device.
+//! Ingress is policed in the `input` hook: packets above the rate are
+//! dropped and TCP slows down. Egress is queued where possible: a `shape`
+//! chain puts each upload limit's traffic in its own tc class (see
+//! [`super::shape`]) on the shaped interfaces, and policing in `output`
+//! covers the rest (interfaces with their own queueing, traffic a second
+//! limit also matches).
 
 use nwl_core::model::Direction;
 use nwl_core::rules::{Action, Matcher, PortRange, Rule, RuleId, RuleSet};
@@ -43,6 +45,14 @@ pub struct RenderInput<'a> {
     pub app_cgroups: &'a BTreeMap<RuleId, Vec<CgroupRef>>,
     pub include_loopback: bool,
     pub api_port: Option<u16>,
+    /// Upload queueing, when tc classes are installed.
+    pub shaping: Option<Shaping<'a>>,
+}
+
+/// Interfaces carrying our tc tree and the class of each upload limit.
+pub struct Shaping<'a> {
+    pub interfaces: &'a std::collections::BTreeSet<String>,
+    pub classes: &'a [super::shape::Class],
 }
 
 /// Comment marking the always-accepted essential traffic.
@@ -65,13 +75,44 @@ pub fn render(input: &RenderInput<'_>) -> String {
         .filter(|r| matches!(r.action, Action::Quota { .. }) && input.exhausted_quotas.contains(&r.id));
     let access = enabled.iter().filter(|r| r.action.is_access());
 
+    let shaping = input.shaping.as_ref().filter(|s| !s.interfaces.is_empty() && !s.classes.is_empty());
+    let class_of = |id: RuleId| shaping.and_then(|s| s.classes.iter().find(|c| c.rule == id));
+    let shaped = shaping.map(|s| {
+        let names: Vec<String> = s.interfaces.iter().map(|i| format!("\"{i}\"")).collect();
+        set(&names)
+    });
+    let mut shape_chain = String::new();
     for rule in limits.chain(quotas).chain(access) {
         let cgroups = input.app_cgroups.get(&rule.id).map(Vec::as_slice).unwrap_or(&[]);
+        let class = class_of(rule.id).filter(|_| matches!(rule.action, Action::Limit { .. }));
+        if let Some(class) = class {
+            // First upload limit to match a packet queues it.
+            for sel in selectors(&rule.matcher, Hook::Output, cgroups) {
+                let sel = if sel.is_empty() { String::new() } else { format!("{sel} ") };
+                let _ = writeln!(
+                    shape_chain,
+                    "\t\t{sel}meta priority set {} return comment \"{}\"",
+                    class.id(),
+                    comment(rule)
+                );
+            }
+        }
         for (hook, out) in chains.iter_mut() {
             let Some(verdict) = verdict(rule, *hook, &mut objects) else { continue };
+            // A queued limit polices only what its queue doesn't hold:
+            // other interfaces, and traffic an earlier limit queues.
+            let guards = match (class, &shaped) {
+                (Some(class), Some(names)) if *hook == Hook::Output => vec![
+                    format!("oifname != {names} "),
+                    format!("oifname {names} meta priority != {} ", class.id()),
+                ],
+                _ => vec![String::new()],
+            };
             for sel in selectors(&rule.matcher, *hook, cgroups) {
                 let sel = if sel.is_empty() { String::new() } else { format!("{sel} ") };
-                let _ = writeln!(out, "\t\t{sel}{verdict} comment \"{}\"", comment(rule));
+                for guard in &guards {
+                    let _ = writeln!(out, "\t\t{sel}{guard}{verdict} comment \"{}\"", comment(rule));
+                }
             }
         }
     }
@@ -81,6 +122,11 @@ pub fn render(input: &RenderInput<'_>) -> String {
     // exists; the whole file is applied as one atomic transaction.
     let _ = writeln!(s, "table inet {0}\ndelete table inet {0}\ntable inet {0} {{", input.table);
     s.push_str(&objects);
+    if !shape_chain.is_empty() {
+        let _ = writeln!(s, "\tchain shape {{");
+        s.push_str(&shape_chain);
+        s.push_str("\t}\n");
+    }
     for (hook, body) in &chains {
         let (name, iface) = match hook {
             Hook::Output => ("output", "oifname"),
@@ -96,6 +142,9 @@ pub fn render(input: &RenderInput<'_>) -> String {
         }
         for (what, rule) in essential(*hook) {
             let _ = writeln!(s, "\t\t{rule} accept comment \"{ESSENTIAL}: {what}\"");
+        }
+        if *hook == Hook::Output && !shape_chain.is_empty() {
+            let _ = writeln!(s, "\t\tjump shape");
         }
         s.push_str(body);
         s.push_str("\t}\n");
@@ -261,7 +310,63 @@ mod tests {
             app_cgroups: &cgs,
             include_loopback: false,
             api_port: None,
+            shaping: None,
         })
+    }
+
+    #[test]
+    fn uploads_are_queued_on_shaped_interfaces_and_policed_elsewhere() {
+        let set = rules(
+            r#"[
+            {"id":2,"match":{"app":"curl"},"action":{"type":"limit","download":"1MB/s","upload":"100kB/s"}},
+            {"id":3,"match":{"remote":["10.0.0.0/8"]},"action":{"type":"limit","upload":"1MB/s"}}
+        ]"#,
+        );
+        let classes = super::super::shape::classes(&set);
+        let interfaces: std::collections::BTreeSet<String> = ["eth0".into(), "wlan0".into()].into();
+        let out = render(&RenderInput {
+            table: "nwltest",
+            rules: &set,
+            exhausted_quotas: &[],
+            app_cgroups: &BTreeMap::from([(2, vec![cg("a/nwl-curl-1", 2)])]),
+            include_loopback: false,
+            api_port: None,
+            shaping: Some(Shaping { interfaces: &interfaces, classes: &classes }),
+        });
+        let lines: Vec<&str> = out.lines().map(str::trim).collect();
+        let at = |l: &str| lines.iter().position(|x| *x == l).unwrap_or_else(|| panic!("missing {l}\n{out}"));
+        // The first limit to match queues the packet.
+        at(r#"socket cgroupv2 level 2 "a/nwl-curl-1" meta priority set 4e57:1 return comment "nwl rule 2""#);
+        at(r#"ip daddr 10.0.0.0/8 meta priority set 4e57:2 return comment "nwl rule 3""#);
+        // Output jumps there after loopback and essential traffic.
+        assert!(at("jump shape") > at(r#"oifname "lo" accept"#));
+        assert!(
+            at("jump shape")
+                < at(
+                    r#"socket cgroupv2 level 2 "a/nwl-curl-1" oifname != { "eth0", "wlan0" } limit name "r2_up" drop comment "nwl rule 2""#
+                )
+        );
+        // Policing stays for other interfaces and for traffic another
+        // limit queues; downloads are policed as before.
+        at(
+            r#"socket cgroupv2 level 2 "a/nwl-curl-1" oifname { "eth0", "wlan0" } meta priority != 4e57:1 limit name "r2_up" drop comment "nwl rule 2""#,
+        );
+        at(
+            r#"ip daddr 10.0.0.0/8 oifname { "eth0", "wlan0" } meta priority != 4e57:2 limit name "r3_up" drop comment "nwl rule 3""#,
+        );
+        at(r#"socket cgroupv2 level 2 "a/nwl-curl-1" limit name "r2_down" drop comment "nwl rule 2""#);
+        // Without shaped interfaces nothing changes.
+        let none = std::collections::BTreeSet::new();
+        let plain = render(&RenderInput {
+            table: "nwltest",
+            rules: &set,
+            exhausted_quotas: &[],
+            app_cgroups: &BTreeMap::from([(2, vec![cg("a/nwl-curl-1", 2)])]),
+            include_loopback: false,
+            api_port: None,
+            shaping: Some(Shaping { interfaces: &none, classes: &classes }),
+        });
+        assert!(!plain.contains("shape") && !plain.contains("meta priority"));
     }
 
     #[test]
@@ -329,6 +434,7 @@ table inet nwltest {
                 app_cgroups: &BTreeMap::new(),
                 include_loopback,
                 api_port: Some(7657),
+                shaping: None,
             })
         };
         let out = render(false);

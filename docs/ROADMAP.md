@@ -10,9 +10,8 @@ trade-offs stay visible.
   and police by socket owner, with the verdict decided at socket creation. That removes the
   one-tick window for new processes and the cgroup moves, and makes per-connection rules possible.
   Keep nftables as the fallback for older kernels.
-- **True shaping instead of policing.** EDT pacing (`skb->tstamp` plus the `fq` qdisc) from eBPF, or
-  HTB plus IFB as a non-eBPF path. Queueing is smoother than dropping, especially for UDP and for
-  limits below about 1 Mbit/s.
+- **Shaping downloads too.** Uploads are queued with tc HTB; downloads are still policed. An IFB
+  device (or EDT pacing from eBPF) would queue them as well.
 - **Priorities (NetBalancer-style).** Low, normal, high, or "only use idle bandwidth" per app. Needs
   shaping, and an estimate of link capacity measured from interface counters.
 - **Windows packet path.** WinDivert or a WFP callout driver for download limits, per-connection

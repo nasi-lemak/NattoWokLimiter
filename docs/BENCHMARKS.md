@@ -26,6 +26,8 @@ see "Not measured yet".
 | Start-up | **36 ms** from launch to `/api/health` answering | includes eBPF load, cgroup scan, state load |
 | Rule change → kernel | **18–34 ms** (10 runs, median ≈ 30 ms) | from starting `nwl add '<rule>'` (process start, sign-in, HTTP) until `nft list table inet nattowok` shows the rule |
 | Download limit accuracy | **960–982 kB/s** for a 1 MB/s limit (3 runs) | kernel harness (`tests/linux_enforce.rs`): TCP over loopback with `--include-loopback`, 2 s warm-up, 3 s measured |
+| Upload limit accuracy | TCP **1.005–1.044 MB/s**, UDP **0.969 MB/s** received for 1 MB/s (2 runs each), **no send errors** | same harness, in its own network namespace: uploads queued by the tc HTB tree on loopback; TCP 2 s warm-up, UDP 1 s, 2.6 s measured at the receiver |
+| Upload policing (before queueing), for comparison | UDP sender: **2.3 million `EPERM`** errors in 3 s, **1.30 MB/s** received for 1 MB/s | same UDP sender (Python, 1200-byte datagrams) against a bare nftables `limit … drop` in a throwaway network namespace |
 | Block | new connection times out | same harness |
 
 Scripts: the CPU/memory and latency scripts are short shell loops around the commands above; the
@@ -44,7 +46,7 @@ limit numbers come from the real-kernel test that CI runs on every push.
 ## Not measured yet
 
 * Throughput and latency overhead of monitoring on a real NIC at 100 Mbit/s, 1 Gbit/s, 2.5 Gbit/s+.
-* UDP limits (policing drops UDP; shaping is planned), and TCP vs UDP comparisons.
+* UDP download limits (policed), and limits on a real NIC rather than loopback.
 * Thousands of short-lived connections per second.
 * Disk writes per hour (statistics are saved every 30 s; size depends on history).
 * UI responsiveness and battery impact.

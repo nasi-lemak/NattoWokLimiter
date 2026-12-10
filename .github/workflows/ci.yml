@@ -214,6 +214,11 @@ jobs:
           nwl add '{"name":"ci block","match":{"app":"/usr/bin/nonexistent-ci-app"},"action":{"type":"block"}}'
           sleep 3
           sudo nft list table inet nattowok | grep -q 'nwl essential'
+          # Upload limits are queued with tc under the unit too (the app
+          # doesn't exist: the runner's own traffic is in the unlimited class).
+          nwl add '{"name":"ci upload","match":{"app":"/usr/bin/nonexistent-ci-app"},"action":{"type":"limit","upload":"1MB/s"}}'
+          sleep 3
+          tc qdisc show | grep -q 'htb 4e57:' || { tc qdisc show; nwl status; exit 1; }
           nwl status
           sudo journalctl -u nwld --no-pager | tail -n 20
           # The packaged nwld serves the web dashboard.
@@ -221,6 +226,7 @@ jobs:
           curl -sf -o /dev/null -w '%{content_type}\n' http://127.0.0.1:7657/nattowok_bg.wasm | grep -q application/wasm
           sudo apt-get remove -y nattowok-limiter
           ! systemctl is-active nwld
+          ! tc qdisc show | grep '4e57:'
       # Downloads for testing; kept a week. Uploading is a convenience, so a
       # full artifact quota on the account must not fail the build.
       - uses: actions/upload-artifact@v4

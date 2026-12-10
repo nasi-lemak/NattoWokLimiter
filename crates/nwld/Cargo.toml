@@ -64,7 +64,7 @@ Includes the nwld service (monitoring and enforcement with eBPF, cgroup v2 and n
 the nwl command-line client and the nattowok-limiter desktop app with tray icon and notifications. \
 The web dashboard is at http://127.0.0.1:7657 while the service runs."""
 depends = "$auto"
-recommends = "nftables, libxkbcommon-x11-0, libgl1"
+recommends = "nftables, iproute2, libxkbcommon-x11-0, libgl1"
 assets = [
     ["target/release/nwld", "usr/bin/", "755"],
     ["target/release/nwl", "usr/bin/", "755"],
@@ -125,3 +125,4 @@ fi
 
 [package.metadata.generate-rpm.recommends]
 nftables = "*"
+iproute-tc = "*"

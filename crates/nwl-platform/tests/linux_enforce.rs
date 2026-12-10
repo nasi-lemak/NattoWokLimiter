@@ -26,17 +26,51 @@ fn main() {
     println!("linux_enforce: skipped (not Linux)");
 }
 
-/// Client mode: `port,secs,warmup`. Waits so the enforcer can classify this
-/// process, downloads for `warmup` seconds without counting (the kernel's
-/// limiter starts with a full one-second bucket), then prints the bytes
-/// received during the next `secs` seconds, or `error ...`.
+/// Client mode: `mode,port,secs,warmup`. Waits so the enforcer can classify
+/// this process, then:
+///
+/// * `down`: downloads for `warmup` seconds without counting (the kernel's
+///   limiter starts with a full one-second bucket), then prints the bytes
+///   received during the next `secs` seconds, or `error ...`;
+/// * `up`: sends over TCP for `warmup + secs` seconds (the server counts);
+/// * `udp`: sends 1200-byte datagrams for `warmup + secs` seconds and prints
+///   how many sends failed.
 fn client(args: &str) {
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::time::Instant;
-    let parts: Vec<f64> = args.split(',').map(|p| p.parse().expect("numeric client arg")).collect();
+    let (mode, rest) = args.split_once(',').expect("client mode");
+    let parts: Vec<f64> = rest.split(',').map(|p| p.parse().expect("numeric client arg")).collect();
     let (port, secs, warmup) = (parts[0] as u16, parts[1], parts[2]);
     std::thread::sleep(Duration::from_millis(700));
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let end = Instant::now() + Duration::from_secs_f64(warmup + secs);
+    if mode == "up" {
+        let result = (|| -> std::io::Result<()> {
+            let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+            let buf = vec![0u8; 64 * 1024];
+            while Instant::now() < end {
+                s.write_all(&buf)?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => println!("ok"),
+            Err(e) => println!("error {e}"),
+        }
+        return;
+    }
+    if mode == "udp" {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let buf = [0u8; 1200];
+        let mut errors = std::collections::BTreeMap::<String, u64>::new();
+        while Instant::now() < end {
+            if let Err(e) = socket.send_to(&buf, addr) {
+                *errors.entry(e.to_string()).or_default() += 1;
+            }
+        }
+        println!("send errors: {errors:?}");
+        return;
+    }
     let result = (|| -> std::io::Result<u64> {
         let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
         s.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -74,7 +108,56 @@ mod e2e {
     use std::net::TcpListener;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
     use std::thread;
+
+    /// A TCP and a UDP server on the same port that count what they receive.
+    fn sink_forever(received: Arc<AtomicU64>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        let count = received.clone();
+        thread::spawn(move || {
+            let mut buf = vec![0u8; 65536];
+            while let Ok(n) = udp.recv(&mut buf) {
+                count.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        });
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let count = received.clone();
+                thread::spawn(move || {
+                    use std::io::Read;
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while let Ok(n @ 1..) = stream.read(&mut buf) {
+                        count.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// Puts this process in a network namespace of its own with only
+    /// loopback, so queueing set up on interfaces can't touch the host's.
+    fn isolate_network() {
+        // SAFETY: plain syscalls on a single-threaded process (no server
+        // threads yet), with a zeroed, correctly sized `ifreq`.
+        unsafe {
+            assert_eq!(libc::unshare(libc::CLONE_NEWNET), 0, "unshare(CLONE_NEWNET)");
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+            assert!(fd >= 0);
+            let mut req: libc::ifreq = std::mem::zeroed();
+            for (i, b) in b"lo".iter().enumerate() {
+                req.ifr_name[i] = *b as libc::c_char;
+            }
+            assert_eq!(libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut req), 0);
+            req.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+            assert_eq!(libc::ioctl(fd, libc::SIOCSIFFLAGS, &mut req), 0, "bring lo up");
+            libc::close(fd);
+        }
+    }
 
     fn serve_forever() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -102,6 +185,8 @@ mod e2e {
         enforcer: LinuxEnforcer,
         client: PathBuf,
         port: u16,
+        sink: u16,
+        received: Arc<AtomicU64>,
     }
 
     impl Harness {
@@ -112,8 +197,13 @@ mod e2e {
         /// Like `run`, with the client first placed in `cgroup` (a path
         /// under /sys/fs/cgroup), as systemd would have started it.
         fn run_in(&mut self, rules: &RuleSet, secs: f64, warmup: f64, cgroup: Option<&Path>) -> String {
+            self.spawn(rules, &format!("down,{},{secs},{warmup}", self.port), cgroup)
+        }
+
+        /// Starts the client with `args`, then applies `rules`.
+        fn spawn(&mut self, rules: &RuleSet, args: &str, cgroup: Option<&Path>) -> String {
             let child = Command::new(&self.client)
-                .env(CLIENT_ENV, format!("{},{secs},{warmup}", self.port))
+                .env(CLIENT_ENV, args)
                 .stdout(Stdio::piped())
                 .spawn()
                 .expect("spawn client");
@@ -136,6 +226,23 @@ mod e2e {
             String::from_utf8(out.stdout).unwrap().trim().to_string()
         }
 
+        /// Sends to the sink (`up` or `udp`) and returns what the client
+        /// printed and the bytes per second the sink received after
+        /// `warmup`.
+        fn send(&mut self, rules: &RuleSet, mode: &str, secs: f64, warmup: f64) -> (String, f64) {
+            let args = format!("{mode},{},{secs},{warmup}", self.sink);
+            let received = self.received.clone();
+            let measured = thread::spawn(move || {
+                // The client waits 0.7 s before sending (see `client`).
+                thread::sleep(Duration::from_secs_f64(0.9 + warmup));
+                let before = received.load(Ordering::Relaxed);
+                thread::sleep(Duration::from_secs_f64(secs - 0.4));
+                (received.load(Ordering::Relaxed) - before) as f64 / (secs - 0.4)
+            });
+            let out = self.spawn(rules, &args, None);
+            (out, measured.join().unwrap())
+        }
+
         fn bytes(&mut self, rules: &RuleSet, secs: f64, warmup: f64) -> f64 {
             let out = self.run(rules, secs, warmup);
             out.parse().unwrap_or_else(|_| panic!("client failed: {out}"))
@@ -154,10 +261,18 @@ mod e2e {
     }
 
     pub fn run() {
+        isolate_network();
         let enforcer = LinuxEnforcer::new(EnforcerOptions { include_loopback: true, ..Default::default() })
             .expect("enforcer available (root, nft, cgroup v2)");
         let client = client_binary();
-        let mut h = Harness { enforcer, client: client.clone(), port: serve_forever() };
+        let received = Arc::new(AtomicU64::new(0));
+        let mut h = Harness {
+            enforcer,
+            client: client.clone(),
+            port: serve_forever(),
+            sink: sink_forever(received.clone()),
+            received,
+        };
         let none = RuleSet::default();
         let app =
             |action: &str| rules(&format!(r#"{{"match":{{"app":"{CLIENT_NAME}"}},"action":{action}}}"#));
@@ -168,6 +283,49 @@ mod e2e {
         let secs = 3.0;
         let rate = h.bytes(&app(r#"{"type":"limit","download":"1MB/s"}"#), secs, 2.0) / secs;
         check("download limit 1 MB/s", (0.85e6..=1.15e6).contains(&rate), format!("{rate:.0} B/s"));
+
+        // Uploads are queued (tc), not dropped: senders slow down instead of
+        // getting errors.
+        let limit_up = app(r#"{"type":"limit","upload":"1MB/s"}"#);
+        let (out, rate) = h.send(&limit_up, "up", secs, 2.0);
+        check(
+            "upload limit 1 MB/s (TCP)",
+            out == "ok" && (0.85e6..=1.15e6).contains(&rate),
+            format!("{rate:.0} B/s, {out}"),
+        );
+        let queued = Command::new("tc").args(["qdisc", "show", "dev", "lo"]).output().unwrap();
+        let queued = String::from_utf8_lossy(&queued.stdout).into_owned();
+        check("uploads go through a queue", queued.contains("htb 4e57:"), queued.trim().to_string());
+        let (out, rate) = h.send(&limit_up, "udp", secs, 1.0);
+        check(
+            "upload limit 1 MB/s (UDP) without send errors",
+            out == "send errors: {}" && (0.8e6..=1.15e6).contains(&rate),
+            format!("{rate:.0} B/s, {out}"),
+        );
+
+        // An interface someone else set up is left alone (policing there).
+        h.enforcer.clear().unwrap();
+        let tc = |args: &str| Command::new("tc").args(args.split(' ')).output().unwrap();
+        assert!(tc("qdisc add dev lo root handle 1: pfifo").status.success());
+        let snap = Snapshot::default();
+        let report = h
+            .enforcer
+            .apply(&Policy {
+                rules: &limit_up,
+                exhausted_quotas: &[],
+                snapshot: &snap,
+                known_apps: &Default::default(),
+            })
+            .unwrap();
+        let lo = String::from_utf8_lossy(&tc("qdisc show dev lo").stdout).into_owned();
+        check(
+            "someone else's queueing is left alone",
+            lo.contains("pfifo 1:")
+                && report.warnings.iter().any(|w| w.contains("lo") && w.contains("pfifo")),
+            format!("{} / {:?}", lo.trim(), report.warnings),
+        );
+        h.enforcer.clear().unwrap();
+        assert!(tc("qdisc del dev lo root").status.success());
 
         let blocked = h.run(&app(r#"{"type":"block"}"#), 1.0, 0.0);
         check("block", blocked.starts_with("error"), blocked);
@@ -220,8 +378,11 @@ mod e2e {
         check("cleared", after > 20e6, format!("{after:.0} B in 1 s"));
         h.enforcer.clear().unwrap();
 
-        let leftovers = nft_tables().contains("nattowok") || has_nwl_cgroups(Path::new("/sys/fs/cgroup"));
-        check("no leftovers", !leftovers, "nft table and cgroups removed".into());
+        let qdiscs = Command::new("tc").args(["qdisc", "show"]).output().unwrap();
+        let leftovers = nft_tables().contains("nattowok")
+            || has_nwl_cgroups(Path::new("/sys/fs/cgroup"))
+            || String::from_utf8_lossy(&qdiscs.stdout).contains("4e57:");
+        check("no leftovers", !leftovers, "nft table, tc queues and cgroups removed".into());
         let _ = std::fs::remove_dir_all(client.parent().unwrap());
     }
 
