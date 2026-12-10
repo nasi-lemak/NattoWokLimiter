@@ -295,6 +295,15 @@ pub enum Answer {
     Once,
     /// Block it (adds a rule).
     Block,
+    /// Allow it for this many seconds, then ask again (`{"allow_for": 3600}`).
+    AllowFor(u64),
+    /// Block it for this many seconds (a rule that expires), then ask again.
+    BlockFor(u64),
+}
+
+impl Answer {
+    /// The longest a timed answer can last: 30 days.
+    pub const MAX_SECS: u64 = 30 * 24 * 3600;
 }
 
 /// Daemon settings (`GET/PUT /api/settings`).
@@ -654,4 +663,19 @@ pub struct SimulateResult {
     /// Things that change the picture: paused, monitor-only, no address for
     /// the domain, ...
     pub notes: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_in_json() {
+        let json = |a: Answer| serde_json::to_string(&a).unwrap();
+        assert_eq!(json(Answer::Allow), r#""allow""#, "the plain answers are unchanged");
+        assert_eq!(json(Answer::AllowFor(3600)), r#"{"allow_for":3600}"#);
+        let back: Answer = serde_json::from_str(r#"{"block_for":900}"#).unwrap();
+        assert_eq!(back, Answer::BlockFor(900));
+        assert!(serde_json::from_str::<Answer>(r#"{"allow_for":-1}"#).is_err());
+    }
 }

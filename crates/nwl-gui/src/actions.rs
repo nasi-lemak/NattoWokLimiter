@@ -123,6 +123,8 @@ pub fn request(target: &Target, action: &QuickAction) -> Option<Request> {
                 nwl_core::api::Answer::Allow => format!("Allowed {name}"),
                 nwl_core::api::Answer::Once => format!("Allowed {name} this time"),
                 nwl_core::api::Answer::Block => format!("Blocked {name}"),
+                nwl_core::api::Answer::AllowFor(secs) => format!("Allowed {name} for {}", how_long(*secs)),
+                nwl_core::api::Answer::BlockFor(secs) => format!("Blocked {name} for {}", how_long(*secs)),
             },
         },
     })
@@ -180,5 +182,27 @@ mod tests {
             "updates, never duplicates"
         );
         assert_eq!(request(&target(None, None), &QuickAction::RemoveLimit), None);
+    }
+}
+
+/// "15 minutes", "1 hour", "8 hours", "2 days".
+pub fn how_long(secs: u64) -> String {
+    let (n, unit) = match secs {
+        s if s >= 86_400 && s % 86_400 == 0 => (s / 86_400, "day"),
+        s if s >= 3600 && s % 3600 == 0 => (s / 3600, "hour"),
+        s => (s.div_ceil(60), "minute"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+#[cfg(test)]
+mod how_long_tests {
+    #[test]
+    fn durations_read_naturally() {
+        assert_eq!(super::how_long(900), "15 minutes");
+        assert_eq!(super::how_long(3600), "1 hour");
+        assert_eq!(super::how_long(28_800), "8 hours");
+        assert_eq!(super::how_long(172_800), "2 days");
+        assert_eq!(super::how_long(90), "2 minutes");
     }
 }

@@ -477,6 +477,7 @@ async fn run(
         .with_context(|| format!("binding {} (is another nwld running?)", args.listen))?;
     let mut engine = Engine::new(store, args.history)?;
     engine.set_count_loopback(args.include_loopback);
+    engine.set_api_port(args.listen.port());
     // Friendly names and icons. Also in the demo: its apps get the real
     // icons of the same apps installed here.
     engine.set_catalog(nwl_platform::appinfo::native_catalog(&state_dir));

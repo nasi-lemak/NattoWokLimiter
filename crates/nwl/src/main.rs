@@ -360,6 +360,9 @@ enum Cmd {
         app: String,
         #[arg(value_enum)]
         answer: AnswerArg,
+        /// Allow or block it only this long, then ask again: `15m`, `1h`, `2d`.
+        #[arg(long = "for", value_name = "DURATION", value_parser = parse_duration)]
+        lasting: Option<u64>,
     },
     /// Ready-made rule sets: list them, or add or remove one, e.g.
     /// `nwl preset add hotspot-saver`.
@@ -1201,20 +1204,31 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 );
             }
         }
-        Cmd::Answer { app, answer } => {
+        Cmd::Answer { app, answer, lasting } => {
             let prompts = c.get("/api/prompts")?;
             let found = prompts.as_array().into_iter().flatten().find(|p| {
                 p["app"].as_str() == Some(app.as_str())
                     || p["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&app))
             });
             let Some(p) = found else { bail!("no app called {app:?} is waiting; see `nwl ask`") };
-            let answer = match answer {
-                AnswerArg::Allow => "allow",
-                AnswerArg::Once => "once",
-                AnswerArg::Block => "block",
+            let answer = match (answer, lasting) {
+                (AnswerArg::Allow, None) => json!("allow"),
+                (AnswerArg::Once, None) => json!("once"),
+                (AnswerArg::Block, None) => json!("block"),
+                (AnswerArg::Allow, Some(secs)) => json!({ "allow_for": secs }),
+                (AnswerArg::Block, Some(secs)) => json!({ "block_for": secs }),
+                (AnswerArg::Once, Some(_)) => bail!("`once` lasts until nwld restarts; use `allow --for`"),
             };
             c.call("POST", "/api/prompts/answer", Some(json!({ "app": p["app"], "answer": answer })))?;
-            println!("{}: {answer}", p["name"].as_str().unwrap_or(""));
+            let said = match (&answer, lasting) {
+                (Value::String(word), _) => word.clone(),
+                (_, Some(secs)) => format!(
+                    "{} for {secs} s, then asked again",
+                    if answer.get("allow_for").is_some() { "allowed" } else { "blocked" }
+                ),
+                _ => answer.to_string(),
+            };
+            println!("{}: {said}", p["name"].as_str().unwrap_or(""));
         }
         Cmd::Preset { action, name } => {
             use nwl_core::presets::{Preset, PRESETS};

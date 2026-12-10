@@ -150,6 +150,24 @@ impl NwlApp {
                     if ui.add(block).on_hover_text("Adds a block rule for it").clicked() {
                         answer = Some(Answer::Block);
                     }
+                    // Decide for a while: asked again once the time is up.
+                    ui.menu_button("For a while…", |ui| {
+                        for secs in [900, 3600, 28_800] {
+                            let how = crate::actions::how_long(secs);
+                            if ui.button(format!("Allow for {how}")).clicked() {
+                                answer = Some(Answer::AllowFor(secs));
+                            }
+                        }
+                        ui.separator();
+                        for secs in [900, 3600, 28_800] {
+                            let how = crate::actions::how_long(secs);
+                            if ui.button(format!("Block for {how}")).clicked() {
+                                answer = Some(Answer::BlockFor(secs));
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Allow or block it for a while, then ask again");
                 });
             });
         if let Some(answer) = answer {

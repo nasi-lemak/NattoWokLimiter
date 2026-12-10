@@ -66,6 +66,8 @@ const PRUNE_SECS: i64 = 3600;
 pub struct Engine {
     /// Count localhost traffic in app statistics, usage and quotas.
     count_loopback: bool,
+    /// This daemon's API port: talking to it isn't using the network.
+    api_port: Option<u16>,
     resolver: Option<Resolver>,
     /// Bytes per remote address per app, for this session.
     remotes: RemoteTracker,
@@ -90,8 +92,9 @@ pub struct Engine {
     settings: DaemonSettings,
     /// New apps held until the user answers, oldest first.
     pending: Vec<Prompt>,
-    /// Apps allowed "this time": not asked again until nwld restarts.
-    allowed_once: std::collections::HashSet<AppId>,
+    /// Apps answered for a while: not asked again until this time (Unix
+    /// seconds), or with `None` ("this time") until nwld restarts.
+    not_asked: HashMap<AppId, Option<i64>>,
     /// Names of remote addresses from DNS answers; filled by the DNS
     /// watcher and forward lookups, read here.
     dns: Arc<Mutex<DnsCache>>,
@@ -255,6 +258,7 @@ impl Engine {
         let suppress_new_app_events = !store.exists(KNOWN_APPS);
         let mut engine = Self {
             count_loopback: false,
+            api_port: None,
             resolver: None,
             remotes: RemoteTracker::new(1000),
             spikes: SpikeDetector::default(),
@@ -267,7 +271,7 @@ impl Engine {
             network_source: String::new(),
             settings: store.recover(SETTINGS, &mut warnings).unwrap_or_default(),
             pending: Vec::new(),
-            allowed_once: Default::default(),
+            not_asked: Default::default(),
             identities: store.recover(IDENTITIES, &mut warnings).unwrap_or_default(),
             dns: Arc::default(),
             hasher: None,
@@ -469,6 +473,10 @@ impl Engine {
         self.resolver = Some(resolver);
     }
 
+    pub fn set_api_port(&mut self, port: u16) {
+        self.api_port = Some(port);
+    }
+
     pub fn set_count_loopback(&mut self, on: bool) {
         self.count_loopback = on;
         self.accountant.count_loopback = on;
@@ -516,7 +524,8 @@ impl Engine {
             Some((day, minute)) => rules.effective_at(day, minute, &self.network),
             None => rules.clone(),
         };
-        let now = chrono::Utc::now().timestamp();
+        // The engine's clock, which also removes expired rules.
+        let now = self.clock_utc.unwrap_or_else(|| chrono::Utc::now().timestamp());
         for rule in &mut effective.rules {
             rule.enabled &= !rule.expired(now);
         }
@@ -679,7 +688,7 @@ impl Engine {
             for p in std::mem::take(&mut self.pending) {
                 Arc::make_mut(&mut self.known_apps).insert(p.app);
             }
-            Arc::make_mut(&mut self.known_apps).extend(std::mem::take(&mut self.allowed_once));
+            Arc::make_mut(&mut self.known_apps).extend(std::mem::take(&mut self.not_asked).into_keys());
             self.refresh_effective();
         }
         self.settings = settings;
@@ -693,14 +702,40 @@ impl Engine {
     /// The user's answer about a new app.
     pub fn answer(&mut self, app: &AppId, answer: Answer) -> Result<(), String> {
         let i = self.pending.iter().position(|p| &p.app == app).ok_or("no app with this name is waiting")?;
+        if let Answer::AllowFor(secs) | Answer::BlockFor(secs) = answer {
+            if !(60..=Answer::MAX_SECS).contains(&secs) {
+                return Err("a timed answer lasts from a minute to 30 days".into());
+            }
+        }
         let prompt = self.pending.remove(i);
+        // The engine's clock (the last sample's), which also decides when
+        // the time is up.
+        let now = self.clock_utc.unwrap_or_else(|| chrono::Utc::now().timestamp());
         match answer {
             Answer::Allow => {
                 Arc::make_mut(&mut self.known_apps).insert(prompt.app);
             }
             // Not remembered: asked again after a restart.
             Answer::Once => {
-                self.allowed_once.insert(prompt.app);
+                self.not_asked.insert(prompt.app, None);
+            }
+            // Asked again once the time is up (if it is still running, it
+            // waits for the answer from then on).
+            Answer::AllowFor(secs) => {
+                self.not_asked.insert(prompt.app, Some(now.saturating_add(secs as i64)));
+            }
+            Answer::BlockFor(secs) => {
+                let until = now.saturating_add(secs as i64);
+                self.not_asked.insert(prompt.app.clone(), Some(until));
+                let rule = serde_json::json!({
+                    "name": format!("Block {} for now", prompt.name),
+                    "match": {"app": nwl_core::rules::glob_escape(&prompt.app.0)},
+                    "action": {"type": "block"},
+                    "expires_at": until,
+                });
+                let rule: Rule = serde_json::from_value(rule).map_err(|e| e.to_string())?;
+                let id = self.add_rule(rule).map_err(|e| e.to_string())?;
+                self.move_rule(id, 0).map_err(|e| e.to_string())?;
             }
             Answer::Block => {
                 Arc::make_mut(&mut self.known_apps).insert(prompt.app.clone());
@@ -924,11 +959,35 @@ impl Engine {
         let seen: Vec<AppId> = snap.processes.values().map(|p| p.app_id()).collect();
         self.learn_apps(seen);
         let mut asked = false;
+        let now_secs = now.timestamp();
+        self.not_asked.retain(|_, until| until.is_none_or(|t| t > now_secs));
+        // A program whose only connections are to this daemon's API (`nwl`,
+        // the desktop app, with loopback counted) isn't using the network:
+        // it is neither new nor asked about.
+        let api_only: std::collections::HashSet<u32> = {
+            let (mut api, mut other) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+            for c in snap.connections.iter() {
+                let Some(pid) = c.pid else { continue };
+                let to_api = self
+                    .api_port
+                    .zip(c.key.remote)
+                    .is_some_and(|(port, r)| r.ip().is_loopback() && r.port() == port);
+                if to_api {
+                    api.insert(pid)
+                } else {
+                    other.insert(pid)
+                };
+            }
+            api.difference(&other).copied().collect()
+        };
         for process in snap.processes.values() {
+            if api_only.contains(&process.pid) {
+                continue;
+            }
             let app = process.app_id();
-            // Waiting apps and apps allowed "this time" aren't known yet (and
-            // not new either): an answer or a restart decides.
-            let undecided = self.pending.iter().any(|p| p.app == app) || self.allowed_once.contains(&app);
+            // Waiting apps and apps answered for a while aren't known yet
+            // (and not new either): an answer, the time or a restart decides.
+            let undecided = self.pending.iter().any(|p| p.app == app) || self.not_asked.contains_key(&app);
             let unknown = !undecided && !self.known_apps.contains(&app);
             if unknown && !self.room_for_known_app(now.timestamp()) {
                 self.app_samples.insert(app, process.clone());
@@ -2614,6 +2673,68 @@ mod tests {
         e.set_settings(settings).unwrap();
         e.ingest(system(0), at(12));
         assert_eq!(e.prompts().len(), 1, "held when asked to");
+    }
+
+    #[test]
+    fn talking_only_to_the_api_is_not_using_the_network() {
+        let mut e = Engine::new(temp_store("ask-api"), 10).unwrap();
+        e.set_api_port(7657);
+        e.ingest(Snapshot::default(), at(12));
+        e.set_settings(DaemonSettings { ask_new_apps: true, ..DaemonSettings::default() }).unwrap();
+        let mut s = snap(0, 0, 0);
+        s.connections[0].key.remote = Some("127.0.0.1:7657".parse().unwrap());
+        e.ingest(s.clone(), at(12));
+        assert!(e.prompts().is_empty(), "nwl talking to nwld isn't asked about");
+        assert!(!e.events_since(0).iter().any(|ev| matches!(ev.kind, EventKind::NewApp { .. })));
+
+        // The same program reaching anything else is.
+        let mut other = s.connections[0].clone();
+        other.key.remote = Some("127.0.0.1:8000".parse().unwrap());
+        other.key.cookie = 2;
+        s.connections.push(other);
+        s.mono_ms = 1000;
+        e.ingest(s, at(12));
+        assert_eq!(e.prompts().len(), 1);
+    }
+
+    #[test]
+    fn answers_for_a_while_ask_again_when_the_time_is_up() {
+        let mut e = Engine::new(temp_store("ask-timed"), 10).unwrap();
+        e.ingest(Snapshot::default(), at(12));
+        e.set_settings(DaemonSettings { ask_new_apps: true, ..DaemonSettings::default() }).unwrap();
+        let steam = AppId("/opt/steam/steam".into());
+        let later = |mins: i64| at(12) + chrono::Duration::minutes(mins);
+        let mut ms = 0;
+        let mut tick = |e: &mut Engine, mins: i64| {
+            ms += 1000;
+            e.ingest(snap(ms, 0, 0), later(mins));
+        };
+        tick(&mut e, 0);
+        assert_eq!(e.prompts().len(), 1);
+
+        assert!(e.answer(&steam, Answer::AllowFor(10)).is_err(), "too short");
+        assert!(e.answer(&steam, Answer::AllowFor(Answer::MAX_SECS + 1)).is_err(), "too long");
+        assert_eq!(e.prompts().len(), 1, "a refused answer leaves it waiting");
+        e.answer(&steam, Answer::AllowFor(3600)).unwrap();
+        tick(&mut e, 30);
+        assert!(e.prompts().is_empty() && !e.apps()[0].blocked, "allowed for the hour");
+        tick(&mut e, 61);
+        assert_eq!(e.prompts().len(), 1, "asked again");
+        assert!(e.apps()[0].blocked, "and held until answered");
+
+        e.answer(&steam, Answer::BlockFor(900)).unwrap();
+        let block = e.rules.rules[0].clone();
+        assert_eq!(block.action, Action::Block { direction: Direction::Both });
+        assert!(block.expires_at.is_some(), "a rule that expires");
+        tick(&mut e, 70);
+        assert!(e.prompts().is_empty() && e.apps()[0].blocked, "blocked for now, not asked");
+        tick(&mut e, 77);
+        assert!(e.rules.get(block.id).is_none(), "the rule is gone");
+        assert_eq!(e.prompts().len(), 1, "asked again");
+
+        e.answer(&steam, Answer::Allow).unwrap();
+        tick(&mut e, 200);
+        assert!(e.prompts().is_empty(), "allowed for good");
     }
 
     #[test]
