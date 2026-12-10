@@ -104,6 +104,9 @@ pub struct Answer {
 #[derive(Debug, Default)]
 pub struct DnsCache {
     by_ip: HashMap<IpAddr, Vec<(String, i64)>>,
+    /// Changes whenever an address gains or loses a name, so callers can
+    /// keep what they derived from the cache until it does.
+    generation: u64,
 }
 
 impl DnsCache {
@@ -122,6 +125,7 @@ impl DnsCache {
             match names.iter_mut().find(|(n, _)| *n == name) {
                 Some(entry) => entry.1 = entry.1.max(expires),
                 None => {
+                    self.generation += 1;
                     if names.len() >= MAX_NAMES_PER_IP {
                         // Make room by dropping the name that expires first.
                         names.retain(|(_, e)| *e > now);
@@ -138,10 +142,22 @@ impl DnsCache {
 
     /// Drops expired answers.
     pub fn prune(&mut self, now: i64) {
+        let mut changed = false;
         self.by_ip.retain(|_, names| {
+            let before = names.len();
             names.retain(|(_, expires)| *expires > now);
+            changed |= names.len() != before;
             !names.is_empty()
         });
+        if changed {
+            self.generation += 1;
+        }
+    }
+
+    /// See the field: equal generations mean the same names and addresses
+    /// (answers may have expired since; [`prune`](Self::prune) bumps it).
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Names an address currently stands for, the name asked for first.
@@ -432,8 +448,18 @@ mod tests {
         assert_eq!(cache.addresses(&[p("*.example.net")], 1000).len(), 2);
         assert!(cache.addresses(&[p("ample.com")], 1000).is_empty(), "whole labels only");
         assert!(cache.names(ip, 1000 + 301).is_empty(), "expires (minimum 5 minutes)");
+        // The generation moves when names come or go, not when an answer
+        // is only seen again.
+        let seen = cache.generation();
+        for a in parse_response(&response()).unwrap() {
+            cache.insert(&a, 1100);
+        }
+        assert_eq!(cache.generation(), seen, "the same answer again");
         cache.prune(1000 + 301);
+        assert_eq!(cache.generation(), seen, "nothing expired yet (renewed at 1100)");
+        cache.prune(1100 + 301);
         assert!(cache.is_empty());
+        assert_ne!(cache.generation(), seen, "expired answers dropped");
         assert!(p("Ads.Example.com").matches("ads.example.com."));
         assert!(p("doubleclick.net").matches("stats.g.doubleclick.net"));
         assert!(!p("doubleclick.net").matches("notdoubleclick.net"));

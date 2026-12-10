@@ -646,7 +646,7 @@ impl RuleSet {
     /// (both conditions hold, like every other pair of conditions). A
     /// domain rule with no such address yet is disabled, since an empty
     /// `remote` would cover every address.
-    pub fn resolve_domains(&mut self, resolve: impl Fn(&[crate::dns::DomainPattern]) -> Vec<IpAddr>) {
+    pub fn resolve_domains(&mut self, mut resolve: impl FnMut(&[crate::dns::DomainPattern]) -> Vec<IpAddr>) {
         for rule in self.rules.iter_mut().filter(|r| !r.matcher.domains.is_empty()) {
             let networks = std::mem::take(&mut rule.matcher.remote);
             for ip in resolve(&rule.matcher.domains) {

@@ -95,6 +95,10 @@ pub struct Engine {
     /// Per-minute and per-hour traffic, machine-wide and per app.
     history: nwl_core::history::TrafficHistory,
     history_saved: Option<std::time::Instant>,
+    /// Addresses per list of domains, for the DNS cache generation they
+    /// were found in.
+    #[allow(clippy::type_complexity)]
+    resolved: (Option<u64>, HashMap<Vec<nwl_core::dns::DomainPattern>, Vec<std::net::IpAddr>>),
     /// Shared with [`PolicySnapshot`] so copying the policy stays cheap.
     known_apps: Arc<KnownApps>,
     snapshot: Snapshot,
@@ -246,6 +250,7 @@ impl Engine {
             usage: store.recover(USAGE, &mut warnings).unwrap_or_default(),
             history: store.recover(HISTORY, &mut warnings).unwrap_or_default(),
             history_saved: None,
+            resolved: (None, HashMap::new()),
             known_apps: Arc::new(store.recover(KNOWN_APPS, &mut warnings).unwrap_or_default()),
             store,
             snapshot: Snapshot::default(),
@@ -408,10 +413,18 @@ impl Engine {
         };
         // Apps waiting for an answer are blocked, before any other rule.
         // Domain rules apply to the addresses their domains resolve to now.
+        // This runs every tick; scanning the DNS cache again is only needed
+        // when it changed.
         {
             let now = chrono::Utc::now().timestamp();
             let dns = self.dns.lock().unwrap_or_else(|p| p.into_inner());
-            self.effective.resolve_domains(|patterns| dns.addresses(patterns, now));
+            if self.resolved.0 != Some(dns.generation()) {
+                self.resolved = (Some(dns.generation()), HashMap::new());
+            }
+            let resolved = &mut self.resolved.1;
+            self.effective.resolve_domains(|patterns| {
+                resolved.entry(patterns.to_vec()).or_insert_with(|| dns.addresses(patterns, now)).clone()
+            });
         }
         let waiting = self.pending.iter().enumerate().map(|(i, p)| Rule {
             id: WAITING_RULE_BASE + i as RuleId,
