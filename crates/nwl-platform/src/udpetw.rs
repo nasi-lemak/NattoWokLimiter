@@ -337,4 +337,17 @@ mod tests {
         assert!(book.gone(&totals, &open, CLOSED_RETAIN_MS * 2).1.iter().all(|f| f.0.pid == 21));
         assert!(forget.is_empty());
     }
+
+    /// Damaged and random records of every id: no panic.
+    #[test]
+    fn hostile_records_are_survived() {
+        let valid = vec![event(1, 2, [1, 1, 1, 1], [2, 2, 2, 2], 3, 4), [0u8; 44].to_vec()];
+        for (i, d) in nwl_core::garble::inputs(&valid, 64, 20_000, 0xe7).iter().enumerate() {
+            let id = [42, 43, 58, 59, 0, 44][i % 6];
+            if let Some(dg) = parse(id, d) {
+                assert!(d.len() >= if id < 58 { 20 } else { 44 });
+                assert_eq!(dg.sent, id % 2 == 0);
+            }
+        }
+    }
 }

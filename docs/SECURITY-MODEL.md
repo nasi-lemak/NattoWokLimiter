@@ -121,9 +121,9 @@ account is reported as a startup warning in the dashboard and `nwl status`. **Wi
   every file is written `0600`, to a temporary file that is synced and renamed, keeping the
   previous version as `.bak`. A damaged file falls back to its backup, or is set aside as
   `*.corrupt-<time>`; it never stops the daemon from starting.
-* Windows: `%ProgramData%\NattoWokLimiter`. **Open issue (A-06):** the directory inherits the
-  ProgramData ACL, so other users may be able to read it or plant files. Until fixed, treat
-  history on a shared Windows machine as readable by its users.
+* Windows: `%ProgramData%\NattoWokLimiter`. The service refuses a folder there that is a link or
+  belongs to another account, and sets a protected ACL (SYSTEM and Administrators only, nothing
+  inherited) before writing anything, its log included (A-06; Windows CI reads the ACL back).
 * Only one daemon can own a state directory (an exclusive lock), so two can't fight over the
   firewall.
 

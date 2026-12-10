@@ -16,6 +16,8 @@
 pub mod accounting;
 pub mod api;
 pub mod dns;
+#[doc(hidden)]
+pub mod garble;
 pub mod history;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod local_auth;

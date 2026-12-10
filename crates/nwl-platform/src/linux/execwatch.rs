@@ -228,4 +228,16 @@ mod tests {
         }
         panic!("no exec event for pid {pid}");
     }
+
+    /// Damaged and random datagrams: no panic, and never more events than
+    /// whole messages could hold.
+    #[test]
+    fn hostile_datagrams_are_survived() {
+        let mut two = message(CN_IDX_PROC, PROC_EVENT_EXEC, 101, 100);
+        two.extend(message(CN_IDX_PROC, PROC_EVENT_EXEC, 200, 200));
+        let valid = vec![message(CN_IDX_PROC, PROC_EVENT_EXEC, 5, 5), two];
+        for d in nwl_core::garble::inputs(&valid, 256, 30_000, 0xe8ec) {
+            assert!(parse(&d).len() <= d.len() / NLMSG_HDRLEN);
+        }
+    }
 }

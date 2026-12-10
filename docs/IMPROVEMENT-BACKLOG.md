@@ -68,8 +68,10 @@ Verified: unit · Limits: an admin can change everything.
 
 **B-4.3 Protect connection history** · P0 · Evidence: A-02, A-37, A-06 ·
 Acceptance: history readable only by authorized roles over the API and only by root on disk ·
-Status: partial: API done; Linux files `0600` in a `0700` directory (done, CI); Windows state
-directory ACL not set (A-06) · Verified: unit, CI (Linux) · Limits: Windows on shared machines.
+Status: done: API roles; Linux files `0600` in a `0700` directory owned by the unprivileged
+`nwld` account (CI); the Windows service refuses a state folder that is a link or someone
+else's and sets a protected ACL, SYSTEM and Administrators only (A-06, a26e5c4) · Verified: unit,
+CI on both (the Windows job reads the ACL back).
 
 **B-4.4 Privilege separation** · P0
 Evidence: overhaul §4.2 · Components: nwld, packaging · Depends on: B-5.x ·
@@ -480,7 +482,12 @@ no multi-gigabit links available here.
 
 **B-29.1 Security regression tests** · P0 · Status: partial: unauthorized changes, history
 access, rebinding, CSRF, malicious rule names (Windows), unsafe paths, corrupted state, second
-instance, external flush, PID reuse (unit); not: failed rollback, malformed network data fuzzing.
+instance, external flush, PID reuse (unit); malformed outside data: every parser that reads it
+(DNS answers, captured packets, sock_diag messages, process events, ETW records, the root
+helper's frames) gets 20,000–40,000 damaged and random inputs from a fixed seed
+(`nwl_core::garble`) and must not panic, loop or accept a malformed result; CNAME loops and
+chains past the limit have their own test. Not: failed rollback; coverage-guided fuzzing
+(cargo-fuzz needs nightly, so it isn't in CI).
 **B-29.2 Linux namespace-isolated tests** · P1 · Status: partial: the kernel harness runs in a
 network namespace of its own (7ddb6e2), on loopback, in CI; UDP upload limits covered; not
 covered: IPv6, download limits for UDP, a veth pair standing in for a real link.

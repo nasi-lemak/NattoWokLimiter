@@ -377,4 +377,28 @@ mod tests {
             .expect("listener listed");
         assert_eq!(listening.key.remote, None);
     }
+
+    /// Damaged and random kernel messages: no panic, whatever the
+    /// attribute lengths say.
+    #[test]
+    fn hostile_messages_are_survived() {
+        let mut msg = vec![0u8; INET_DIAG_MSG_LEN];
+        msg[0] = libc::AF_INET as u8;
+        msg[1] = 1;
+        msg[4..8].copy_from_slice(&[0x9c, 0x40, 0x01, 0xbb]);
+        msg[8..12].copy_from_slice(&[10, 0, 0, 2]);
+        msg[24..28].copy_from_slice(&[192, 0, 2, 1]);
+        let info = vec![7u8; 232];
+        msg.extend(((4 + info.len()) as u16).to_ne_bytes());
+        msg.extend(INET_DIAG_INFO.to_ne_bytes());
+        msg.extend(info);
+        let mut v6 = msg.clone();
+        v6[0] = libc::AF_INET6 as u8;
+        let sock = parse_diag_msg(&msg, Protocol::Tcp).unwrap();
+        assert_eq!(sock.bytes_recv, Some(u64::from_ne_bytes([7; 8])));
+        for (i, m) in nwl_core::garble::inputs(&[msg, v6], 400, 30_000, 0xd1a6).iter().enumerate() {
+            let proto = if i % 2 == 0 { Protocol::Tcp } else { Protocol::Udp };
+            let _ = parse_diag_msg(m, proto);
+        }
+    }
 }

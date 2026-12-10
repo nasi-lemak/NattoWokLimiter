@@ -254,4 +254,25 @@ mod tests {
         assert_eq!((pk.src_port, pk.dst_port, pk.payload), (40000, 53, &b"dns"[..]));
         assert!(Packet::parse(&p[..25]).is_none(), "truncated");
     }
+
+    /// Damaged and random packets: no panic, and the payload is always a
+    /// slice of the packet.
+    #[test]
+    fn hostile_packets_are_survived() {
+        let mut v4 = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 192, 0, 2, 53];
+        v4.extend_from_slice(&[0, 53, 0x9c, 0x40, 0, 0, 0, 0]);
+        v4.extend(response([1, 2], 3));
+        let mut v6 = vec![0x60, 0, 0, 0, 0, 0, 17, 64];
+        v6.extend([0x20, 1, 0x0d, 0xb8].iter().chain(&[0; 11]).chain(&[0x35]));
+        v6.extend([0x20, 1, 0x0d, 0xb8].iter().chain(&[0; 11]).chain(&[2]));
+        v6.extend_from_slice(&[0, 53, 0x9c, 0x40, 0, 0, 0, 0]);
+        v6.extend(response([1, 2], 3));
+        for p in nwl_core::garble::inputs(&[v4, v6], 200, 30_000, 0x5eed) {
+            if let Some(pk) = Packet::parse(&p) {
+                assert!(pk.payload.len() + 8 <= p.len());
+                let _ = nwl_core::dns::header(pk.payload);
+                let _ = nwl_core::dns::parse_response(pk.payload);
+            }
+        }
+    }
 }

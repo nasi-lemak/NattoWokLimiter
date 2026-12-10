@@ -466,4 +466,66 @@ mod tests {
         assert!(p("ads*.example.net").matches("ads2.example.net"));
         assert!(p("example.com").is_valid() && !p("exa mple.com").is_valid() && !p("").is_valid());
     }
+
+    /// Damaged and random messages: no panic, no hang, and whatever is
+    /// accepted is a well-formed answer.
+    #[test]
+    fn hostile_messages_are_survived() {
+        let mut unanswered = response();
+        unanswered[3] = 0x83; // NXDOMAIN
+        let valid = vec![response(), unanswered];
+        let mut accepted = 0;
+        for msg in crate::garble::inputs(&valid, 600, 40_000, 0xd5) {
+            let _ = header(&msg);
+            let Some(answers) = parse_response(&msg) else { continue };
+            for a in &answers {
+                accepted += 1;
+                assert!(!a.names.is_empty() && a.names.len() <= MAX_CHAIN, "{a:?}");
+                for name in &a.names {
+                    assert!(name.len() <= 64 * 64, "{name}");
+                    assert!(
+                        name.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b)),
+                        "{name:?}"
+                    );
+                }
+            }
+        }
+        assert!(accepted > 0, "some damaged copies still parse");
+    }
+
+    /// A name that points at itself, and a chain of CNAMEs longer than the
+    /// limit.
+    #[test]
+    fn loops_and_long_chains_are_bounded() {
+        let m = [0, 1, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 12, 0, 1, 0, 1];
+        assert!(header(&m).is_none() && parse_response(&m).is_none());
+        // n0 → n1 → ... → nN, each a CNAME of the next, then an A record
+        // for nN.
+        let chain = |n: usize| {
+            let label = |i: usize| {
+                let l = format!("n{i}");
+                let mut v = vec![l.len() as u8];
+                v.extend_from_slice(l.as_bytes());
+                v.push(0);
+                v
+            };
+            let mut m = vec![0, 1, 0x81, 0x80, 0, 1, 0, n as u8 + 1, 0, 0, 0, 0];
+            m.extend(label(0));
+            m.extend_from_slice(&[0, 1, 0, 1]);
+            for i in 0..n {
+                m.extend(label(i));
+                m.extend_from_slice(&[0, 5, 0, 1, 0, 0, 0, 60]);
+                let target = label(i + 1);
+                m.extend_from_slice(&(target.len() as u16).to_be_bytes());
+                m.extend(target);
+            }
+            m.extend(label(n));
+            m.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+            parse_response(&m).unwrap()
+        };
+        assert_eq!(chain(MAX_CHAIN - 1)[0].names.len(), MAX_CHAIN);
+        // Past the followed part of the chain: not believed.
+        assert!(chain(40).is_empty());
+    }
 }

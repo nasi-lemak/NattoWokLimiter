@@ -587,6 +587,41 @@ mod tests {
         assert!(read_frame::<Request>(&mut b, MAX_REQUEST).unwrap().is_none());
     }
 
+    /// Damaged and random frames, as a compromised worker could send: each
+    /// is read or refused, never a panic.
+    #[test]
+    fn hostile_frames_are_refused() {
+        let frame = |value: &Request| {
+            let mut v = Vec::new();
+            write_frame(&mut v, value).unwrap();
+            v
+        };
+        let rule = Rule {
+            id: 7,
+            name: "no curl".into(),
+            enabled: true,
+            matcher: Matcher { app: Some(AppPattern("*curl*".into())), ..Matcher::default() },
+            action: Action::Block { direction: Direction::Both },
+            schedule: None,
+            network: None,
+            expires_at: None,
+            unconfirmed: None,
+        };
+        let valid = vec![
+            frame(&Request::Close { key: key() }),
+            frame(&Request::Apply { rules: vec![rule], exhausted: vec![] }),
+            frame(&Request::Dns),
+        ];
+        let mut read = 0;
+        for input in nwl_core::garble::inputs(&valid, 128, 20_000, 0xf8a3) {
+            let mut r = &input[..];
+            while let Ok(Some(_)) = read_frame::<Request>(&mut r, MAX_REQUEST) {
+                read += 1;
+            }
+        }
+        assert!(read > 0, "undamaged frames are read");
+    }
+
     /// The worker's stand-ins drive the helper's real backends (simulated
     /// here) over the socket pair.
     #[test]
