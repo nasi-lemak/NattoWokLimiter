@@ -53,6 +53,19 @@ pub fn process_info(proc_root: &Path, pid: u32) -> Option<ProcessInfo> {
     Some(ProcessInfo { pid, name, exe, uid: Some(meta.uid()) })
 }
 
+/// When a process started, in clock ticks since boot (field 22 of
+/// `/proc/<pid>/stat`). Together with the pid it names one process: a pid
+/// reused by a later process has a later start time.
+pub fn start_time(proc_root: &Path, pid: u32) -> Option<u64> {
+    parse_start_time(&fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?)
+}
+
+fn parse_start_time(stat: &str) -> Option<u64> {
+    // The name (field 2) is in parentheses and may contain spaces or ')'.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_ascii_whitespace().nth(19)?.parse().ok()
+}
+
 /// The kernel appends " (deleted)" when the binary was replaced, as happens
 /// during package upgrades; the app is still the same.
 fn clean_exe(path: PathBuf) -> PathBuf {
@@ -110,6 +123,14 @@ mod tests {
     #[test]
     fn strips_deleted_suffix() {
         assert_eq!(clean_exe("/usr/bin/foo (deleted)".into()), PathBuf::from("/usr/bin/foo"));
+    }
+
+    #[test]
+    fn start_times() {
+        let stat = "4242 (a) b) c) S 1 4242 4242 0 -1 4194560 100 0 0 0 5 3 0 0 20 0 1 0 987654 1000 10";
+        assert_eq!(parse_start_time(stat), Some(987654));
+        assert_eq!(parse_start_time("4242 (short) S 1"), None);
+        assert!(start_time(Path::new("/proc"), std::process::id()).is_some());
     }
 
     #[test]

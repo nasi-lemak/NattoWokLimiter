@@ -51,7 +51,8 @@ pub struct LinuxMonitor {
     known: HashMap<u64, KnownSocket>,
     /// Recently seen processes, so one that exits right after its last
     /// transfer is still named.
-    recent_processes: HashMap<u32, (ProcessInfo, u64)>,
+    /// With each: when it was last seen (monotonic ms) and its start time.
+    recent_processes: HashMap<u32, (ProcessInfo, u64, Option<u64>)>,
     warnings: Vec<String>,
 }
 
@@ -59,6 +60,9 @@ pub struct LinuxMonitor {
 struct KnownSocket {
     key: ConnKey,
     pid: Option<u32>,
+    /// The owner's start time, so a pid reused by another process after the
+    /// owner exited isn't taken for it.
+    born: Option<u64>,
     /// Counters when last reported.
     reported: (u64, u64),
     /// Monotonic ms of the last change of its counters.
@@ -113,11 +117,12 @@ impl LinuxMonitor {
         }
         let info = match procfs::process_info(&self.proc_root, pid) {
             Some(info) => {
-                self.recent_processes.insert(pid, (info.clone(), snap.mono_ms));
+                let born = procfs::start_time(&self.proc_root, pid);
+                self.recent_processes.insert(pid, (info.clone(), snap.mono_ms, born));
                 info
             }
             None => match (self.recent_processes.get(&pid), comm) {
-                (Some((info, _)), _) => info.clone(),
+                (Some((info, ..)), _) => info.clone(),
                 // Exited before we ever saw it (e.g. a 30 ms `getent`): use
                 // the name, and the executable of another recent process of
                 // that name so it groups with the same application.
@@ -125,8 +130,8 @@ impl LinuxMonitor {
                     let exe = self
                         .recent_processes
                         .values()
-                        .find(|(p, _)| p.name == name)
-                        .and_then(|(p, _)| p.exe.clone());
+                        .find(|(p, ..)| p.name == name)
+                        .and_then(|(p, ..)| p.exe.clone());
                     ProcessInfo { pid, name, exe, uid: None }
                 }
                 (None, None) => return false,
@@ -134,6 +139,20 @@ impl LinuxMonitor {
         };
         snap.processes.insert(pid, info);
         true
+    }
+
+    /// The start time recorded for `pid` this sample (or while it lived).
+    fn born(&self, pid: u32) -> Option<u64> {
+        self.recent_processes.get(&pid).and_then(|r| r.2)
+    }
+
+    /// Whether `pid` still names the process that started at `born`: it
+    /// does unless a process with that pid started at another time (the
+    /// owner exited and the pid was reused).
+    fn same_process(&self, pid: u32, born: Option<u64>) -> bool {
+        let Some(born) = born else { return true };
+        let now = procfs::start_time(&self.proc_root, pid).or_else(|| self.born(pid));
+        now.is_none_or(|t| t == born)
     }
 }
 
@@ -231,16 +250,19 @@ impl Monitor for LinuxMonitor {
             let pid = pid.filter(|&p| self.process(&mut snap, p, comm.clone()));
             let (bytes_sent, bytes_recv) = match counter {
                 Some(c) => {
+                    let born = pid.and_then(|p| self.born(p));
                     let known = self.known.entry(cookie).or_insert(KnownSocket {
                         key: s.key.clone(),
                         pid,
+                        born,
                         reported: (0, 0),
                         changed_ms: mono_ms,
                     });
                     if known.reported != (c.tx, c.rx) {
                         known.changed_ms = mono_ms;
                     }
-                    (known.key, known.pid, known.reported) = (s.key.clone(), pid, (c.tx, c.rx));
+                    (known.key, known.pid, known.born, known.reported) =
+                        (s.key.clone(), pid, born, (c.tx, c.rx));
                     (Some(c.tx), Some(c.rx))
                 }
                 None if read_failed => (None, None),
@@ -276,6 +298,7 @@ impl Monitor for LinuxMonitor {
                         cookie,
                     },
                     pid: Some(c.tgid).filter(|&t| t != 0),
+                    born: None,
                     reported: (0, 0),
                     changed_ms: mono_ms,
                 });
@@ -284,8 +307,12 @@ impl Monitor for LinuxMonitor {
                 }
                 known.reported = (c.tx, c.rx);
                 known.changed_ms = mono_ms;
-                let (key, pid) = (known.key.clone(), known.pid);
-                let pid = pid.filter(|&p| self.process(&mut snap, p, c.comm()));
+                let (key, pid, born) = (known.key.clone(), known.pid, known.born);
+                // A reused pid belongs to another program now: the bytes
+                // stay unattributed rather than go to the wrong one.
+                let pid = pid
+                    .filter(|&p| self.same_process(p, born))
+                    .filter(|&p| self.process(&mut snap, p, c.comm()));
                 snap.connections.push(Connection {
                     key,
                     state: None,
@@ -309,7 +336,7 @@ impl Monitor for LinuxMonitor {
                 keep
             });
         }
-        self.recent_processes.retain(|_, (_, seen)| mono_ms.saturating_sub(*seen) <= PROCESS_RETAIN_MS);
+        self.recent_processes.retain(|_, (_, seen, _)| mono_ms.saturating_sub(*seen) <= PROCESS_RETAIN_MS);
         snap.interfaces = procfs::interface_counters(&self.proc_root);
         Ok(snap)
     }
@@ -509,6 +536,37 @@ impl Enforcer for LinuxEnforcer {
 mod tests {
     use super::*;
     use std::net::UdpSocket;
+
+    #[test]
+    fn a_reused_pid_is_not_the_old_owner() {
+        let root = std::env::temp_dir().join(format!("nwl-proc-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("77")).unwrap();
+        let stat = |start: u64| format!("77 (app) S 1 77 77 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {start} 0 0");
+        std::fs::write(root.join("77/stat"), stat(500)).unwrap();
+        let mut m = LinuxMonitor {
+            proc_root: root.clone(),
+            start: Instant::now(),
+            owners: HashMap::new(),
+            counters: None,
+            known: HashMap::new(),
+            recent_processes: HashMap::new(),
+            warnings: Vec::new(),
+        };
+        assert!(m.same_process(77, Some(500)));
+        assert!(m.same_process(77, None), "nothing recorded: nothing to contradict");
+        // The owner exited and pid 77 now names a later process.
+        std::fs::write(root.join("77/stat"), stat(900)).unwrap();
+        assert!(!m.same_process(77, Some(500)));
+        // Gone from /proc: what was remembered while it lived decides.
+        std::fs::remove_dir_all(root.join("77")).unwrap();
+        assert!(m.same_process(77, Some(500)), "exited, nothing else known");
+        let info = ProcessInfo { pid: 77, name: "later".into(), exe: None, uid: None };
+        m.recent_processes.insert(77, (info, 0, Some(900)));
+        assert!(!m.same_process(77, Some(500)), "the remembered process is the later one");
+        assert!(m.same_process(77, Some(900)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// A socket that opens, transfers and closes between two samples is
     /// still counted and attributed. Needs root (eBPF); skipped otherwise.
