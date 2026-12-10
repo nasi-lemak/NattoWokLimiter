@@ -19,6 +19,43 @@ use std::path::{Path, PathBuf};
 
 const PREFIX: &str = "nwl-";
 
+/// Set on every cgroup nwld creates, so cleanup never touches a cgroup that
+/// merely has a similar name. `trusted.` attributes can only be set with
+/// CAP_SYS_ADMIN, so an unprivileged user can't mark their own cgroup to
+/// make nwld remove or empty it.
+const MARK: &str = "trusted.nattowok_limiter";
+
+/// Whether a cgroup folder carries [`MARK`]. `None`: the file system can't
+/// tell (no xattr support), so the caller decides by name as before.
+fn marked(path: &Path) -> Option<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let name = std::ffi::CString::new(MARK).ok()?;
+    // SAFETY: valid C strings; a null buffer of size 0 only asks for the length.
+    let n = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+    if n >= 0 {
+        return Some(true);
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(libc::ENODATA) => Some(false),
+        Some(libc::ENOTSUP) => None,
+        _ => Some(false),
+    }
+}
+
+fn mark(path: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let name = std::ffi::CString::new(MARK)?;
+    // SAFETY: valid C strings and a one-byte value.
+    let r = unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), b"1".as_ptr().cast(), 1, 0) };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 pub struct CgroupManager {
     /// Where the cgroup2 hierarchy is mounted.
     mount: PathBuf,
@@ -62,6 +99,39 @@ impl CgroupManager {
         CgroupRef {
             path: format!("{}{}", self.nft_prefix, rel),
             level: rel.split('/').filter(|c| !c.is_empty()).count(),
+        }
+    }
+
+    /// Whether a cgroup named like ours was made by nwld: created in this
+    /// run, or marked by an earlier one.
+    fn is_ours(&self, cg: &str) -> bool {
+        self.managed.contains(cg) || marked(&self.fs_path(cg)).unwrap_or(true)
+    }
+
+    /// Creates an app cgroup and marks it as nwld's. A folder that already
+    /// exists without the mark belongs to someone else and is not used.
+    fn create(&self, cg: &str) -> io::Result<()> {
+        let path = self.fs_path(cg);
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if !self.is_ours(cg) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "a control group with this name exists and wasn't made by nwld",
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        match mark(&path) {
+            Ok(()) => Ok(()),
+            // Without xattr support cleanup goes by name, as it always did.
+            Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => Ok(()),
+            Err(e) => {
+                let _ = fs::remove_dir(&path);
+                Err(e)
+            }
         }
     }
 
@@ -114,7 +184,7 @@ impl CgroupManager {
                 })
                 .unwrap_or_default();
             let Some(app) = process.filter(|_| !matched.is_empty()).map(|p| p.app_id()) else {
-                if in_ours {
+                if in_ours && self.is_ours(&current) {
                     let _ = self.move_pid(pid, &parent);
                 }
                 continue;
@@ -140,9 +210,7 @@ impl CgroupManager {
             }
             let desired = join_cg(&parent, &app_slug(&app));
             if current != desired {
-                if let Err(e) =
-                    fs::create_dir_all(self.fs_path(&desired)).and_then(|_| self.move_pid(pid, &desired))
-                {
+                if let Err(e) = self.create(&desired).and_then(|_| self.move_pid(pid, &desired)) {
                     // ESRCH: exited meanwhile. Anything else is worth reporting.
                     if e.raw_os_error() != Some(libc::ESRCH) {
                         warnings.push(format!("cannot move pid {pid} ({app}) into {desired}: {e}"));
@@ -184,12 +252,15 @@ impl CgroupManager {
         self.release_stale();
     }
 
-    /// Releases `nwl-*` cgroups left behind by a previous run.
+    /// Releases cgroups left behind by a previous run: `nwl-*` folders that
+    /// carry nwld's mark (or, where marks aren't supported, by name).
     pub fn release_stale(&mut self) {
         let mut found = Vec::new();
         walk(&self.mount, "/", &mut found);
         for cg in found {
-            self.release(&cg);
+            if self.is_ours(&cg) {
+                self.release(&cg);
+            }
         }
     }
 }
@@ -294,6 +365,36 @@ mod tests {
                       31 30 0:27 / /sys/fs/cgroup/unified rw - cgroup2 cgroup2 rw\n";
         assert_eq!(find_cgroup2_mount(hybrid), Some(PathBuf::from("/sys/fs/cgroup/unified")));
         assert_eq!(find_cgroup2_mount("1 2 0:1 / / rw - ext4 /dev/sda rw\n"), None);
+    }
+
+    #[test]
+    fn cleanup_only_touches_cgroups_nwld_made() {
+        let root = std::env::temp_dir().join(format!("nwl-cgroup-mark-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("user/nwl-mine-1")).unwrap();
+        let manager = || CgroupManager {
+            mount: root.clone(),
+            nft_prefix: String::new(),
+            proc_root: root.join("proc"),
+            managed: BTreeSet::new(),
+        };
+        let first = manager();
+        if let Err(e) = first.create("/user/nwl-app-00000001") {
+            // trusted.* needs CAP_SYS_ADMIN and a file system with xattrs.
+            eprintln!("skipped: can't mark a folder here ({e})");
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        assert_eq!(marked(&root.join("user/nwl-app-00000001")), Some(true));
+        assert_eq!(marked(&root.join("user/nwl-mine-1")), Some(false));
+
+        // A later run: only the marked folder is cleaned up.
+        let mut second = manager();
+        assert!(second.create("/user/nwl-mine-1").is_err(), "someone else's folder isn't adopted");
+        second.release_stale();
+        assert!(!root.join("user/nwl-app-00000001").exists());
+        assert!(root.join("user/nwl-mine-1").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
