@@ -45,7 +45,7 @@ There are three front ends over the same daemon:
 
 | Feature | Linux | Windows |
 |---|---|---|
-| Live per-app download/upload rates, session totals | ✅ every protocol incl. UDP/QUIC, exact per socket (eBPF; TCP-only fallback without root) | ✅ TCP (EStats, run as Administrator) |
+| Live per-app download/upload rates, session totals | ✅ every protocol incl. UDP/QUIC, exact per socket (eBPF; TCP-only fallback without root) | ✅ TCP (EStats) and UDP/QUIC (ETW, payload bytes), run as Administrator |
 | Traffic of short-lived sockets and processes (a 30 ms `getent`) still credited | ✅ eBPF | ❌ |
 | Connection list: owner, state, rates, RTT, which rule applies | ✅ | ✅ (no RTT yet) |
 | Block an app / network / port (in, out or both) | ✅ nftables | ✅ Windows Firewall |
@@ -366,7 +366,7 @@ exactly are reported per rule (`nwl status`, `nwl rules`, and in the app), never
 ## Roadmap
 
 See [docs/ROADMAP.md](docs/ROADMAP.md). The big ones: enforcement in eBPF (instant classification,
-true shaping and priorities), a Windows packet driver for download limits and UDP counts,
+true shaping and priorities), a Windows packet driver for download limits,
 per-network rule profiles, and fingerprint-pinned rules.
 
 ## Development

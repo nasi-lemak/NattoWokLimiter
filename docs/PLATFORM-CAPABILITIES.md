@@ -27,8 +27,8 @@ pill). A rule is never translated into a broader or narrower one without saying 
 |---|---|---|---|---|
 | Sockets and owning process | ✔ verified (sock_diag + `/proc`) | ✔ verified | ✔ implemented (IP Helper, TCP + UDP tables, IPv4 + IPv6) | ✘ |
 | Per-app TCP bytes | ✔ verified (eBPF per-socket counters) | ✔ verified (`tcp_info`, payload bytes) | ◐ TCP EStats (needs Administrator; connections seen after start) | ✘ |
-| Per-app UDP / QUIC bytes | ✔ verified (eBPF) | ✘ | ✘ (A-19; needs ETW or WFP) | ✘ |
-| Short-lived sockets (open and close between samples) | ✔ verified (`short_lived_sockets_are_attributed`) | ✘ | ✘ | ✘ |
+| Per-app UDP / QUIC bytes | ✔ verified (eBPF) | ✘ | ◐ implemented (ETW kernel network trace, Administrator): UDP payload bytes per process and port, no headers; Windows CI test pending | ✘ |
+| Short-lived sockets (open and close between samples) | ✔ verified (`short_lived_sockets_are_attributed`) | ✘ | ◐ UDP only (ETW; the program is noted at its first datagram); TCP only if open at a sample | ✘ |
 | Machine totals per interface | ✔ verified (`/proc/net/dev`) | ✔ | ✔ implemented (`GetIfTable2`) | ✘ |
 | RTT per connection | ✔ (TCP, `tcp_info`) | ✔ | ✘ | ✘ |
 | DNS names for connections | ✔ verified (answers matched to this machine's own queries; kernel test with forged and unsolicited answers) | lookups only | lookups only | ✘ |

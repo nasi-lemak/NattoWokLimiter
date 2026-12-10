@@ -2,14 +2,17 @@
 //!
 //! * Monitoring: `GetExtendedTcpTable` / `GetExtendedUdpTable` for sockets and
 //!   owning pids, TCP extended statistics (`GetPerTcpConnectionEStats`) for
-//!   per-connection bytes (requires Administrator), `GetIfTable2` for totals.
+//!   per-connection bytes (requires Administrator), an ETW trace of the
+//!   kernel network provider for per-process UDP bytes (Administrator, see
+//!   [`crate::udpetw`]), `GetIfTable2` for totals.
 //! * Enforcement: Windows Firewall rules and QoS policies, see
 //!   [`crate::winplan`].
 
 pub mod appinfo;
+mod etw;
 pub mod netcost;
 
-use crate::{winplan, EnforceReport, Enforcer, Error, Monitor, Policy, Result};
+use crate::{udpetw, winplan, EnforceReport, Enforcer, Error, Monitor, Policy, Result};
 use nwl_core::model::{
     AppId, ConnKey, Connection, InterfaceCounters, ProcessInfo, Protocol, Snapshot, TcpState,
 };
@@ -98,11 +101,23 @@ pub struct WindowsMonitor {
     /// Connections for which EStats collection was enabled.
     estats_enabled: HashSet<ConnKey>,
     names: HashMap<u32, ProcessInfo>,
+    /// Per-process UDP byte counts, when the trace could be started.
+    udp: Option<etw::UdpTrace>,
+    udp_book: udpetw::Book,
 }
 
 impl WindowsMonitor {
     pub fn new() -> Result<Self> {
-        Ok(Self { start: Instant::now(), estats_enabled: HashSet::new(), names: HashMap::new() })
+        let udp = etw::UdpTrace::start()
+            .inspect_err(|e| tracing::warn!("UDP traffic won't be counted per app: {e}"))
+            .ok();
+        Ok(Self {
+            start: Instant::now(),
+            estats_enabled: HashSet::new(),
+            names: HashMap::new(),
+            udp,
+            udp_book: udpetw::Book::default(),
+        })
     }
 
     fn process(&mut self, pid: u32) -> ProcessInfo {
@@ -273,7 +288,7 @@ fn interfaces() -> Vec<InterfaceCounters> {
 
 impl Monitor for WindowsMonitor {
     fn capabilities(&self) -> Vec<crate::Capability> {
-        crate::winplan::monitor_capabilities()
+        crate::winplan::monitor_capabilities(self.udp.is_some())
     }
 
     fn name(&self) -> &'static str {
@@ -354,6 +369,7 @@ impl Monitor for WindowsMonitor {
             GetExtendedUdpTable(p, s, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0)
         })?;
         // SAFETY: the buffer was filled with MIB_UDPTABLE_OWNER_PID.
+        let mut udp_rows = Vec::new();
         for row in unsafe { rows::<MIB_UDPROW_OWNER_PID>(&udp4) } {
             let key = ConnKey {
                 protocol: Protocol::Udp,
@@ -361,7 +377,7 @@ impl Monitor for WindowsMonitor {
                 remote: None,
                 cookie: row.dwOwningPid as u64,
             };
-            self.push(&mut snap, key, None, row.dwOwningPid, None, &mut live);
+            udp_rows.push((key, row.dwOwningPid));
         }
 
         let udp6 = query_table(|p, s| unsafe {
@@ -375,8 +391,9 @@ impl Monitor for WindowsMonitor {
                 remote: None,
                 cookie: row.dwOwningPid as u64,
             };
-            self.push(&mut snap, key, None, row.dwOwningPid, None, &mut live);
+            udp_rows.push((key, row.dwOwningPid));
         }
+        self.udp_rows(&mut snap, udp_rows, &mut live);
 
         self.estats_enabled.retain(|k| live.contains(k));
         snap.interfaces = interfaces();
@@ -385,6 +402,67 @@ impl Monitor for WindowsMonitor {
 }
 
 impl WindowsMonitor {
+    /// UDP sockets, with their byte counts when the trace runs; then the
+    /// sockets that moved bytes but aren't open any more.
+    fn udp_rows(&mut self, snap: &mut Snapshot, rows: Vec<(ConnKey, u32)>, live: &mut HashSet<ConnKey>) {
+        let Some(totals) =
+            self.udp.as_ref().map(|t| t.shared().totals.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        else {
+            for (key, pid) in rows {
+                self.push(snap, key, None, pid, None, live);
+            }
+            return;
+        };
+        let counts = self.udp_book.open(&totals, &rows, snap.mono_ms);
+        let open: HashSet<udpetw::Socket> =
+            rows.iter().map(|(key, pid)| udpetw::Socket { pid: *pid, port: key.local.port() }).collect();
+        for ((key, pid), bytes) in rows.into_iter().zip(counts) {
+            self.push(snap, key, None, pid, Some(bytes), live);
+        }
+        let (gone, forget) = self.udp_book.gone(&totals, &open, snap.mono_ms);
+        if let Some(trace) = &self.udp {
+            trace.forget(&forget);
+        }
+        for g in gone {
+            let pid = self.gone_owner(snap, g.socket.pid, g.exe.as_deref());
+            snap.connections.push(Connection {
+                key: g.key,
+                state: None,
+                pid,
+                uid: None,
+                bytes_sent: Some(g.sent),
+                bytes_recv: Some(g.recv),
+                rtt_us: None,
+                closed: true,
+            });
+        }
+    }
+
+    /// Who a socket that is gone belonged to: its process if that is still
+    /// the same program, or the program it was first seen with if the
+    /// process has exited. A pid now used by another program: nobody.
+    fn gone_owner(&mut self, snap: &mut Snapshot, pid: u32, exe: Option<&std::path::Path>) -> Option<u32> {
+        if pid == 0 || pid == 4 {
+            snap.processes.entry(pid).or_insert_with(|| self.process(pid));
+            return Some(pid);
+        }
+        let exe = exe?;
+        let now = self.process(pid);
+        match &now.exe {
+            Some(current) if current == exe => {}
+            Some(_) => return None,
+            None => {
+                let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let info = ProcessInfo { pid, name, exe: Some(exe.to_path_buf()), uid: None };
+                self.names.insert(pid, info.clone());
+                snap.processes.insert(pid, info);
+                return Some(pid);
+            }
+        }
+        snap.processes.entry(pid).or_insert(now);
+        Some(pid)
+    }
+
     fn push(
         &mut self,
         snap: &mut Snapshot,
@@ -510,5 +588,80 @@ impl Enforcer for WindowsEnforcer {
     fn clear(&mut self) -> Result<()> {
         self.installed = None;
         run_powershell(winplan::CLEAR_SCRIPT, "")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    /// Real UDP traffic on loopback is counted for this process, per port,
+    /// including a socket that is closed before any sample sees it open.
+    /// Needs Administrator (the CI runner is one; NWL_E2E=1 makes a skip a
+    /// failure).
+    #[test]
+    fn udp_bytes_are_counted_per_process() {
+        let mut monitor = WindowsMonitor::new().unwrap();
+        let Some(trace) = &monitor.udp else {
+            assert!(std::env::var_os("NWL_E2E").is_none(), "the UDP trace didn't start");
+            eprintln!("skipped: the UDP trace needs Administrator");
+            return;
+        };
+        let shared = trace.shared.clone();
+        let me = std::process::id();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (rx_port, tx_port) = (rx.local_addr().unwrap().port(), tx.local_addr().unwrap().port());
+        monitor.snapshot().unwrap();
+
+        let mut buf = [0u8; 2048];
+        for _ in 0..50 {
+            tx.send_to(&[7u8; 1000], rx.local_addr().unwrap()).unwrap();
+            assert_eq!(rx.recv(&mut buf).unwrap(), 1000);
+        }
+        let brief_port = {
+            let brief = UdpSocket::bind("127.0.0.1:0").unwrap();
+            for _ in 0..10 {
+                brief.send_to(&[1u8; 500], rx.local_addr().unwrap()).unwrap();
+                assert_eq!(rx.recv(&mut buf).unwrap(), 500);
+            }
+            brief.local_addr().unwrap().port()
+        };
+
+        // Events arrive within the session's flush interval (a second).
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let (mut sent, mut recv, mut brief) = (None, None, None);
+        loop {
+            let snap = monitor.snapshot().unwrap();
+            let mine = |port: u16, closed: bool| {
+                snap.connections.iter().find(|c| {
+                    c.pid == Some(me)
+                        && c.key.protocol == Protocol::Udp
+                        && c.key.local.port() == port
+                        && c.closed == closed
+                })
+            };
+            sent = mine(tx_port, false).and_then(|c| c.bytes_sent).or(sent);
+            recv = mine(rx_port, false).and_then(|c| c.bytes_recv).or(recv);
+            if let Some(c) = mine(brief_port, true) {
+                brief = Some((c.bytes_sent, c.bytes_recv));
+            }
+            if (sent, recv, brief) == (Some(50_000), Some(55_000), Some((Some(5000), Some(0)))) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "sent {sent:?} recv {recv:?} brief {brief:?}; {} UDP events in all",
+                shared.events.load(std::sync::atomic::Ordering::Relaxed)
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        assert!(monitor
+            .capabilities()
+            .iter()
+            .any(|c| c.id == "udp_bytes" && c.support != crate::Support::No));
     }
 }

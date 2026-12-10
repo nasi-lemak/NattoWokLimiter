@@ -216,7 +216,14 @@ not possible with QoS policies · Verified: unit.
 
 **B-7.4 Native APIs (WFP, ETW, Firewall COM, QoS)** · P1 · Acceptance: evaluation written;
 UDP/QUIC accounting via ETW; WFP for first-connection authorization and precedence; download limits
-(WinDivert or a signed WFP callout, only if justified) · Status: not started · Limits: a driver
+(WinDivert or a signed WFP callout, only if justified) · Status: partial: UDP accounting via a
+real-time ETW session on Microsoft-Windows-Kernel-Network (events 42/43/58/59, filtered by event
+id): payload bytes per process and local port, short-lived sockets reported once after they close,
+the program noted at the first datagram so an exited process is still named, a pid reused by
+another program left unattributed; sessions named per process, stale ones from a crashed daemon
+stopped at start. WFP and download limits not started · Verified: unit (event parsing, counter
+hand-out, gone sockets); Windows CI test `udp_bytes_are_counted_per_process` (loopback, exact
+byte counts) · Limits: a driver
 needs EV signing and Microsoft attestation, which the project can't do without the owner.
 
 **B-7.5 Close connections over IPv6** · P2 · Status: not started (`SetTcpEntry` is IPv4 only).

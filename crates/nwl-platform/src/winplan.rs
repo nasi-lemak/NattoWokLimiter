@@ -391,13 +391,32 @@ pub fn apply_input(plan: &Plan, generation: &str) -> String {
 }
 
 /// What the Windows monitor does (IP Helper, TCP EStats).
-pub fn monitor_capabilities() -> Vec<crate::Capability> {
+/// `udp_trace`: whether the kernel network ETW trace is running.
+pub fn monitor_capabilities(udp_trace: bool) -> Vec<crate::Capability> {
     use crate::{Capability as C, Support::*};
     vec![
         C::new("sockets", Yes, "IP Helper TCP and UDP tables, IPv4 and IPv6", "CI"),
         C::new("tcp_bytes", Partial, "TCP EStats: needs Administrator; connections seen after start", ""),
-        C::new("udp_bytes", No, "needs ETW or a WFP driver", ""),
-        C::new("short_lived", No, "connections are only seen at samples", ""),
+        if udp_trace {
+            C::new(
+                "udp_bytes",
+                Partial,
+                "ETW kernel network trace: UDP payload bytes per process and port (no headers)",
+                "Windows CI test",
+            )
+        } else {
+            C::new("udp_bytes", No, "the ETW kernel network trace needs Administrator", "")
+        },
+        if udp_trace {
+            C::new(
+                "short_lived",
+                Partial,
+                "UDP sockets yes (ETW); TCP only if open at a sample",
+                "Windows CI test",
+            )
+        } else {
+            C::new("short_lived", No, "connections are only seen at samples", "")
+        },
         C::new("interface_totals", Yes, "GetIfTable2", ""),
         C::new("close_connections", Partial, "IPv4 TCP only", ""),
     ]

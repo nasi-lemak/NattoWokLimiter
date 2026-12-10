@@ -15,7 +15,7 @@ trade-offs stay visible.
 - **Priorities (NetBalancer-style).** Low, normal, high, or "only use idle bandwidth" per app. Needs
   shaping, and an estimate of link capacity measured from interface counters.
 - **Windows packet path.** WinDivert or a WFP callout driver for download limits, per-connection
-  limits, UDP accounting and allow-exceptions. Today Windows Firewall applies block rules before allow
+  limits and allow-exceptions (UDP accounting is done with ETW). Today Windows Firewall applies block rules before allow
   rules.
 - **macOS backend.** A Network Extension (content filter) for monitoring and blocking, and `pf` with
   `dummynet` for limits.

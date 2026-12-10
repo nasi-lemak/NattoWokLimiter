@@ -25,6 +25,7 @@ pub mod appinfo;
 pub mod linux;
 pub mod network;
 pub mod sim;
+pub mod udpetw;
 #[cfg(windows)]
 pub mod windows;
 pub mod winplan;
@@ -305,7 +306,11 @@ mod tests {
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     fn every_backend_answers_every_capability_once() {
         let (monitor, enforcer) = sim::simulated();
-        let mut monitors = vec![winplan::monitor_capabilities(), monitor.capabilities()];
+        let mut monitors = vec![
+            winplan::monitor_capabilities(true),
+            winplan::monitor_capabilities(false),
+            monitor.capabilities(),
+        ];
         let mut enforcers =
             vec![winplan::enforcer_capabilities(), enforcer.capabilities(), NullEnforcer.capabilities()];
         #[cfg(target_os = "linux")]
