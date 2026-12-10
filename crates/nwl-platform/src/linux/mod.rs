@@ -923,7 +923,25 @@ mod tests {
             return skip_unless_required("eBPF counters");
         }
         monitor.snapshot().unwrap();
-        {
+        // The kernel's cookie of a socket: closed sockets are known by it only.
+        let cookie = |sock: &UdpSocket| {
+            use std::os::fd::AsRawFd;
+            let mut cookie = 0u64;
+            let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+            // SAFETY: the buffer and its length are valid for the call.
+            let rc = unsafe {
+                libc::getsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_COOKIE,
+                    (&mut cookie as *mut u64).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "SO_COOKIE");
+            cookie
+        };
+        let cookies = {
             let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
             let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
             tx.connect(rx.local_addr().unwrap()).unwrap();
@@ -931,11 +949,14 @@ mod tests {
                 tx.send(&[7u8; 500]).unwrap();
                 rx.recv(&mut [0u8; 600]).unwrap();
             }
-        } // both sockets closed before the next sample
-        let snap = monitor.snapshot().unwrap();
+            [cookie(&rx), cookie(&tx)]
+        }; // both sockets closed before the next sample
+           // Other tests in this process open and close sockets too: only these
+           // two count.
         let me = std::process::id();
-        let mine: Vec<&Connection> =
-            snap.connections.iter().filter(|c| c.closed && c.pid == Some(me)).collect();
+        let ours = |c: &&Connection| c.closed && c.pid == Some(me) && cookies.contains(&c.key.cookie);
+        let snap = monitor.snapshot().unwrap();
+        let mine: Vec<&Connection> = snap.connections.iter().filter(ours).collect();
         let sent: u64 = mine.iter().filter_map(|c| c.bytes_sent).sum();
         let received: u64 = mine.iter().filter_map(|c| c.bytes_recv).sum();
         assert_eq!((sent, received), (20 * 528, 20 * 528), "{mine:#?}");
@@ -944,6 +965,6 @@ mod tests {
 
         // Reported once: the next sample does not count them again.
         let again = monitor.snapshot().unwrap();
-        assert!(!again.connections.iter().any(|c| c.closed && c.pid == Some(me)));
+        assert!(!again.connections.iter().any(|c| ours(&c)), "{:#?}", again.connections);
     }
 }
