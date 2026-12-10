@@ -177,7 +177,12 @@ impl Monitor for LinuxMonitor {
         // eBPF counts every protocol at the IP layer; tcp_info is the
         // TCP-only fallback. One source is used for all sockets so the
         // numbers stay comparable.
-        let mut counted = self.counters.as_mut().map(|c| c.all());
+        // `Some(None)`: eBPF is on but this read failed. Then nothing is
+        // known about any socket this time (not zero, and not tcp_info,
+        // which counts differently).
+        let read = self.counters.as_mut().map(|c| c.all());
+        let read_failed = matches!(read, Some(None));
+        let mut counted = read.flatten();
         let mut snap = Snapshot { mono_ms, ..Default::default() };
         for s in socks {
             let cookie = s.key.cookie;
@@ -203,6 +208,7 @@ impl Monitor for LinuxMonitor {
                     (known.key, known.pid, known.reported) = (s.key.clone(), pid, (c.tx, c.rx));
                     (Some(c.tx), Some(c.rx))
                 }
+                None if read_failed => (None, None),
                 None => (s.bytes_sent, s.bytes_recv),
             };
             snap.connections.push(Connection {

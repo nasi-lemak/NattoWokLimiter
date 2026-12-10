@@ -512,11 +512,12 @@ impl SocketCounters {
         let _ = bpf(BPF_MAP_DELETE_ELEM, &mut a);
     }
 
-    /// Every tracked socket, read in bulk.
-    pub fn all(&mut self) -> HashMap<u64, Counter> {
+    /// Every tracked socket, read in bulk; `None` if the read failed (the
+    /// caller must not take that as "every socket is at zero").
+    pub fn all(&mut self) -> Option<HashMap<u64, Counter>> {
         if self.batch_supported {
             match self.all_batched() {
-                Ok(all) => return all,
+                Ok(all) => return Some(all),
                 // Batch lookups need Linux 5.6; iterate key by key before that.
                 Err(e)
                     if matches!(
@@ -526,10 +527,10 @@ impl SocketCounters {
                 {
                     self.batch_supported = false;
                 }
-                Err(_) => return HashMap::new(),
+                Err(_) => return None,
             }
         }
-        self.all_iterated()
+        Some(self.all_iterated())
     }
 
     fn all_batched(&self) -> io::Result<HashMap<u64, Counter>> {
@@ -676,7 +677,7 @@ mod tests {
 
         // A socket that is already closed is still accounted to its creator.
         drop((rx, tx));
-        let all = counters.all();
+        let all = counters.all().unwrap();
         assert_eq!(all.get(&tx_cookie).map(|c| (c.tx, c.tgid)), Some((wire, me)));
         counters.remove(tx_cookie);
         assert_eq!(counters.get(tx_cookie), None);

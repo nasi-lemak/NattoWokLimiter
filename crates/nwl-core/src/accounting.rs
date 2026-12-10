@@ -106,7 +106,10 @@ impl Accountant {
     /// The first snapshot only establishes a baseline: sockets that were open
     /// before we started are not counted as if they transferred everything
     /// at once. Sockets that appear later are counted in full, since they were
-    /// opened since the previous tick.
+    /// opened since the previous tick, unless they hold more than all
+    /// interfaces moved since then (an old socket seen late: it is
+    /// baselined). A missing reading for a known socket counts nothing and
+    /// keeps the previous reading, so the socket isn't counted again later.
     pub fn ingest(&mut self, snap: &Snapshot) -> Vec<ConnDelta> {
         let primed = self.last_ms.is_some();
         let elapsed_ms = self.last_ms.map(|t| snap.mono_ms.saturating_sub(t)).unwrap_or(0);
@@ -120,16 +123,39 @@ impl Accountant {
             stats.rate_down = 0;
         }
 
+        // What the interfaces moved since the previous snapshot.
+        let (mut iface_up, mut iface_down) = (0u64, 0u64);
+        let mut next_ifaces = HashMap::new();
+        for iface in snap.interfaces.iter().filter(|i| !is_loopback(&i.name)) {
+            if let Some(&(ptx, prx)) = self.prev_ifaces.get(&iface.name) {
+                iface_up += iface.tx_bytes.saturating_sub(ptx);
+                iface_down += iface.rx_bytes.saturating_sub(prx);
+            }
+            next_ifaces.insert(iface.name.clone(), (iface.tx_bytes, iface.rx_bytes));
+        }
+        let iface_known = !self.prev_ifaces.is_empty() && !next_ifaces.is_empty();
+
         let mut deltas = Vec::new();
         for conn in &snap.connections {
             let process = snap.process_of(conn);
             let app = process.map(|p| p.app_id());
-            let (sent, recv) = (conn.bytes_sent.unwrap_or(0), conn.bytes_recv.unwrap_or(0));
-            let (up, down) = match self.prev_conns.get(&conn.key) {
+            let previous = self.prev_conns.get(&conn.key).map(|&(s, r, _)| (s, r));
+            // No reading: as if nothing moved (the previous reading stays).
+            let sent = conn.bytes_sent.or(previous.map(|p| p.0)).unwrap_or(0);
+            let recv = conn.bytes_recv.or(previous.map(|p| p.1)).unwrap_or(0);
+            let (up, down) = match previous {
                 // Counters only grow for a given socket; a decrease means the
                 // platform reused the key, so count from zero.
-                Some(&(ps, pr, _)) => {
+                Some((ps, pr)) => {
                     (if sent >= ps { sent - ps } else { sent }, if recv >= pr { recv - pr } else { recv })
+                }
+                // More than the interfaces moved: it was open before.
+                None if primed
+                    && iface_known
+                    && !conn.is_loopback()
+                    && (sent > iface_up + LATE_SLACK || recv > iface_down + LATE_SLACK) =>
+                {
+                    (0, 0)
                 }
                 None if primed => (sent, recv),
                 None => (0, 0),
@@ -180,15 +206,7 @@ impl Accountant {
             }
         }
 
-        let (mut up, mut down) = (0u64, 0u64);
-        let mut next_ifaces = HashMap::new();
-        for iface in snap.interfaces.iter().filter(|i| !is_loopback(&i.name)) {
-            if let Some(&(ptx, prx)) = self.prev_ifaces.get(&iface.name) {
-                up += iface.tx_bytes.saturating_sub(ptx);
-                down += iface.rx_bytes.saturating_sub(prx);
-            }
-            next_ifaces.insert(iface.name.clone(), (iface.tx_bytes, iface.rx_bytes));
-        }
+        let (up, down) = (iface_up, iface_down);
         self.prev_ifaces = next_ifaces;
         self.system.total_up += up;
         self.system.total_down += down;
@@ -213,6 +231,10 @@ impl Accountant {
         &self.system_history
     }
 }
+
+/// Socket and interface counters are read at slightly different moments;
+/// a new socket may run this far ahead of the interfaces.
+const LATE_SLACK: u64 = 256 * 1024;
 
 fn is_loopback(name: &str) -> bool {
     name == "lo" || name.starts_with("Loopback")
@@ -271,6 +293,33 @@ mod tests {
         assert_eq!(app.history.samples().collect::<Vec<_>>(), vec![(2_200, 4_800)]);
         let sys = acc.system();
         assert_eq!((sys.rate_up, sys.rate_down), (2_000, 6_000));
+    }
+
+    #[test]
+    fn a_missing_reading_does_not_count_the_socket_again() {
+        let mut acc = Accountant::new(4, 60_000);
+        acc.ingest(&snap(0, &[(1, 5_000, 50_000)], (0, 0)));
+        let mut gap = snap(1000, &[(1, 0, 0)], (100, 100));
+        gap.connections[0].bytes_sent = None;
+        gap.connections[0].bytes_recv = None;
+        assert!(acc.ingest(&gap).is_empty(), "no reading, nothing counted");
+        let d = acc.ingest(&snap(2000, &[(1, 5_100, 50_200)], (300, 400)));
+        assert_eq!((d[0].up, d[0].down), (100, 200), "only what moved since the last reading");
+    }
+
+    #[test]
+    fn an_old_socket_seen_late_is_baselined() {
+        let mut acc = Accountant::new(4, 60_000);
+        acc.ingest(&snap(0, &[], (1_000, 1_000)));
+        // A socket that holds 50 MB appears while the interfaces moved 10 kB:
+        // it was open before (and unseen), so it starts a baseline.
+        let late = (2, 1_000, 50_000_000);
+        assert!(acc.ingest(&snap(1000, &[late], (2_000, 11_000))).is_empty());
+        let d = acc.ingest(&snap(2000, &[(2, 1_500, 50_010_000)], (2_600, 21_000)));
+        assert_eq!((d[0].up, d[0].down), (500, 10_000));
+        // A really new socket within what the interfaces moved is counted.
+        let d = acc.ingest(&snap(3000, &[(2, 1_500, 50_010_000), (3, 100, 9_000)], (2_800, 31_000)));
+        assert_eq!((d[0].up, d[0].down), (100, 9_000));
     }
 
     #[test]
