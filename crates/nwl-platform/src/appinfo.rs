@@ -35,6 +35,26 @@ impl AppCatalog for NoCatalog {
     }
 }
 
+/// Whether the Windows path `path` lies inside one of `roots`, compared the
+/// way Windows compares paths: ignoring case, with either slash. A path
+/// with `..` in it is never inside.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_path_under(path: &str, roots: &[String]) -> bool {
+    let norm = |p: &str| {
+        let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+        p.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    };
+    let path = norm(path);
+    if path.split('\\').any(|c| c == "..") {
+        return false;
+    }
+    roots
+        .iter()
+        .map(|r| norm(r))
+        .filter(|r| !r.is_empty())
+        .any(|root| path.strip_prefix(&root).is_some_and(|rest| rest.starts_with('\\')))
+}
+
 /// The platform's catalog. `state_dir` holds converted icons on Windows.
 pub fn native_catalog(state_dir: &Path) -> Box<dyn AppCatalog> {
     #[cfg(windows)]
@@ -380,6 +400,19 @@ fn resolve_program(program: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_paths_inside_protected_folders() {
+        let roots = vec![r"C:\Windows".to_string(), r"C:\Program Files\".to_string(), String::new()];
+        assert!(windows_path_under(r"C:\Windows\System32\svchost.exe", &roots));
+        assert!(windows_path_under(r"c:/program files/Mozilla Firefox/firefox.exe", &roots));
+        assert!(windows_path_under(r"\\?\C:\WINDOWS\explorer.exe", &roots));
+        assert!(!windows_path_under(r"C:\WindowsApps\x.exe", &roots), "a sibling with the same start");
+        assert!(!windows_path_under(r"C:\Users\me\AppData\Local\Discord\Discord.exe", &roots));
+        assert!(!windows_path_under(r"C:\Windows\..\Users\me\evil.exe", &roots));
+        assert!(!windows_path_under(r"C:\Windows", &roots), "the folder itself isn't a program");
+        assert!(!windows_path_under(r"D:\app.exe", &[String::new()]), "an empty root covers nothing");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

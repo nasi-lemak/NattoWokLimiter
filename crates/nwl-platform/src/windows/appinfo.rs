@@ -2,6 +2,11 @@
 //! version information (`FileDescription`, else `ProductName`), the icon
 //! from its resources, converted to PNG and cached in nwld's state folder so
 //! the API can serve it like a Linux icon file.
+//!
+//! The service runs as SYSTEM, and reading resources means parsing the
+//! program file. So it only reads programs in the Windows and Program Files
+//! folders, which ordinary users can't change; any other program (one under
+//! a user's AppData, say) is shown by its file name, without an icon.
 
 use crate::appinfo::{AppCatalog, AppInfo};
 use nwl_core::model::AppId;
@@ -45,10 +50,25 @@ impl WindowsCatalog {
     }
 }
 
+/// Folders only administrators can write to.
+fn protected_folders() -> Vec<String> {
+    ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .collect()
+}
+
+/// Whether the service may parse this program file: it is inside a folder
+/// only administrators can write to, after resolving links.
+fn may_read(exe: &Path) -> bool {
+    let Ok(real) = std::fs::canonicalize(exe) else { return false };
+    crate::appinfo::windows_path_under(&real.to_string_lossy(), &protected_folders())
+}
+
 impl AppCatalog for WindowsCatalog {
     fn lookup(&mut self, app: &AppId) -> Option<AppInfo> {
         let exe = Path::new(&app.0);
-        if !exe.is_absolute() || !exe.is_file() {
+        if !exe.is_absolute() || !exe.is_file() || !may_read(exe) {
             return None;
         }
         let name = describe(exe);
@@ -199,6 +219,19 @@ mod tests {
     fn system32(exe: &str) -> PathBuf {
         let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
         root.join("System32").join(exe)
+    }
+
+    #[test]
+    fn only_programs_in_protected_folders_are_read() {
+        assert!(may_read(&system32("cmd.exe")));
+        let dir = std::env::temp_dir().join(format!("nwl-unprotected-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("cmd.exe");
+        std::fs::copy(system32("cmd.exe"), &copy).unwrap();
+        assert!(!may_read(&copy));
+        let mut catalog = WindowsCatalog::new(dir.join("icons"));
+        assert_eq!(catalog.lookup(&AppId(copy.display().to_string())), None, "not parsed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
