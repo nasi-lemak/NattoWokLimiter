@@ -67,6 +67,7 @@ keeps the evidence.
 | A-48 | fixed (tested) | ec2750e | `stays_under_the_cap` (4 MiB, one older file) |
 | A-50 | fixed (tested) | a6854ad | legacy-attached `nwl_*` programs are detached at start; linked ones are untouched (`stale_legacy_programs_are_detached`, real kernel as root; the legacy path itself was exercised on a 5.7+ kernel, not on an old one) |
 | A-51 | fixed (tested) | 4c23394 | app cgroups carry a `trusted.` xattr mark; cleanup and sync skip unmarked `nwl-*` cgroups (`cleanup_only_touches_cgroups_nwld_made`, real-kernel `linux_enforce` as root) |
+| A-52 | mitigated | 369a15f | roaming, over or near the data limit count as metered (`roaming_and_data_limits_count_as_metered`, runs on Windows CI). A VPN's own profile still decides |
 | A-53 | mitigated | d06165a | saturating rate, quota and warning arithmetic; user values are not capped |
 | A-54 | mitigated | d06165a | rules built from an app path escape `*`, `?`, `[`; name-only identities still match any process of that name |
 | A-56 | fixed (tested) | 87b1fba | `command_line_is_consistent` fails on the old code |
