@@ -90,6 +90,8 @@ jobs:
             for ($i = 0; $i -lt 30; $i++) { if (& $ok) { return }; Start-Sleep -Seconds 1 }
             target\release\nwl.exe status
             Get-Content "$env:ProgramData\NattoWokLimiter\nwld.log" -Tail 30 -ErrorAction SilentlyContinue
+            "QoS policies (ActiveStore):"; Get-NetQosPolicy -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Format-List Name, Owner, AppPathName, ThrottleRateAction | Out-String
+            "QoS policies (default store):"; Get-NetQosPolicy -ErrorAction SilentlyContinue | Format-List Name, Owner | Out-String
             throw "timed out waiting for: $what"
           }
           target\release\nwl.exe block $odd

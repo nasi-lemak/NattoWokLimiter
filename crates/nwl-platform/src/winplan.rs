@@ -321,6 +321,7 @@ pub fn base64(bytes: &[u8]) -> String {
 /// Reads `{"generation": "...", "firewall": [...], "qos": [...]}` as base64
 /// UTF-8 JSON from standard input. ASCII only; contains no data.
 pub const APPLY_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $group = 'NattoWokLimiter'
 $d = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())) | ConvertFrom-Json
 $prefix = "$group $($d.generation) "
@@ -352,7 +353,8 @@ try {
   $fw = @(Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName.StartsWith($prefix) }).Count
   $qs = @(Get-NetQosPolicy -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.Name.StartsWith($prefix) }).Count
   if ($fw -ne @($d.firewall).Count -or $qs -ne @($d.qos).Count) {
-    throw "installed $fw of $(@($d.firewall).Count) firewall rules and $qs of $(@($d.qos).Count) QoS policies"
+    $active = @(Get-NetQosPolicy -PolicyStore ActiveStore -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join '; '
+    throw "installed $fw of $(@($d.firewall).Count) firewall rules and $qs of $(@($d.qos).Count) QoS policies (active QoS policies: $active)"
   }
 } catch {
   # Undo this generation; the previous one stays in force.
