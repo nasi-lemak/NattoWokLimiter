@@ -111,6 +111,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/rules", get(list_rules).post(add_rule))
         .route("/api/rules/:id", put(replace_rule).delete(remove_rule))
         .route("/api/rules/:id/move", post(move_rule))
+        .route("/api/rules/:id/confirm", post(confirm_rule))
         .route("/api/pause", post(pause))
         .route("/api/network", get(network).put(set_network))
         .route("/api/icon", get(icon))
@@ -406,6 +407,25 @@ async fn list_rules(State(s): State<AppState>) -> impl IntoResponse {
 struct AddQuery {
     /// Insert at this position instead of at the end (e.g. to undo a delete).
     index: Option<usize>,
+    /// Undo the change after this many seconds unless confirmed.
+    confirm: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ConfirmQuery {
+    /// Undo the change after this many seconds unless confirmed.
+    confirm: Option<u64>,
+}
+
+/// The confirmation window asked for, or the reason it can't be used.
+fn confirm_window(secs: Option<u64>) -> Result<Option<u64>, String> {
+    let range = nwl_core::rules::CONFIRM_SECS;
+    match secs {
+        Some(s) if !range.contains(&s) => {
+            Err(format!("confirm: {} to {} seconds", range.start(), range.end()))
+        }
+        other => Ok(other),
+    }
 }
 
 async fn simulate(State(s): State<AppState>, Json(req): Json<nwl_core::api::SimulateRequest>) -> Response {
@@ -420,12 +440,22 @@ async fn capabilities(State(s): State<AppState>) -> Response {
 }
 
 async fn add_rule(State(s): State<AppState>, Query(q): Query<AddQuery>, Json(rule): Json<Rule>) -> Response {
+    let confirm = match confirm_window(q.confirm) {
+        Ok(c) => c,
+        Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
+    };
     let result = {
         let mut engine = s.engine();
-        engine.add_rule(rule).and_then(|id| match q.index {
-            Some(index) => engine.move_rule(id, index).map(|()| id),
-            None => Ok(id),
-        })
+        engine
+            .add_rule(rule)
+            .and_then(|id| match q.index {
+                Some(index) => engine.move_rule(id, index).map(|()| id),
+                None => Ok(id),
+            })
+            .and_then(|id| match confirm {
+                Some(secs) => engine.require_confirmation(id, secs, None).map(|()| id),
+                None => Ok(id),
+            })
     };
     match result {
         Ok(id) => {
@@ -437,13 +467,37 @@ async fn add_rule(State(s): State<AppState>, Query(q): Query<AddQuery>, Json(rul
     }
 }
 
-async fn replace_rule(State(s): State<AppState>, Path(id): Path<u64>, Json(rule): Json<Rule>) -> Response {
-    let result = s.engine().replace_rule(id, rule);
+async fn replace_rule(
+    State(s): State<AppState>,
+    Path(id): Path<u64>,
+    Query(q): Query<ConfirmQuery>,
+    Json(rule): Json<Rule>,
+) -> Response {
+    let confirm = match confirm_window(q.confirm) {
+        Ok(c) => c,
+        Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
+    };
+    let result = {
+        let mut engine = s.engine();
+        let before = engine.rules.get(id).cloned();
+        engine.replace_rule(id, rule).and_then(|()| match confirm {
+            Some(secs) => engine.require_confirmation(id, secs, before),
+            None => Ok(()),
+        })
+    };
     match result {
         Ok(()) => {
             s.reapply();
             Json(s.engine().rules.get(id).cloned()).into_response()
         }
+        Err(e) => rule_error(e),
+    }
+}
+
+async fn confirm_rule(State(s): State<AppState>, Path(id): Path<u64>) -> Response {
+    let result = s.engine().confirm_rule(id);
+    match result {
+        Ok(_) => Json(s.engine().rules.get(id).cloned()).into_response(),
         Err(e) => rule_error(e),
     }
 }
@@ -855,6 +909,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changes_can_wait_for_confirmation() {
+        let (app, _wake) = app();
+        let rule = r#"{"name":"risky","action":{"type":"block"}}"#;
+        for bad in ["/api/rules?confirm=5", "/api/rules?confirm=7200"] {
+            let (code, _) = call(&app, "POST", bad, "localhost", true, rule).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let (code, added) = call(&app, "POST", "/api/rules?confirm=60", "localhost", true, rule).await;
+        assert_eq!(code, StatusCode::CREATED);
+        assert!(added["unconfirmed"]["revert_at"].is_i64() && added["unconfirmed"]["previous"].is_null());
+        let id = added["id"].as_u64().unwrap();
+        let edit = r#"{"name":"risky","action":{"type":"block","direction":"in"}}"#;
+        let (_, edited) =
+            call(&app, "PUT", &format!("/api/rules/{id}?confirm=60"), "localhost", true, edit).await;
+        assert!(edited["unconfirmed"]["previous"].is_null(), "still undone by removing it");
+        let (code, kept) =
+            call(&app, "POST", &format!("/api/rules/{id}/confirm"), "localhost", true, "").await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(kept["unconfirmed"].is_null());
+        let (_, edited) =
+            call(&app, "PUT", &format!("/api/rules/{id}?confirm=30"), "localhost", true, rule).await;
+        assert_eq!(
+            edited["unconfirmed"]["previous"]["action"]["direction"], "in",
+            "back to the confirmed version"
+        );
+        let (code, _) = call(&app, "POST", "/api/rules/999/confirm", "localhost", true, "").await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn rules_can_be_inserted_at_a_position() {
         let (app, _wake) = app();
         for name in ["a", "b"] {
@@ -1017,6 +1101,7 @@ mod tests {
         ("PUT", "/api/rules/1"),
         ("DELETE", "/api/rules/1"),
         ("POST", "/api/rules/1/move"),
+        ("POST", "/api/rules/1/confirm"),
         ("POST", "/api/pause"),
         ("GET", "/api/network"),
         ("PUT", "/api/network"),

@@ -54,7 +54,24 @@ pub struct Rule {
     /// seconds, UTC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
+    /// A change waiting for confirmation: undone at `revert_at` unless
+    /// confirmed. Set by the daemon only, never taken from clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed: Option<Unconfirmed>,
 }
+
+/// How an unconfirmed change is undone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Unconfirmed {
+    /// When it is undone (unix seconds, UTC).
+    pub revert_at: i64,
+    /// The rule before the change; `None` when the change added it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Box<Rule>>,
+}
+
+/// Shortest and longest wait for a confirmation, in seconds.
+pub const CONFIRM_SECS: std::ops::RangeInclusive<u64> = 10..=3600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -561,6 +578,13 @@ impl Rule {
         if let Some(t) = self.expires_at.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) {
             parts.push(format!("until {}", t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")));
         }
+        if let Some(u) = &self.unconfirmed {
+            let undo = if u.previous.is_some() { "changed back" } else { "removed" };
+            if let Some(t) = chrono::DateTime::from_timestamp(u.revert_at, 0) {
+                let at = t.with_timezone(&chrono::Local).format("%H:%M:%S");
+                parts.push(format!("unconfirmed: {undo} at {at} unless confirmed"));
+            }
+        }
         parts.join(" · ")
     }
 
@@ -804,6 +828,12 @@ fn validate(rule: &Rule) -> Result<(), RuleError> {
         let name = rule.name.chars().take(64).collect();
         Err(RuleError::Invalid { name, reason: reason.to_string() })
     };
+    if let Some(previous) = rule.unconfirmed.as_ref().and_then(|u| u.previous.as_deref()) {
+        if previous.unconfirmed.is_some() {
+            return invalid("an unconfirmed change can't keep another one");
+        }
+        validate(previous)?;
+    }
     let m = &rule.matcher;
     if rule.name.len() > MAX_TEXT
         || m.app.as_ref().is_some_and(|a| a.0.len() > MAX_TEXT)

@@ -356,6 +356,20 @@ impl NwlApp {
                             }
                             ui.label(t);
                             ui.weak(format!("{} · {}", r.action_summary(), r.scope_summary()));
+                            if r.unconfirmed.is_some() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("⏳ Waiting for confirmation").small().color(col_accent()),
+                                    );
+                                    if ui
+                                        .small_button("Keep")
+                                        .on_hover_text("Keep this change; otherwise it is undone at the time shown")
+                                        .clicked()
+                                    {
+                                        op = Some((r.id, "confirm", i));
+                                    }
+                                });
+                            }
                             if let Some((_, by)) = shadowed.iter().find(|(id, _)| *id == r.id) {
                                 ui.label(
                                     RichText::new(format!(
@@ -409,6 +423,12 @@ impl NwlApp {
             match what {
                 "edit" => self.form = RuleForm::from_rule(&rules[i]),
                 "delete" => self.act("DELETE", &path, None, &format!("Deleted rule #{id}")),
+                "confirm" => self.act(
+                    "POST",
+                    &format!("{path}/confirm"),
+                    None,
+                    &format!("Kept the change to rule #{id}"),
+                ),
                 "up" | "down" => {
                     let index = if what == "up" { i - 1 } else { i + 1 };
                     self.act("POST", &format!("{path}/move"), Some(json!({ "index": index })), "Rule moved")

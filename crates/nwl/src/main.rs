@@ -70,10 +70,44 @@ struct When {
     /// A temporary rule, removed after this long: `30m`, `2h`, `1h30m`, `3d`.
     #[arg(long = "for", value_name = "DURATION", value_parser = parse_duration)]
     lasting: Option<u64>,
+    #[command(flatten)]
+    confirm: Confirm,
+}
+
+#[derive(clap::Args, Debug, Clone, Copy)]
+struct Confirm {
+    /// Undo this change after DURATION (10s to 1h) unless `nwl confirm <id>`
+    /// keeps it: for changes that could cut off the session you make them
+    /// from, such as over SSH.
+    #[arg(long, value_name = "DURATION", value_parser = parse_confirm)]
+    confirm: Option<u64>,
+}
+
+impl Confirm {
+    fn query(self) -> String {
+        self.confirm.map(|s| format!("?confirm={s}")).unwrap_or_default()
+    }
+}
+
+/// A confirmation window: `30s`, `2m` (10 seconds to an hour).
+fn parse_confirm(text: &str) -> Result<u64, String> {
+    let secs = parse_span(text)?;
+    if !nwl_core::rules::CONFIRM_SECS.contains(&secs) {
+        return Err(format!("'{text}': confirmation waits from 10 seconds to an hour"));
+    }
+    Ok(secs)
 }
 
 /// `90s`, `30m`, `2h`, `1h30m`, `3d` as seconds (at least a minute, at most a year).
 fn parse_duration(text: &str) -> Result<u64, String> {
+    let total = parse_span(text)?;
+    if !(60..=366 * 86_400).contains(&total) {
+        return Err(format!("'{text}': a temporary rule lasts from a minute to a year"));
+    }
+    Ok(total)
+}
+
+fn parse_span(text: &str) -> Result<u64, String> {
     let bad = || format!("'{text}' isn't a duration like 30m, 2h, 1h30m or 3d");
     let (mut total, mut number) = (0u64, String::new());
     for c in text.trim().chars() {
@@ -94,9 +128,6 @@ fn parse_duration(text: &str) -> Result<u64, String> {
     }
     if !number.is_empty() || total == 0 {
         return Err(bad());
-    }
-    if !(60..=366 * 86_400).contains(&total) {
-        return Err(format!("'{text}': a temporary rule lasts from a minute to a year"));
     }
     Ok(total)
 }
@@ -239,13 +270,25 @@ enum Cmd {
         /// The rule as JSON (named `rule`: `json` would clash with `--json`).
         #[arg(value_name = "JSON")]
         rule: String,
+        #[command(flatten)]
+        confirm: Confirm,
     },
     /// Delete a rule.
     Rm { id: u64 },
     /// Enable a rule.
-    Enable { id: u64 },
+    Enable {
+        id: u64,
+        #[command(flatten)]
+        confirm: Confirm,
+    },
     /// Disable a rule without deleting it.
-    Disable { id: u64 },
+    Disable {
+        id: u64,
+        #[command(flatten)]
+        confirm: Confirm,
+    },
+    /// Keep a change made with `--confirm` (otherwise it is undone).
+    Confirm { id: u64 },
     /// Pause all rules: nothing is blocked or limited until `resume` (or a
     /// daemon restart). Traffic is still counted.
     Pause,
@@ -606,21 +649,30 @@ fn print_top(c: &Client, limit: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn add_rule(c: &Client, rule: Value) -> anyhow::Result<()> {
-    let r = c.call("POST", "/api/rules", Some(rule))?;
+fn add_rule(c: &Client, rule: Value, confirm: Confirm) -> anyhow::Result<()> {
+    let r = c.call("POST", &format!("/api/rules{}", confirm.query()), Some(rule))?;
     println!("added rule #{}: {}", r["id"], describe_rule(&r));
+    confirm_hint(&r);
     Ok(())
 }
 
-fn set_enabled(c: &Client, id: u64, enabled: bool) -> anyhow::Result<()> {
+/// How to keep an unconfirmed change.
+fn confirm_hint(r: &Value) {
+    if !r["unconfirmed"].is_null() {
+        println!("run `nwl confirm {}` to keep this change", r["id"]);
+    }
+}
+
+fn set_enabled(c: &Client, id: u64, enabled: bool, confirm: Confirm) -> anyhow::Result<()> {
     let rules = c.get("/api/rules")?;
     let mut rule = rules
         .as_array()
         .and_then(|rs| rs.iter().find(|r| r["id"].as_u64() == Some(id)).cloned())
         .with_context(|| format!("no rule #{id}"))?;
     rule["enabled"] = json!(enabled);
-    c.call("PUT", &format!("/api/rules/{id}"), Some(rule))?;
+    let r = c.call("PUT", &format!("/api/rules/{id}{}", confirm.query()), Some(rule))?;
     println!("rule #{id} {}", if enabled { "enabled" } else { "disabled" });
+    confirm_hint(&r);
     Ok(())
 }
 
@@ -809,6 +861,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 json!({"name": format!("Block {app}"), "match": {"app": app}, "action": {"type": "block", "direction": direction.as_str()}}),
                 &when,
             )?,
+            when.confirm,
         )?,
         Cmd::BlockDomain { domains, app, when } => {
             let mut matcher = json!({ "domains": domains });
@@ -820,6 +873,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             add_rule(
                 &c,
                 with_schedule(json!({"name": name, "match": matcher, "action": {"type": "block"}}), &when)?,
+                when.confirm,
             )?
         }
         Cmd::Limit { app, down, up, when } => {
@@ -832,6 +886,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     json!({"name": format!("Limit {app}"), "match": {"app": app}, "action": {"type": "limit", "download": down.map(|r| r.0), "upload": up.map(|r| r.0)}}),
                     &when,
                 )?,
+                when.confirm,
             )?
         }
         Cmd::Quota { app, limit, per, direction, when } => {
@@ -846,18 +901,26 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     json!({"name": format!("{app} {limit} per {period}"), "match": {"app": app}, "action": {"type": "quota", "limit": limit.0, "period": period, "direction": direction.as_str()}}),
                     &when,
                 )?,
+                when.confirm,
             )?
         }
-        Cmd::Add { rule } => {
+        Cmd::Add { rule, confirm } => {
             let rule: Value = serde_json::from_str(&rule).context("rule must be JSON")?;
-            add_rule(&c, rule)?
+            add_rule(&c, rule, confirm)?
+        }
+        Cmd::Confirm { id } => {
+            let r = c.call("POST", &format!("/api/rules/{id}/confirm"), None)?;
+            if r.is_null() {
+                bail!("no rule #{id}: the change was probably undone already");
+            }
+            println!("kept rule #{id}: {}", describe_rule(&r));
         }
         Cmd::Rm { id } => {
             c.call("DELETE", &format!("/api/rules/{id}"), None)?;
             println!("removed rule #{id}");
         }
-        Cmd::Enable { id } => set_enabled(&c, id, true)?,
-        Cmd::Disable { id } => set_enabled(&c, id, false)?,
+        Cmd::Enable { id, confirm } => set_enabled(&c, id, true, confirm)?,
+        Cmd::Disable { id, confirm } => set_enabled(&c, id, false, confirm)?,
         Cmd::Pause | Cmd::Resume => {
             let paused = matches!(cli.cmd, Cmd::Pause);
             c.call("POST", "/api/pause", Some(json!({ "paused": paused })))?;
@@ -1266,7 +1329,11 @@ mod clean_tests {
         Cli::command().debug_assert();
         let cli = Cli::try_parse_from(["nwl", "--json", "add", r#"{"action":{"type":"block"}}"#]).unwrap();
         assert!(cli.json);
-        assert!(matches!(cli.cmd, Cmd::Add { rule } if rule.starts_with('{')));
+        assert!(matches!(cli.cmd, Cmd::Add { rule, .. } if rule.starts_with('{')));
+        let cli = Cli::try_parse_from(["nwl", "block", "--confirm", "1m", "x"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Block { when, .. } if when.confirm.confirm == Some(60)));
+        assert!(Cli::try_parse_from(["nwl", "enable", "3", "--confirm", "5s"]).is_err());
+        assert!(Cli::try_parse_from(["nwl", "enable", "3", "--confirm", "2h"]).is_err());
     }
 
     #[test]

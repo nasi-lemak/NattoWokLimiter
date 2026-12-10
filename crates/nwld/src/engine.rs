@@ -20,7 +20,9 @@ use nwl_core::network::{Detected, Network, Overrides};
 use nwl_core::quota::{QuotaStatus, QuotaTracker, QuotaUsage};
 use nwl_core::rate::format_bytes;
 use nwl_core::remotes::{RemoteStats, RemoteTracker};
-use nwl_core::rules::{Action, AppPattern, Day, MatchCtx, Matcher, Period, Rule, RuleError, RuleId, RuleSet};
+use nwl_core::rules::{
+    Action, AppPattern, Day, MatchCtx, Matcher, Period, Rule, RuleError, RuleId, RuleSet, Unconfirmed,
+};
 use nwl_core::spikes::SpikeDetector;
 use nwl_platform::appinfo::{AppCatalog, AppInfo};
 use nwl_platform::{EnforceReport, Policy};
@@ -442,6 +444,7 @@ impl Engine {
             schedule: None,
             network: None,
             expires_at: None,
+            unconfirmed: None,
         });
         self.effective.rules.splice(0..0, waiting);
     }
@@ -537,6 +540,7 @@ impl Engine {
             let mut rules = self.rules.clone();
             let (mut added, mut skipped) = (0, 0);
             for mut rule in backup.rules {
+                rule.unconfirmed = None;
                 if rules.rules.iter().any(|r| same(r, &rule)) {
                     skipped += 1;
                     continue;
@@ -551,7 +555,9 @@ impl Engine {
             }
             ImportResult { rules: added, skipped, replaced: false }
         } else {
-            let rules = RuleSet::new(backup.rules).map_err(|e| e.to_string())?;
+            let rules =
+                RuleSet::new(backup.rules.into_iter().map(|r| Rule { unconfirmed: None, ..r }).collect())
+                    .map_err(|e| e.to_string())?;
             let count = rules.rules.len();
             self.quotas.forget_changed(&self.rules, &rules);
             self.rules = rules;
@@ -609,6 +615,7 @@ impl Engine {
         }
         let day = Day::from_index(now.weekday().num_days_from_monday() as usize);
         self.clock = Some((day, (now.hour() * 60 + now.minute()) as u16));
+        self.revert_unconfirmed(now.timestamp());
         self.remove_expired(now.timestamp());
         self.refresh_effective();
         if self.quotas_primed {
@@ -1048,7 +1055,8 @@ impl Engine {
         self.store.save(RULES, &self.rules.rules)
     }
 
-    pub fn add_rule(&mut self, rule: Rule) -> Result<RuleId, RuleError> {
+    pub fn add_rule(&mut self, mut rule: Rule) -> Result<RuleId, RuleError> {
+        rule.unconfirmed = None;
         // The same quota rule coming back (an undo) gets its usage back.
         let removed = self.removed_quotas.iter().position(|(r, _)| {
             r.id == rule.id
@@ -1068,7 +1076,8 @@ impl Engine {
         Ok(id)
     }
 
-    pub fn replace_rule(&mut self, id: RuleId, rule: Rule) -> Result<(), RuleError> {
+    pub fn replace_rule(&mut self, id: RuleId, mut rule: Rule) -> Result<(), RuleError> {
+        rule.unconfirmed = None;
         let name = rule.name.clone();
         let old = self.rules.clone();
         self.rules.replace(id, rule)?;
@@ -1089,6 +1098,66 @@ impl Engine {
         self.rules_changed();
         self.push_event(EventKind::RuleRemoved { rule: id, name: rule.name.clone() });
         Ok(rule)
+    }
+
+    /// Makes the change just made to rule `id` undo itself after `secs`
+    /// seconds unless confirmed. `before` is the rule as it was (`None`: the
+    /// change added it); a change on top of an unconfirmed one keeps the
+    /// first one's starting point.
+    pub fn require_confirmation(
+        &mut self,
+        id: RuleId,
+        secs: u64,
+        before: Option<Rule>,
+    ) -> Result<(), RuleError> {
+        let previous = match before {
+            Some(Rule { unconfirmed: Some(u), .. }) => u.previous,
+            other => other.map(Box::new),
+        };
+        let revert_at = chrono::Utc::now().timestamp().saturating_add(secs.min(i64::MAX as u64) as i64);
+        let rule = self.rules.rules.iter_mut().find(|r| r.id == id).ok_or(RuleError::NotFound(id))?;
+        rule.unconfirmed = Some(Unconfirmed { revert_at, previous });
+        self.rules_changed();
+        Ok(())
+    }
+
+    /// Keeps an unconfirmed change. `false` when there was none to confirm.
+    pub fn confirm_rule(&mut self, id: RuleId) -> Result<bool, RuleError> {
+        let rule = self.rules.rules.iter_mut().find(|r| r.id == id).ok_or(RuleError::NotFound(id))?;
+        let was = rule.unconfirmed.take().is_some();
+        if was {
+            self.rules_changed();
+        }
+        Ok(was)
+    }
+
+    /// Undoes changes whose confirmation didn't come in time.
+    fn revert_unconfirmed(&mut self, now: i64) {
+        let due = |r: &Rule| r.unconfirmed.as_ref().is_some_and(|u| u.revert_at <= now);
+        if !self.rules.rules.iter().any(due) {
+            return;
+        }
+        let old = self.rules.clone();
+        let mut reverted = Vec::new();
+        let mut kept = Vec::with_capacity(self.rules.rules.len());
+        for mut rule in std::mem::take(&mut self.rules.rules) {
+            if !due(&rule) {
+                kept.push(rule);
+                continue;
+            }
+            reverted.push((rule.id, rule.name.clone()));
+            if let Some(mut previous) = rule.unconfirmed.take().and_then(|u| u.previous) {
+                previous.id = rule.id;
+                previous.unconfirmed = None;
+                kept.push(*previous);
+            }
+        }
+        self.rules.rules = kept;
+        self.quotas.forget_changed(&old, &self.rules);
+        self.rules_changed();
+        for (rule, name) in reverted {
+            self.push_event(EventKind::RuleReverted { rule, name });
+        }
     }
 
     /// Removes temporary rules whose time is up.
@@ -1605,6 +1674,78 @@ mod tests {
         assert!(app.blocked);
         e.remove_rule(id).unwrap();
         assert!(!e.apps()[0].blocked);
+    }
+
+    #[test]
+    fn unconfirmed_changes_are_undone() {
+        let mut e = Engine::new(temp_store("confirm"), 10).unwrap();
+        let now = chrono::Local::now();
+        let later = now + chrono::Duration::seconds(61);
+        // Clients can't plant an undo of their own.
+        let forged = rule(
+            r#"{"name":"x","action":{"type":"block"},"unconfirmed":{"revert_at":0,"previous":{"action":{"type":"allow"}}}}"#,
+        );
+        let kept = e.add_rule(forged).unwrap();
+        assert!(e.rules.get(kept).unwrap().unconfirmed.is_none());
+
+        // An added rule goes away; an edited one, edited twice, goes back
+        // to how it was before the first edit; a confirmed one stays.
+        let added = e.add_rule(rule(r#"{"name":"lockout","action":{"type":"block"}}"#)).unwrap();
+        e.require_confirmation(added, 60, None).unwrap();
+        let edited = e
+            .add_rule(rule(r#"{"name":"ssh","match":{"remote_ports":[22]},"action":{"type":"allow"}}"#))
+            .unwrap();
+        let before = e.rules.get(edited).cloned();
+        e.replace_rule(
+            edited,
+            rule(r#"{"name":"ssh","match":{"remote_ports":[22]},"action":{"type":"block"}}"#),
+        )
+        .unwrap();
+        e.require_confirmation(edited, 60, before).unwrap();
+        let before = e.rules.get(edited).cloned();
+        e.replace_rule(
+            edited,
+            rule(r#"{"name":"ssh2","match":{"remote_ports":[2222]},"action":{"type":"block"}}"#),
+        )
+        .unwrap();
+        e.require_confirmation(edited, 60, before).unwrap();
+        let confirmed =
+            e.add_rule(rule(r#"{"name":"fine","action":{"type":"block","direction":"in"}}"#)).unwrap();
+        e.require_confirmation(confirmed, 60, None).unwrap();
+        assert!(e.rules.get(added).unwrap().scope_summary().contains("removed at"));
+        assert!(e.rules.get(edited).unwrap().scope_summary().contains("changed back at"));
+        assert_eq!(e.confirm_rule(confirmed), Ok(true));
+        assert_eq!(e.confirm_rule(confirmed), Ok(false));
+
+        e.advance_clock(now);
+        assert!(e.rules.get(added).is_some(), "applies while waiting");
+        // Survives a restart: the undo is stored with the rule.
+        let stored: Vec<Rule> =
+            serde_json::from_value(serde_json::to_value(&e.rules.rules).unwrap()).unwrap();
+        assert!(stored.iter().any(|r| r.id == added && r.unconfirmed.is_some()));
+
+        e.advance_clock(later);
+        assert!(e.rules.get(added).is_none());
+        let back = e.rules.get(edited).unwrap();
+        assert_eq!(
+            (back.name.as_str(), back.action.clone(), back.unconfirmed.is_none()),
+            ("ssh", Action::Allow, true)
+        );
+        assert_eq!(
+            e.rules.rules.iter().position(|r| r.id == edited),
+            Some(1),
+            "keeps its place (after kept)"
+        );
+        assert!(e.rules.get(confirmed).is_some() && e.rules.get(kept).is_some());
+        let reverted: Vec<RuleId> = e
+            .events_since(0)
+            .into_iter()
+            .filter_map(|ev| match ev.kind {
+                EventKind::RuleReverted { rule, .. } => Some(rule),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reverted, [added, edited]);
     }
 
     #[test]

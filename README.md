@@ -155,8 +155,10 @@ nwl quota APP SIZE [--per day|week|month] [--direction in|out|both] [WHEN]
       WHEN: --days mon,tue,…|weekdays|weekends  --from HH:MM --until HH:MM
             --metered | --unmetered  --network NAME
             --for 30m|2h|1h30m|3d   temporary: removed when the time is up
-nwl add '<rule json>'            any rule, see below
-nwl rm ID | enable ID | disable ID
+            --confirm 30s|5m        undone unless `nwl confirm ID` keeps it in time
+nwl add '<rule json>' [--confirm D]  any rule, see below
+nwl rm ID | enable ID | disable ID [--confirm D]
+nwl confirm ID                   keep a change made with --confirm
 nwl pause | resume               stop / restart all blocking and limiting
 nwl network [metered|unmetered|auto]
                                  the current network; mark it metered or not (remembered)
@@ -171,6 +173,11 @@ nwl preset [add|remove NAME]     ready-made rule sets (hotspot-saver, calm-downl
 nwl export > backup.json          back up all rules and network choices
 nwl import backup.json [--merge]  restore them (replace, or add what's missing)
 ```
+
+`--confirm` is for changes that could cut off the session you make them from, such as a block
+over SSH: if the session dies before you can run `nwl confirm`, the change is undone by itself (a
+new rule is removed, an edit goes back). The undo is stored with the rule, so it also happens
+after a daemon restart. The dashboard shows such changes with a **Keep** button.
 
 Use `--json` for machine-readable output. `APP` is an executable name (`firefox`), a full path, or a glob
 (`*/steam/*`). Rates accept `500kB/s`, `2MB/s`, `1.5MiB/s`, `20Mbit`, `10Mbps`; sizes accept `500MB`,

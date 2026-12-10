@@ -180,6 +180,7 @@ impl NwlApp {
                         EventKind::RuleChanged { rule, name } => (format!("Rule #{rule} changed {name}"), None),
                         EventKind::RuleRemoved { rule, name } => (format!("Rule #{rule} removed {name}"), None),
                         EventKind::RuleExpired { rule, name } => (format!("Temporary rule #{rule} {name} ended and was removed"), None),
+                        EventKind::RuleReverted { rule, name } => (format!("Change to rule #{rule} {name} wasn't confirmed and was undone"), None),
                         EventKind::EnforcementError { message } => (format!("Enforcement error: {message}"), Some(col_bad())),
                         EventKind::EnforcementRecovered => ("Enforcement recovered".into(), Some(col_ok())),
                         EventKind::Paused => ("All rules paused".into(), Some(col_accent())),

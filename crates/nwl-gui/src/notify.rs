@@ -94,7 +94,7 @@ impl Settings {
                 EventKind::AskNewApp { .. } => self.new_app,
                 EventKind::ProgramChanged { .. } => self.program_changed,
                 // Happens on its own, later: worth saying.
-                EventKind::RuleExpired { .. } => true,
+                EventKind::RuleExpired { .. } | EventKind::RuleReverted { .. } => true,
                 // The user made these changes themselves.
                 EventKind::RuleAdded { .. }
                 | EventKind::RuleChanged { .. }
@@ -171,6 +171,10 @@ pub fn text(kind: &EventKind) -> Option<(String, String)> {
         EventKind::RuleExpired { rule, name } => (
             "Temporary rule ended".to_string(),
             format!("{} no longer applies and was removed.", rule_label(*rule, name)),
+        ),
+        EventKind::RuleReverted { rule, name } => (
+            "Change undone".to_string(),
+            format!("The change to {} wasn't confirmed in time and was undone.", rule_label(*rule, name)),
         ),
         EventKind::RuleAdded { .. }
         | EventKind::RuleChanged { .. }

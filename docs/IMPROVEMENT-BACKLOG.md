@@ -155,10 +155,15 @@ Verified: unit (`rules_that_never_decide_are_found`), CLI against the demo daemo
 can restore a backup) · Limits: no named snapshots or one-click rollback of rules.
 
 **B-5.9 Temporary rules and timed confirmation** · P1 · Acceptance: rules that expire; a
-high-impact rule reverts unless confirmed (like display-settings dialogs) · Status: partial: temporary rules done
-(a2ac652: `expires_at`, `nwl … --for 1h`, dashboard right-click "Block for…", removed with an event);
-timed confirmation (revert a change unless confirmed) not started · Verified: unit
-(`temporary_rules_expire`, duration parsing), manual (CLI against the demo daemon).
+high-impact rule reverts unless confirmed (like display-settings dialogs) · Status: done:
+temporary rules (a2ac652: `expires_at`, `nwl … --for 1h`, dashboard right-click "Block for…",
+removed with an event); timed confirmation: `?confirm=SECS` on add and edit (10 s to 1 h),
+`nwl … --confirm 30s`, `nwl confirm ID`, a **Keep** button in the rules list; the undo (remove, or
+the version before the first unconfirmed edit) is stored with the rule, so it survives a restart;
+clients can't plant one · Limits: the GUI doesn't offer `--confirm` when making rules (it talks
+to the daemon over loopback, which rules can't cut off) · Verified: unit
+(`temporary_rules_expire`, `unconfirmed_changes_are_undone`, `changes_can_wait_for_confirmation`,
+duration parsing), manual (CLI against the demo daemon: a change undone on time, one kept).
 
 **B-5.10 Linux lifecycle** · P0 · Evidence: A-14, A-15, A-31, A-51 ·
 Acceptance: only own resources touched; single instance; systemd semantics preserved; no move to

@@ -106,6 +106,11 @@ pub enum EventKind {
         rule: RuleId,
         name: String,
     },
+    /// A change wasn't confirmed in time and was undone.
+    RuleReverted {
+        rule: RuleId,
+        name: String,
+    },
     EnforcementError {
         message: String,
     },
