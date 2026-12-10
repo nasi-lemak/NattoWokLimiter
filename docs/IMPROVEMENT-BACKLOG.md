@@ -149,7 +149,10 @@ detection · Status: partial (validation only) · Depends on: B-11.2 · Verified
 can restore a backup) · Limits: no named snapshots or one-click rollback of rules.
 
 **B-5.9 Temporary rules and timed confirmation** · P1 · Acceptance: rules that expire; a
-high-impact rule reverts unless confirmed (like display-settings dialogs) · Status: not started.
+high-impact rule reverts unless confirmed (like display-settings dialogs) · Status: partial: temporary rules done
+(a2ac652: `expires_at`, `nwl … --for 1h`, dashboard right-click "Block for…", removed with an event);
+timed confirmation (revert a change unless confirmed) not started · Verified: unit
+(`temporary_rules_expire`, duration parsing), manual (CLI against the demo daemon).
 
 **B-5.10 Linux lifecycle** · P0 · Evidence: A-14, A-15, A-31, A-51 ·
 Acceptance: only own resources touched; single instance; systemd semantics preserved; no move to
@@ -265,7 +268,8 @@ which condition differs, decided earlier) with platform gaps · Verified: unit, 
 exhausted quota blocks both directions on every platform (documented); counting respects the
 quota's direction.
 
-**B-11.4 Domain + remote in one rule** · P1 · Evidence: A-28 · Status: not started.
+**B-11.4 Domain + remote in one rule** · P1 · Evidence: A-28 · Status: done (9b4ac41): both must
+hold · Verified: unit (`domain_rules_become_addresses`).
 
 **B-11.5 One-click block inserted first** · P1 · Evidence: A-23 · Status: done (d06165a): GUI
 one-click block and the "Block" answer go first; "blocked" in the app list is decided like
