@@ -414,11 +414,18 @@ pub struct WindowsEnforcer {
     /// After a failed apply: when to try again, and how many failed in a row.
     retry_at: Option<std::time::Instant>,
     failures: u32,
+    last_error: String,
 }
 
 impl WindowsEnforcer {
     pub fn new() -> Result<Self> {
-        Ok(Self { known_apps: BTreeSet::new(), installed: None, retry_at: None, failures: 0 })
+        Ok(Self {
+            known_apps: BTreeSet::new(),
+            installed: None,
+            retry_at: None,
+            failures: 0,
+            last_error: String::new(),
+        })
     }
 }
 
@@ -467,8 +474,9 @@ impl Enforcer for WindowsEnforcer {
         }
         if self.retry_at.is_some_and(|t| std::time::Instant::now() < t) {
             return Err(Error::Other(format!(
-                "the last {} attempt(s) to update Windows Firewall failed; the previous rules stay in force, retrying shortly",
-                self.failures
+                "the last {} attempt(s) to update Windows Firewall failed ({}); the previous rules stay in force, \
+                 retrying shortly",
+                self.failures, self.last_error
             )));
         }
         match run_powershell(winplan::APPLY_SCRIPT, &winplan::apply_input(&plan, &generation())) {
@@ -484,6 +492,7 @@ impl Enforcer for WindowsEnforcer {
                 self.failures += 1;
                 let wait = 2u64.saturating_pow(self.failures.min(6)).min(60);
                 self.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(wait));
+                self.last_error = e.to_string().chars().take(500).collect();
                 Err(e)
             }
         }

@@ -89,6 +89,7 @@ jobs:
           function WaitFor([scriptblock]$ok, [string]$what) {
             for ($i = 0; $i -lt 30; $i++) { if (& $ok) { return }; Start-Sleep -Seconds 1 }
             target\release\nwl.exe status
+            Get-Content "$env:ProgramData\NattoWokLimiter\nwld.log" -Tail 30 -ErrorAction SilentlyContinue
             throw "timed out waiting for: $what"
           }
           target\release\nwl.exe block $odd

@@ -38,7 +38,7 @@ keeps the evidence.
 | A-15 | fixed (tested) | dff17a3 | `second_instance_is_refused`; manual run |
 | A-16 | mitigated | fe90f83, 3ccfc74 | essential-traffic safelist (harness checks it loads); `nwld --clear`; ask mode still holds system services |
 | A-18 | mitigated | 3ccfc74 | rules whose program hasn't been seen are reported per rule; known programs aren't persisted yet |
-| A-17 | fixed (tested) | next commit | answers believed only for this host's own queries; `believes_only_answers_to_our_queries` (real kernel) ignores forged and unsolicited answers; names validated and capped |
+| A-17 | fixed (tested) | 8cf85cf | answers believed only for this host's own queries; `believes_only_answers_to_our_queries` (real kernel) ignores forged and unsolicited answers; names validated and capped |
 | A-31 | fixed (tested) | fe90f83 | probe at start; without support app rules are gaps |
 | A-33 | fixed (tested) | 3ccfc74 | `ExecStopPost`, prerm, rpm script; manual: `kill -9` then `nwld --clear` removes the table |
 | A-34 | fixed (CI) | 3ccfc74 | failure actions; uninstall leaves no rules (Windows CI); rules kept over shutdown (needs a real machine to observe) |
