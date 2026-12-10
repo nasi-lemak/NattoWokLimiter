@@ -37,6 +37,9 @@ pub(super) struct RuleForm {
     /// show (local ports, user) are kept from it.
     pub(super) editing: Option<Rule>,
     pub(super) error: Option<String>,
+    /// The rule last sent for a preview; the answer is shown while the form
+    /// still builds the same rule.
+    pub(super) previewed: Option<Value>,
 }
 
 impl Default for RuleForm {
@@ -63,6 +66,7 @@ impl Default for RuleForm {
             networks: String::new(),
             editing: None,
             error: None,
+            previewed: None,
         }
     }
 }
@@ -449,7 +453,7 @@ impl NwlApp {
         let app_names: Vec<(String, String)> =
             lock(&self.data).apps().iter().map(|a| (a.app.0.clone(), a.name.clone())).collect();
         let f = &mut self.form;
-        let mut save = false;
+        let (mut save, mut preview) = (false, false);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             if let Some(orig) = &f.editing {
                 ui.label(RichText::new(format!("Editing rule #{}", orig.id)).strong());
@@ -577,10 +581,35 @@ impl NwlApp {
             if let Some(e) = &f.error {
                 ui.colored_label(col_bad(), e);
             }
-            save = ui
-                .add(egui::Button::new(RichText::new("Save rule").color(col_on_accent())).fill(col_accent()))
-                .clicked();
+            ui.horizontal(|ui| {
+                save = ui
+                    .add(
+                        egui::Button::new(RichText::new("Save rule").color(col_on_accent()))
+                            .fill(col_accent()),
+                    )
+                    .clicked();
+                preview = ui
+                    .button("Preview")
+                    .on_hover_text("What this change would do to the connections open now; nothing is saved")
+                    .clicked();
+            });
         });
+        self.preview_result(ui);
+        if preview {
+            match self.form.build() {
+                Err(e) => self.form.error = Some(e),
+                Ok(rule) => {
+                    self.form.error = None;
+                    let change = match &self.form.editing {
+                        Some(orig) => json!({ "op": "replace", "id": orig.id, "rule": rule }),
+                        None => json!({ "op": "add", "rule": rule }),
+                    };
+                    lock(&self.data).preview = None;
+                    self.form.previewed = Some(rule);
+                    let _ = self.poller.send(Request::Preview(change));
+                }
+            }
+        }
         if save {
             match self.form.build() {
                 Err(e) => self.form.error = Some(e),
@@ -604,6 +633,57 @@ impl NwlApp {
             Some(Ok(())) => self.form = RuleForm::default(),
             Some(Err(e)) => self.form.error = Some(e),
             None => {}
+        }
+    }
+
+    /// The answer to the form's last "Preview", while the form still holds
+    /// that rule.
+    fn preview_result(&self, ui: &mut Ui) {
+        let Some(sent) = &self.form.previewed else { return };
+        if self.form.build().ok().as_ref() != Some(sent) {
+            ui.weak("The rule changed since the preview: preview again to see its effect.");
+            return;
+        }
+        let data = lock(&self.data);
+        match &data.preview {
+            None => {
+                ui.weak("Previewing…");
+            }
+            Some(Err(e)) => {
+                ui.colored_label(col_bad(), e);
+            }
+            Some(Ok(p)) => {
+                if p.changes.is_empty() {
+                    ui.label(format!(
+                        "No open connection would be treated differently ({} compared).",
+                        p.connections
+                    ));
+                }
+                for ch in p.changes.iter().take(8) {
+                    let n = ch.connections;
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {n} connection{}",
+                            ch.name,
+                            if n == 1 { "" } else { "s" }
+                        ))
+                        .strong(),
+                    );
+                    ui.label(format!("now: {}", ch.before));
+                    ui.label(format!("after: {}", ch.after));
+                }
+                if p.changes.len() > 8 {
+                    ui.weak(format!("…and {} more programs", p.changes.len() - 8));
+                }
+                for (rule, by) in &p.never_decide {
+                    ui.label(format!(
+                        "⚠ Rule #{rule} would never decide anything: rule #{by} takes its traffic first."
+                    ));
+                }
+                for note in &p.notes {
+                    ui.weak(note);
+                }
+            }
         }
     }
 

@@ -123,6 +123,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/quotas", get(quotas))
         .route("/api/capabilities", get(capabilities))
         .route("/api/simulate", post(simulate))
+        .route("/api/preview", post(preview))
         .route("/api/events", get(events))
         .route("/api/usage", get(usage))
         .route("/api/remotes", get(remotes))
@@ -159,7 +160,7 @@ fn required_role(method: &Method, path: &str) -> Role {
     let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
     // Signing yourself out and trying a connection against the rules (it
     // changes nothing) are allowed to every session.
-    if safe || path == "/api/session" || path == "/api/simulate" {
+    if safe || path == "/api/session" || path == "/api/simulate" || path == "/api/preview" {
         Role::Viewer
     } else if path == "/api/rules" || path.starts_with("/api/rules/") {
         // Members manage their own rules; each handler checks which.
@@ -442,6 +443,40 @@ async fn simulate(State(s): State<AppState>, Json(req): Json<nwl_core::api::Simu
         return error(StatusCode::BAD_REQUEST, "`app` is the program's path or name");
     }
     Json(s.engine().simulate(&req)).into_response()
+}
+
+/// What a rule change would do to the connections open now; nothing is
+/// changed. Anyone signed in may ask; a member's change is previewed as it
+/// would be made (their uid, their rules only).
+async fn preview(
+    State(s): State<AppState>,
+    axum::Extension(caller): axum::Extension<auth::Session>,
+    Json(change): Json<nwl_core::api::RuleChange>,
+) -> Response {
+    use nwl_core::api::RuleChange;
+    let engine = s.engine();
+    let change = if caller.role >= Role::Admin {
+        change
+    } else {
+        let checked = |id, rule| checked(&engine, &caller, id, rule);
+        let result = match change {
+            RuleChange::Add { rule, index } => checked(None, Some(rule))
+                .map(|r| RuleChange::Add { rule: r.expect("a rule was given"), index }),
+            RuleChange::Replace { id, rule } => checked(Some(id), Some(rule))
+                .map(|r| RuleChange::Replace { id, rule: r.expect("a rule was given") }),
+            RuleChange::Remove { id } => checked(Some(id), None).map(|_| RuleChange::Remove { id }),
+            RuleChange::Move { id, index } => checked(Some(id), None).map(|_| RuleChange::Move { id, index }),
+            RuleChange::All { .. } => Err("only administrators can replace every rule".into()),
+        };
+        match result {
+            Ok(change) => change,
+            Err(refused) => return error(StatusCode::FORBIDDEN, &refused),
+        }
+    };
+    match engine.preview(change) {
+        Ok(p) => Json(p).into_response(),
+        Err(e) => rule_error(e),
+    }
 }
 
 async fn capabilities(State(s): State<AppState>) -> Response {
@@ -1203,6 +1238,7 @@ mod tests {
         ("GET", "/api/session"),
         ("GET", "/api/capabilities"),
         ("POST", "/api/simulate"),
+        ("POST", "/api/preview"),
     ];
 
     #[tokio::test]
@@ -1259,7 +1295,7 @@ mod tests {
             )
             .await;
             // Trying a connection against the rules changes nothing.
-            if *method == "GET" || *uri == "/api/simulate" {
+            if *method == "GET" || *uri == "/api/simulate" || *uri == "/api/preview" {
                 assert_ne!(resp.status(), StatusCode::FORBIDDEN, "viewer {method} {uri}");
                 assert_ne!(resp.status(), StatusCode::UNAUTHORIZED, "viewer {method} {uri}");
             } else {
@@ -1318,6 +1354,21 @@ mod tests {
             let (st, _) = call(&app, method, &uri, "localhost", true, body).await;
             assert_eq!(st, StatusCode::FORBIDDEN, "member {method} {uri}");
         }
+        // Previews are checked like the change itself.
+        let preview = |body: &'static str| {
+            let app = app.clone();
+            async move { call(&app, "POST", "/api/preview", "localhost", true, body).await }
+        };
+        let (st, p) = preview(r#"{"op":"add","rule":{"action":{"type":"block"}}}"#).await;
+        assert_eq!(st, StatusCode::OK, "{p}");
+        assert!(p["connections"].is_number());
+        let allow = r#"{"op":"add","rule":{"action":{"type":"allow"}}}"#;
+        assert_eq!(preview(allow).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(preview(r#"{"op":"all","rules":[]}"#).await.0, StatusCode::FORBIDDEN);
+        let body = format!(r#"{{"op":"remove","id":{theirs}}}"#);
+        let (st, _) = call(&app, "POST", "/api/preview", "localhost", true, &body).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
         let limit = r#"{"name":"slow","action":{"type":"limit","download":"2MB/s"}}"#;
         let (st, changed) = call(&app, "PUT", &format!("/api/rules/{id}"), "localhost", true, limit).await;
         assert_eq!(st, StatusCode::OK, "{changed}");

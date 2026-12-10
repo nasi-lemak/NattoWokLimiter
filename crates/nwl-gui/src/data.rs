@@ -58,6 +58,8 @@ pub struct Data {
     /// A file dropped on the window: its name and text (read asynchronously
     /// in the browser).
     pub dropped_file: Option<(String, Result<String, String>)>,
+    /// What the rule form's change would do (the last "Preview").
+    pub preview: Option<Result<nwl_core::api::Preview, String>>,
     /// The answer to the last "Test a connection".
     pub simulation: Option<Result<nwl_core::api::SimulateResult, String>>,
     /// What the backends can do (fetched when the window opens).
@@ -102,6 +104,8 @@ pub enum Request {
     Simulate(nwl_core::api::SimulateRequest),
     /// Fetch the capability matrix.
     Capabilities,
+    /// What a rule change (`RuleChange` JSON) would do, without making it.
+    Preview(Value),
 }
 
 /// An API call made for the user, with what to say when it worked.
@@ -193,6 +197,12 @@ async fn handle(client: &Client, data: &Shared, request: Request, timers: &mut T
                 serde_json::from_value(v).map_err(|e| format!("unexpected answer from the daemon: {e}"))
             });
             lock(data).simulation = Some(result);
+        }
+        Request::Preview(change) => {
+            let result = client.call("POST", "/api/preview", Some(change)).await.and_then(|v| {
+                serde_json::from_value(v).map_err(|e| format!("unexpected answer from the daemon: {e}"))
+            });
+            lock(data).preview = Some(result);
         }
         Request::Capabilities => {
             let result = client.get("/api/capabilities").await;

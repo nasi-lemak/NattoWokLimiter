@@ -81,6 +81,10 @@ struct Confirm {
     /// from, such as over SSH.
     #[arg(long, value_name = "DURATION", value_parser = parse_confirm)]
     confirm: Option<u64>,
+    /// Show what the change would do to the connections open now, without
+    /// making it.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 impl Confirm {
@@ -276,7 +280,13 @@ enum Cmd {
         confirm: Confirm,
     },
     /// Delete a rule.
-    Rm { id: u64 },
+    Rm {
+        id: u64,
+        /// Show what removing it would do to the connections open now,
+        /// without removing it.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Enable a rule.
     Enable {
         id: u64,
@@ -655,7 +665,42 @@ fn print_top(c: &Client, limit: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Asks the daemon what a rule change would do, and prints it.
+fn preview(c: &Client, change: Value) -> anyhow::Result<()> {
+    let p = c.call("POST", "/api/preview", Some(change))?;
+    if !c.human {
+        println!("{}", serde_json::to_string_pretty(&p)?);
+        return Ok(());
+    }
+    let changes = p["changes"].as_array().cloned().unwrap_or_default();
+    if changes.is_empty() {
+        println!("no open connection would be treated differently ({} compared)", p["connections"]);
+    }
+    for ch in &changes {
+        let n = ch["connections"].as_u64().unwrap_or(0);
+        let example = ch["example"].as_str().map(|e| format!(", e.g. to {}", clean(e))).unwrap_or_default();
+        println!(
+            "{} ({n} connection{}{example}):\n    now:   {}\n    after: {}",
+            clean(ch["name"].as_str().unwrap_or("?")),
+            if n == 1 { "" } else { "s" },
+            clean(ch["before"].as_str().unwrap_or("")),
+            clean(ch["after"].as_str().unwrap_or("")),
+        );
+    }
+    for pair in p["never_decide"].as_array().into_iter().flatten() {
+        println!("rule #{} would never decide anything: rule #{} takes its traffic first", pair[0], pair[1]);
+    }
+    for note in p["notes"].as_array().into_iter().flatten() {
+        println!("note: {}", clean(note.as_str().unwrap_or("")));
+    }
+    println!("nothing was changed (dry run)");
+    Ok(())
+}
+
 fn add_rule(c: &Client, rule: Value, confirm: Confirm) -> anyhow::Result<()> {
+    if confirm.dry_run {
+        return preview(c, json!({ "op": "add", "rule": rule }));
+    }
     let r = c.call("POST", &format!("/api/rules{}", confirm.query()), Some(rule))?;
     println!("added rule #{}: {}", r["id"], describe_rule(&r));
     confirm_hint(&r);
@@ -676,6 +721,9 @@ fn set_enabled(c: &Client, id: u64, enabled: bool, confirm: Confirm) -> anyhow::
         .and_then(|rs| rs.iter().find(|r| r["id"].as_u64() == Some(id)).cloned())
         .with_context(|| format!("no rule #{id}"))?;
     rule["enabled"] = json!(enabled);
+    if confirm.dry_run {
+        return preview(c, json!({ "op": "replace", "id": id, "rule": rule }));
+    }
     let r = c.call("PUT", &format!("/api/rules/{id}{}", confirm.query()), Some(rule))?;
     println!("rule #{id} {}", if enabled { "enabled" } else { "disabled" });
     confirm_hint(&r);
@@ -967,7 +1015,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
             println!("kept rule #{id}: {}", describe_rule(&r));
         }
-        Cmd::Rm { id } => {
+        Cmd::Rm { id, dry_run: true } => preview(&c, json!({ "op": "remove", "id": id }))?,
+        Cmd::Rm { id, dry_run: false } => {
             c.call("DELETE", &format!("/api/rules/{id}"), None)?;
             println!("removed rule #{id}");
         }

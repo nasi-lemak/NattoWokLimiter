@@ -476,29 +476,39 @@ impl Engine {
     }
 
     fn refresh_effective(&mut self) {
-        self.effective = match self.clock {
-            Some((day, minute)) => self.rules.effective_at(day, minute, &self.network),
-            None => self.rules.clone(),
-        };
-        let now = chrono::Utc::now().timestamp();
-        for rule in &mut self.effective.rules {
-            rule.enabled &= !rule.expired(now);
-        }
-        // Apps waiting for an answer are blocked, before any other rule.
         // Domain rules apply to the addresses their domains resolve to now.
         // This runs every tick; scanning the DNS cache again is only needed
         // when it changed.
-        {
-            let now = chrono::Utc::now().timestamp();
-            let dns = self.dns.lock().unwrap_or_else(|p| p.into_inner());
-            if self.resolved.0 != Some(dns.generation()) {
-                self.resolved = (Some(dns.generation()), HashMap::new());
-            }
-            let resolved = &mut self.resolved.1;
-            self.effective.resolve_domains(|patterns| {
-                resolved.entry(patterns.to_vec()).or_insert_with(|| dns.addresses(patterns, now)).clone()
-            });
+        let dns = Arc::clone(&self.dns);
+        let dns = dns.lock().unwrap_or_else(|p| p.into_inner());
+        if self.resolved.0 != Some(dns.generation()) {
+            self.resolved = (Some(dns.generation()), HashMap::new());
         }
+        let mut resolved = std::mem::take(&mut self.resolved.1);
+        let now = chrono::Utc::now().timestamp();
+        self.effective = self.effective_with(&self.rules, |patterns| {
+            resolved.entry(patterns.to_vec()).or_insert_with(|| dns.addresses(patterns, now)).clone()
+        });
+        self.resolved.1 = resolved;
+    }
+
+    /// The rules in effect now if `rules` were the rule set: schedules,
+    /// networks and expiry applied, domains resolved, and apps waiting for
+    /// an answer blocked before anything else.
+    fn effective_with(
+        &self,
+        rules: &RuleSet,
+        resolve: impl FnMut(&[nwl_core::dns::DomainPattern]) -> Vec<std::net::IpAddr>,
+    ) -> RuleSet {
+        let mut effective = match self.clock {
+            Some((day, minute)) => rules.effective_at(day, minute, &self.network),
+            None => rules.clone(),
+        };
+        let now = chrono::Utc::now().timestamp();
+        for rule in &mut effective.rules {
+            rule.enabled &= !rule.expired(now);
+        }
+        effective.resolve_domains(resolve);
         let waiting = self.pending.iter().enumerate().map(|(i, p)| Rule {
             id: WAITING_RULE_BASE + i as RuleId,
             name: format!("Waiting for your answer: {}", p.name),
@@ -514,7 +524,102 @@ impl Engine {
             unconfirmed: None,
             owner: None,
         });
-        self.effective.rules.splice(0..0, waiting);
+        effective.rules.splice(0..0, waiting);
+        effective
+    }
+
+    /// What `change` would do to the connections open now, without making
+    /// it. An invalid change is refused as it would be when made.
+    pub fn preview(&self, change: nwl_core::api::RuleChange) -> Result<nwl_core::api::Preview, RuleError> {
+        use nwl_core::api::{Preview, PreviewChange, RuleChange};
+        let mut candidate = self.rules.clone();
+        match change {
+            RuleChange::Add { rule, index } => {
+                let id = candidate.add(rule)?;
+                if let Some(index) = index {
+                    let rule = candidate.remove(id)?;
+                    candidate.rules.insert(index.min(candidate.rules.len()), rule);
+                }
+            }
+            RuleChange::Replace { id, rule } => candidate.replace(id, rule)?,
+            RuleChange::Remove { id } => drop(candidate.remove(id)?),
+            RuleChange::Move { id, index } => {
+                let rule = candidate.remove(id)?;
+                candidate.rules.insert(index.min(candidate.rules.len()), rule);
+            }
+            RuleChange::All { rules } => candidate = RuleSet::new(rules)?,
+        }
+        let now = chrono::Utc::now().timestamp();
+        let after = {
+            let dns = self.dns.lock().unwrap_or_else(|p| p.into_inner());
+            self.effective_with(&candidate, |patterns| dns.addresses(patterns, now))
+        };
+        let describe = |rules: &RuleSet, d: &nwl_core::rules::Decision| {
+            let named = |id: RuleId| match rules.get(id) {
+                Some(r) if !r.name.is_empty() => format!("rule {id} ({})", r.name),
+                _ => format!("rule {id}"),
+            };
+            // A direction is blocked when the rule deciding it isn't an
+            // allow rule (a block rule, or a used-up quota).
+            let blocking =
+                |id: Option<RuleId>| id.filter(|&id| rules.get(id).is_none_or(|r| r.action != Action::Allow));
+            let mut parts = vec![match (blocking(d.incoming), blocking(d.outgoing)) {
+                (None, None) => "allowed".to_string(),
+                (Some(a), Some(b)) if a == b => format!("blocked by {}", named(a)),
+                (Some(a), Some(b)) => format!("incoming blocked by {}, outgoing by {}", named(a), named(b)),
+                (Some(a), None) => format!("incoming blocked by {}", named(a)),
+                (None, Some(b)) => format!("outgoing blocked by {}", named(b)),
+            }];
+            if !d.limits.is_empty() {
+                let ids: Vec<String> = d.limits.iter().map(|id| named(*id)).collect();
+                parts.push(format!("limited by {}", ids.join(", ")));
+            }
+            if !d.quotas.is_empty() {
+                let ids: Vec<String> = d.quotas.iter().map(|id| named(*id)).collect();
+                parts.push(format!("counted by {}", ids.join(", ")));
+            }
+            parts.join("; ")
+        };
+
+        let mut preview = Preview::default();
+        let mut grouped: BTreeMap<(AppId, String, String), PreviewChange> = BTreeMap::new();
+        for conn in self.snapshot.connections.iter().filter(|c| !c.closed) {
+            preview.connections += 1;
+            let process = conn.pid.and_then(|pid| self.snapshot.processes.get(&pid));
+            let ctx = MatchCtx { conn, process };
+            let was = self.effective.decide(&ctx, &self.exhausted);
+            let will = after.decide(&ctx, &self.exhausted);
+            let (was, will) = (describe(&self.effective, &was), describe(&after, &will));
+            if was == will {
+                continue;
+            }
+            let app = process.map(|p| p.app_id()).unwrap_or_else(|| AppId("(unknown program)".into()));
+            let entry =
+                grouped.entry((app.clone(), was.clone(), will.clone())).or_insert_with(|| PreviewChange {
+                    name: self.app_name(&app),
+                    app,
+                    connections: 0,
+                    example: conn.key.remote,
+                    before: was,
+                    after: will,
+                });
+            entry.connections += 1;
+        }
+        preview.changes = grouped.into_values().collect();
+        preview.changes.sort_by(|a, b| b.connections.cmp(&a.connections).then_with(|| a.name.cmp(&b.name)));
+        let shadowed_now = self.rules.shadowed();
+        preview.never_decide =
+            candidate.shadowed().into_iter().filter(|pair| !shadowed_now.contains(pair)).collect();
+        if self.status.paused {
+            preview.notes.push("rules are paused: nothing is enforced until they are resumed".into());
+        }
+        if !self.status.enforcing {
+            preview.notes.push("monitor-only: rules are evaluated but not enforced".into());
+        }
+        preview
+            .notes
+            .push("only connections open now are compared; programs not running now aren't shown".into());
+        Ok(preview)
     }
 
     pub fn settings(&self) -> DaemonSettings {
@@ -2397,6 +2502,56 @@ mod tests {
         e.ingest(snap(0, 0, 0), at(12));
         e.set_settings(DaemonSettings { ask_new_apps: false, ..DaemonSettings::default() }).unwrap();
         assert!(e.prompts().is_empty() && e.policy().rules.enabled().count() == 0);
+    }
+
+    /// A change is previewed against the connections open now, and nothing
+    /// changes.
+    #[test]
+    fn rule_changes_are_previewed() {
+        use nwl_core::api::RuleChange;
+        let mut e = Engine::new(temp_store("preview"), 10).unwrap();
+        e.ingest(snap(0, 0, 0), at(12));
+        let block =
+            rule(r#"{"name":"no steam","match":{"app":"/opt/steam/steam"},"action":{"type":"block"}}"#);
+        let p = e.preview(RuleChange::Add { rule: block.clone(), index: None }).unwrap();
+        assert_eq!(p.connections, 1);
+        assert_eq!(p.changes.len(), 1);
+        let ch = &p.changes[0];
+        assert_eq!((ch.name.as_str(), ch.connections), ("steam", 1));
+        assert_eq!((ch.before.as_str(), ch.after.as_str()), ("allowed", "blocked by rule 1 (no steam)"));
+        assert_eq!(ch.example, Some("1.2.3.4:443".parse().unwrap()));
+        assert!(e.rules.rules.is_empty(), "nothing was changed");
+
+        // Made for real: removing it and adding a limit are previewed too.
+        let id = e.add_rule(block).unwrap();
+        let p = e.preview(RuleChange::Remove { id }).unwrap();
+        assert_eq!(
+            (p.changes[0].before.as_str(), p.changes[0].after.as_str()),
+            ("blocked by rule 1 (no steam)", "allowed")
+        );
+        let limit = rule(r#"{"name":"slow","action":{"type":"limit","download":"1MB/s"}}"#);
+        let p = e.preview(RuleChange::Add { rule: limit, index: None }).unwrap();
+        assert_eq!(p.changes[0].after, "blocked by rule 1 (no steam); limited by rule 2 (slow)");
+        // An allow placed first lets it through; one placed last changes nothing.
+        let allow = rule(r#"{"name":"ok","action":{"type":"allow"}}"#);
+        let p = e.preview(RuleChange::Add { rule: allow.clone(), index: Some(0) }).unwrap();
+        assert_eq!(p.changes[0].after, "allowed");
+        let p = e.preview(RuleChange::Add { rule: allow, index: None }).unwrap();
+        assert!(p.changes.is_empty() && p.never_decide.is_empty(), "{p:?}");
+        // A narrower block after it would never decide anything.
+        let narrower =
+            rule(r#"{"match":{"app":"/opt/steam/steam","remote":["1.2.3.0/24"]},"action":{"type":"block"}}"#);
+        let p = e.preview(RuleChange::Add { rule: narrower, index: None }).unwrap();
+        assert!(p.changes.is_empty(), "{p:?}");
+        assert_eq!(p.never_decide, [(2, 1)], "rule 1 takes all its traffic");
+        let out = rule(r#"{"match":{"app":"/opt/steam/steam"},"action":{"type":"block","direction":"out"}}"#);
+        let p = e.preview(RuleChange::Replace { id, rule: out }).unwrap();
+        assert_eq!(p.changes[0].after, "outgoing blocked by rule 1");
+        // Invalid changes are refused as they would be when made.
+        assert!(e.preview(RuleChange::Remove { id: 99 }).is_err());
+        let bad = rule(r#"{"action":{"type":"limit"}}"#);
+        assert!(e.preview(RuleChange::Add { rule: bad, index: None }).is_err());
+        assert_eq!(e.rules.rules.len(), 1);
     }
 
     /// Someone starting endless distinct programs: waiting apps and known

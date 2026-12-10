@@ -556,6 +556,64 @@ pub struct SimulateRequest {
     pub uid: Option<u32>,
 }
 
+/// A change to the rules, to preview before making it (`POST /api/preview`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "op", deny_unknown_fields)]
+pub enum RuleChange {
+    /// Add `rule` at `index` (the end when not given).
+    Add {
+        rule: crate::rules::Rule,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
+    Replace {
+        id: crate::rules::RuleId,
+        rule: crate::rules::Rule,
+    },
+    Remove {
+        id: crate::rules::RuleId,
+    },
+    Move {
+        id: crate::rules::RuleId,
+        index: usize,
+    },
+    /// Every rule at once (a backup about to be imported, say).
+    All {
+        rules: Vec<crate::rules::Rule>,
+    },
+}
+
+/// Open connections of one program whose treatment the change alters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewChange {
+    pub app: AppId,
+    pub name: String,
+    /// How many of its open connections change this way.
+    pub connections: usize,
+    /// One of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example: Option<std::net::SocketAddr>,
+    /// What the rules do to them now, and after the change: "allowed",
+    /// "blocked by rule 3", "outgoing blocked by rule 3; limited by rule 5" ...
+    pub before: String,
+    pub after: String,
+}
+
+/// What a rule change would do to the connections open now
+/// (`POST /api/preview`). Nothing is changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preview {
+    /// Open connections compared.
+    pub connections: usize,
+    pub changes: Vec<PreviewChange>,
+    /// Rules the change would leave without effect, each with the earlier
+    /// rule that takes its traffic.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub never_decide: Vec<(crate::rules::RuleId, crate::rules::RuleId)>,
+    /// Caveats: paused, monitor-only, connections not open now aren't shown.
+    pub notes: Vec<String>,
+}
+
 /// What one rule does to the simulated connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleTrace {
