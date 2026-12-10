@@ -230,7 +230,8 @@ the program noted at the first datagram so an exited process is still named, a p
 another program left unattributed; sessions named per process, stale ones from a crashed daemon
 stopped at start. WFP and download limits not started · Verified: unit (event parsing, counter
 hand-out, gone sockets); Windows CI test `udp_bytes_are_counted_per_process` (loopback, exact
-byte counts) · Limits: a driver
+byte counts per port, a socket closed before any sample), green at 6d7906f after it caught
+receives being read by the wrong port · Limits: a driver
 needs EV signing and Microsoft attestation, which the project can't do without the owner.
 
 **B-7.5 Close connections over IPv6** · P2 · Status: not started (`SetTcpEntry` is IPv4 only).

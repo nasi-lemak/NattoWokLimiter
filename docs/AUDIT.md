@@ -40,6 +40,7 @@ keeps the evidence.
 | A-16 | fixed (tested) | fe90f83, 3ccfc74, acb5c7c | essential-traffic safelist (harness checks it loads); `nwld --clear`; ask mode skips system services unless asked to (`system_services_are_not_held_unless_asked`). Windows has no essential-traffic safelist (its rules only cover what they name) |
 | A-18 | fixed (tested) | 3ccfc74, a773b73 | the engine's persisted known programs go to the Windows plan, so rules cover programs seen before a restart; a program never seen is still reported per rule (an exact path in the rule is installed as is) |
 | A-17 | fixed (tested) | 8cf85cf | answers believed only for this host's own queries; `believes_only_answers_to_our_queries` (real kernel) ignores forged and unsolicited answers; names validated and capped |
+| A-19 | fixed (tested) | 029ef9c, 6d7906f | a real-time ETW session on the kernel network provider counts UDP payload bytes per process and port, including sockets closed between samples; Windows CI sends real loopback UDP and checks exact counts. Needs Administrator (the service has it); headers aren't counted |
 | A-20 | fixed (tested) | 51329e4 | `a_missing_reading_does_not_count_the_socket_again`; failed eBPF reads are "no reading" |
 | A-21 | mitigated | 51329e4 | `an_old_socket_seen_late_is_baselined`: a late socket holding more than the interfaces moved is baselined; smaller ones are still counted |
 | A-22 | fixed (tested) | d06165a | `new_apps_wait_for_an_answer` checks no new-app event and nothing remembered |

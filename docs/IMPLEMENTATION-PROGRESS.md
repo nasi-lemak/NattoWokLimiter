@@ -168,18 +168,56 @@ own network namespace: TCP and UDP 1 MB/s within 15 % with no send errors (polic
 of `EPERM`s), someone else's qdisc untouched, nothing left after clear. The packages CI job checks
 the tree under the hardened unit.
 
+### Timed confirmation (e9b2197): B-5.9
+
+`--confirm 2m` on `nwl add/enable/disable/when` (and `?confirm=` on the API) applies a change that
+is undone at the deadline unless `nwl confirm ID` (or the dashboard's Keep button) keeps it: a
+rule that cuts off the dashboard's own access reverts by itself. *Checked*: engine and API tests;
+the demo daemon reverted an unconfirmed rule with a `rule_reverted` event.
+
+### Quotas: forecasts and periods (90f3db7, fb547c1, d768fea): B-14.3, B-14.4
+
+`nwl quotas` and the rules list show when a quota resets, the projected use at the current pace
+(counted from when counting started, not the period start), and when it would run out. Periods
+follow local time across daylight-saving changes (tested in two time zones), and a period never
+goes back unless the clock itself stepped back by hours. *Checked*: unit tests; CLI against the
+demo daemon.
+
+### Saves outside the engine lock (1b1cf00): A-10, B-20.1
+
+Periodic saves are serialized under the lock and written after it. *Checked*:
+`saves_are_prepared_then_written`; the demo daemon's state files.
+
+### Windows UDP counting with ETW (029ef9c, 6d7906f): A-19
+
+A real-time ETW session on the kernel network provider counts UDP payload bytes per process and
+port; closed and short-lived sockets are reported once more, named by the program seen at their
+first datagram. *Checked*: unit tests for parsing and bookkeeping; the Windows CI test sends real
+loopback UDP and checks exact counts per port, green at 6d7906f.
+
+### Privilege separation (1f9c4fb): B-4.4
+
+On Linux the API, dashboard, rule engine and state run as the `nwld` account with no
+capabilities; a root helper keeps the monitor, enforcer and DNS watcher and answers five typed,
+size-limited commands. *Checked*: unit tests (framing limits, unknown commands, the worker
+driving the helper, ownership hand-over that leaves links alone, as root); the real daemon as root
+in a private network namespace (two processes, worker CapEff 0, an address rule installed in
+nftables by the helper at the worker's request, a clean stop removes the table, a killed helper
+takes the worker down); the packages CI job (result below).
+
 ## Verification status
 
 | Check | Result |
 |-------|--------|
-| Linux unit + kernel tests (CI) | green at 9595bf0; 7ddb6e2 (upload queueing) pending |
-| Packages (deb/rpm install, auth, state dir, hardened unit) | green at 9595bf0; tc check added at 7ddb6e2, pending |
-| macOS build | green at 9595bf0 |
-| Windows service, firewall and QoS checks | green at 9595bf0 (QoS policy read back with its rate and program) |
+| Linux unit + kernel tests (CI) | green at d768fea (includes upload queueing, confirmation, quotas) |
+| Packages (deb/rpm install, auth, state dir, hardened unit, tc tree) | green at d768fea |
+| macOS build | green at d768fea |
+| Windows service, firewall and QoS checks | green at d768fea (QoS policy read back with its rate and program) |
+| Windows UDP counting (ETW, real loopback traffic) | green at 6d7906f (029ef9c failed and found the receive-port mix-up) |
+| Privilege separation in the installed package | pending at 1f9c4fb |
 | Windows real desktop (TESTING-WINDOWS.md) | not run: needs a real machine |
 
 ## Next
 
-1. Timed confirmation of risky rule changes (B-5.9 remainder).
-2. A-19: Windows UDP counting (ETW); download queueing on Linux (IFB).
-3. B-4.4: run the HTTP side without root.
+1. Download queueing on Linux (IFB; this kernel lacks the connmark action it needs, B-6.2).
+2. B-12.5 / A-49: Windows icon parsing out of the SYSTEM service.

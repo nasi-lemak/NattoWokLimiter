@@ -165,6 +165,10 @@ Stated plainly, so nobody relies on what isn't there:
   query on the network can still race a forged answer, as with any unencrypted DNS. Names are
   checked to be host names; at most 32 names are kept per address. DNS over HTTPS/TLS is
   invisible.
+* **What the unprivileged worker can't read** (Linux, privilege separation): app names and icons
+  from users' own `~/.local/share` are found only where home directories are readable by other
+  accounts, and programs only their owner can read get no fingerprint. Traffic, sockets and
+  enforcement are unaffected (they come from the root helper).
 * No rate limiting on the API beyond the session and code caps (local callers only).
 * A user with an admin role can do anything the daemon can do to the network; that is the point of
   the role.
