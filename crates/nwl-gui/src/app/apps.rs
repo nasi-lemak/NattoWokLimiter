@@ -286,7 +286,7 @@ impl NwlApp {
                         None => false,
                     },
                     (Ok(down), Ok(up)) => {
-                        let body = json!({"name": format!("Limit {}", dialog.name), "match": {"app": dialog.app}, "action": {"type": "limit", "download": down, "upload": up}});
+                        let body = json!({"name": format!("Limit {}", dialog.name), "match": {"app": nwl_core::rules::glob_escape(&dialog.app.0)}, "action": {"type": "limit", "download": down, "upload": up}});
                         let (method, path) = match dialog.rule {
                             Some(id) => ("PUT", format!("/api/rules/{id}")),
                             None => ("POST", "/api/rules".to_string()),

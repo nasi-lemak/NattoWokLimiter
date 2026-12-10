@@ -22,6 +22,17 @@ use std::str::FromStr;
 
 pub type RuleId = u64;
 
+/// Ids from here up are the daemon's own (synthetic rules such as "waiting
+/// for your answer"); ids of user rules stay below.
+pub const RESERVED_RULE_IDS: RuleId = 1 << 48;
+/// At most this many rules, so that one request can't make every decision
+/// slow or the firewall update huge.
+pub const MAX_RULES: usize = 2000;
+/// Longest rule name, app pattern or domain, in bytes.
+pub const MAX_TEXT: usize = 256;
+/// Most entries in one of a matcher's lists (networks, ports, domains).
+pub const MAX_LIST: usize = 256;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Rule {
     #[serde(default)]
@@ -370,7 +381,26 @@ impl AppPattern {
     }
 }
 
-/// Minimal glob matcher supporting `*` (any run) and `?` (any one char).
+/// A pattern that matches `text` literally: `*`, `?` and `[` are written
+/// `[*]`, `[?]` and `[[]`. Rules made from an app's path use it, so that a
+/// program called `/tmp/*` doesn't turn a block into a wildcard.
+pub fn glob_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '*' | '?' | '[' => {
+                out.push('[');
+                out.push(c);
+                out.push(']');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Minimal glob matcher supporting `*` (any run), `?` (any one char) and
+/// the literal escapes `[*]`, `[?]`, `[[]` (see [`glob_escape`]).
 pub fn glob_match(pattern: &str, text: &str, case_insensitive: bool) -> bool {
     let norm = |s: &str| -> Vec<char> {
         if case_insensitive {
@@ -380,10 +410,19 @@ pub fn glob_match(pattern: &str, text: &str, case_insensitive: bool) -> bool {
         }
     };
     let (p, t) = (norm(pattern), norm(text));
+    // An escaped character at `i`: `[*]`, `[?]` or `[[]`.
+    let escaped = |i: usize| {
+        (p.get(i) == Some(&'[') && p.get(i + 2) == Some(&']'))
+            .then(|| p[i + 1])
+            .filter(|c| matches!(c, '*' | '?' | '['))
+    };
     let (mut pi, mut ti) = (0, 0);
     let mut backtrack: Option<(usize, usize)> = None;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if escaped(pi).is_some_and(|c| c == t[ti]) {
+            pi += 3;
+            ti += 1;
+        } else if pi < p.len() && escaped(pi).is_none() && (p[pi] == '?' || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == '*' {
@@ -519,14 +558,26 @@ impl RuleSet {
     }
 
     fn next_id(&self) -> RuleId {
-        self.rules.iter().map(|r| r.id).max().unwrap_or(0) + 1
+        let next = self.rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        if next < RESERVED_RULE_IDS {
+            next
+        } else {
+            // Past the top (ids came from a backup): the lowest free id.
+            (1..).find(|id| self.get(*id).is_none()).unwrap_or(1)
+        }
     }
 
-    /// Validates and appends a rule, assigning an id when it has none (0) or a
-    /// duplicate one. Returns the id.
+    /// Validates and appends a rule, assigning an id when it has none (0), a
+    /// duplicate one or one in the reserved range. Returns the id.
     pub fn add(&mut self, mut rule: Rule) -> Result<RuleId, RuleError> {
         validate(&rule)?;
-        if rule.id == 0 || self.get(rule.id).is_some() {
+        if self.rules.len() >= MAX_RULES {
+            return Err(RuleError::Invalid {
+                name: rule.name,
+                reason: format!("there are already {MAX_RULES} rules, the most there can be"),
+            });
+        }
+        if rule.id == 0 || rule.id >= RESERVED_RULE_IDS || self.get(rule.id).is_some() {
             rule.id = self.next_id();
         }
         let id = rule.id;
@@ -615,8 +666,25 @@ impl RuleSet {
 }
 
 fn validate(rule: &Rule) -> Result<(), RuleError> {
-    let invalid =
-        |reason: &str| Err(RuleError::Invalid { name: rule.name.clone(), reason: reason.to_string() });
+    let invalid = |reason: &str| {
+        let name = rule.name.chars().take(64).collect();
+        Err(RuleError::Invalid { name, reason: reason.to_string() })
+    };
+    let m = &rule.matcher;
+    if rule.name.len() > MAX_TEXT
+        || m.app.as_ref().is_some_and(|a| a.0.len() > MAX_TEXT)
+        || m.domains.iter().any(|d| d.0.len() > MAX_TEXT)
+        || rule.network.as_ref().is_some_and(|n| n.names.iter().any(|s| s.len() > MAX_TEXT))
+    {
+        return invalid(&format!("names, app patterns and domains are at most {MAX_TEXT} bytes"));
+    }
+    if [m.remote.len(), m.remote_ports.len(), m.local_ports.len(), m.domains.len()]
+        .iter()
+        .chain(rule.network.as_ref().map(|n| n.names.len()).as_ref())
+        .any(|n| *n > MAX_LIST)
+    {
+        return invalid(&format!("a rule lists at most {MAX_LIST} networks, ports, domains or names"));
+    }
     match &rule.action {
         Action::Limit { download: None, upload: None } => {
             invalid("a limit needs a download and/or upload rate")
@@ -675,6 +743,34 @@ mod tests {
     }
 
     #[test]
+    fn ids_and_sizes_are_bounded() {
+        let mut set = RuleSet::default();
+        let mut r = rule(r#"{"action":{"type":"block"}}"#);
+        r.id = u64::MAX;
+        let id = set.add(r.clone()).unwrap();
+        assert!(id < RESERVED_RULE_IDS, "a reserved id is replaced");
+        r.id = RESERVED_RULE_IDS - 1;
+        assert_eq!(set.add(r).unwrap(), RESERVED_RULE_IDS - 1);
+        assert!(set.add(rule(r#"{"action":{"type":"allow"}}"#)).unwrap() < RESERVED_RULE_IDS - 1);
+
+        let long = "x".repeat(MAX_TEXT + 1);
+        let mut set = RuleSet::default();
+        for json in [
+            format!(r#"{{"name":"{long}","action":{{"type":"allow"}}}}"#),
+            format!(r#"{{"match":{{"app":"{long}"}},"action":{{"type":"allow"}}}}"#),
+        ] {
+            assert!(set.add(rule(&json)).is_err());
+        }
+        let ports = vec![80u16; MAX_LIST + 1];
+        let json = serde_json::json!({"match": {"remote_ports": ports}, "action": {"type": "block"}});
+        assert!(set.add(serde_json::from_value(json).unwrap()).is_err());
+        for _ in 0..MAX_RULES {
+            set.add(rule(r#"{"action":{"type":"allow"}}"#)).unwrap();
+        }
+        assert!(set.add(rule(r#"{"action":{"type":"allow"}}"#)).is_err(), "at most MAX_RULES");
+    }
+
+    #[test]
     fn glob() {
         assert!(glob_match("*", "", false));
         assert!(glob_match("fire*", "firefox", false));
@@ -686,6 +782,13 @@ mod tests {
         assert!(!glob_match("STEAM.EXE", "steam.exe", false));
         assert!(glob_match("a*b*c", "axxbyyc", false));
         assert!(!glob_match("a*b*c", "axxbyy", false));
+        for text in ["/tmp/*", "/opt/a?b[1]/x", "C:\\Games\\[*]\\a.exe", "[["] {
+            let p = glob_escape(text);
+            assert!(glob_match(&p, text, false), "{p}");
+        }
+        assert!(!glob_match(&glob_escape("/tmp/*"), "/tmp/evil", false));
+        assert!(!glob_match(&glob_escape("/a?"), "/ab", false));
+        assert!(glob_match("/opt/[x]/*", "/opt/[x]/y", false), "other brackets are plain text");
     }
 
     #[test]

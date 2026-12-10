@@ -37,7 +37,7 @@ const IDENTITIES: &str = "identities.json";
 const IDENTITY_CHECK_SECS: i64 = 60;
 /// Ids of the temporary rules that hold apps waiting for an answer, far
 /// above any user rule's.
-const WAITING_RULE_BASE: RuleId = 1 << 48;
+const WAITING_RULE_BASE: RuleId = nwl_core::rules::RESERVED_RULE_IDS;
 const MAX_EVENTS: usize = 500;
 
 pub struct Engine {
@@ -139,6 +139,25 @@ pub fn period_key(period: Period, now: &DateTime<Local>) -> String {
             format!("{}-W{:02}", w.year(), w.week())
         }
         Period::Month => now.format("%Y-%m").to_string(),
+    }
+}
+
+/// The period key for `now`, given the current one. When the clock steps
+/// back a little (an NTP correction around midnight) the period doesn't
+/// start over, which would hand out a fresh quota; a large step back (the
+/// clock had been far ahead) is believed.
+fn next_period_key(current: Option<&str>, period: Period, now: &DateTime<Local>) -> String {
+    let key = period_key(period, now);
+    match current {
+        Some(current) if current > key.as_str() => {
+            let soon = *now + chrono::Duration::hours(2);
+            if current <= period_key(period, &soon).as_str() {
+                current.to_string()
+            } else {
+                key
+            }
+        }
+        _ => key,
     }
 }
 
@@ -379,7 +398,10 @@ impl Engine {
             id: WAITING_RULE_BASE + i as RuleId,
             name: format!("Waiting for your answer: {}", p.name),
             enabled: true,
-            matcher: Matcher { app: Some(AppPattern(p.app.0.clone())), ..Matcher::default() },
+            matcher: Matcher {
+                app: Some(AppPattern(nwl_core::rules::glob_escape(&p.app.0))),
+                ..Matcher::default()
+            },
             action: Action::Block { direction: Direction::Both },
             schedule: None,
             network: None,
@@ -397,6 +419,7 @@ impl Engine {
             for p in std::mem::take(&mut self.pending) {
                 self.known_apps.insert(p.app);
             }
+            self.known_apps.extend(std::mem::take(&mut self.allowed_once));
             self.refresh_effective();
         }
         self.settings = settings;
@@ -423,11 +446,13 @@ impl Engine {
                 self.known_apps.insert(prompt.app.clone());
                 let rule = serde_json::json!({
                     "name": format!("Block {}", prompt.name),
-                    "match": {"app": prompt.app.0},
+                    "match": {"app": nwl_core::rules::glob_escape(&prompt.app.0)},
                     "action": {"type": "block"},
                 });
                 let rule: Rule = serde_json::from_value(rule).map_err(|e| e.to_string())?;
-                self.add_rule(rule).map_err(|e| e.to_string())?;
+                // First, so that no earlier allow rule overrides the answer.
+                let id = self.add_rule(rule).map_err(|e| e.to_string())?;
+                self.move_rule(id, 0).map_err(|e| e.to_string())?;
             }
         }
         self.refresh_effective();
@@ -538,7 +563,8 @@ impl Engine {
 
     pub fn ingest(&mut self, snap: Snapshot, now: DateTime<Local>) {
         for p in [Period::Day, Period::Week, Period::Month] {
-            self.period_keys.insert(period_name(p), period_key(p, &now));
+            let key = next_period_key(self.period_keys.get(period_name(p)).map(String::as_str), p, &now);
+            self.period_keys.insert(period_name(p), key);
         }
         let day = Day::from_index(now.weekday().num_days_from_monday() as usize);
         self.clock = Some((day, (now.hour() * 60 + now.minute()) as u16));
@@ -554,7 +580,10 @@ impl Engine {
         let conns: HashMap<&ConnKey, &Connection> = snap.connections.iter().map(|c| (&c.key, c)).collect();
         self.conn_rates.clear();
         for d in &deltas {
-            self.conn_rates.insert(d.key.clone(), (d.up * 1000 / elapsed_ms, d.down * 1000 / elapsed_ms));
+            self.conn_rates.insert(
+                d.key.clone(),
+                (d.up.saturating_mul(1000) / elapsed_ms, d.down.saturating_mul(1000) / elapsed_ms),
+            );
             if d.loopback && !self.count_loopback {
                 continue;
             }
@@ -576,7 +605,7 @@ impl Engine {
                     let bytes = match direction {
                         Direction::In => d.down,
                         Direction::Out => d.up,
-                        Direction::Both => d.up + d.down,
+                        Direction::Both => d.up.saturating_add(d.down),
                     };
                     let key = self.key_for(*period);
                     self.quotas.record(id, &key, bytes);
@@ -592,10 +621,12 @@ impl Engine {
         let mut asked = false;
         for process in snap.processes.values() {
             let app = process.app_id();
-            let waiting = self.pending.iter().any(|p| p.app == app);
-            if !waiting && self.known_apps.insert(app.clone()) && !self.suppress_new_app_events {
+            // Waiting apps and apps allowed "this time" aren't known yet (and
+            // not new either): an answer or a restart decides.
+            let undecided = self.pending.iter().any(|p| p.app == app) || self.allowed_once.contains(&app);
+            if !undecided && self.known_apps.insert(app.clone()) && !self.suppress_new_app_events {
                 let name = self.app_name(&app);
-                if self.settings.ask_new_apps && !self.allowed_once.contains(&app) {
+                if self.settings.ask_new_apps {
                     // Known only once answered: a restart asks again.
                     self.known_apps.remove(&app);
                     let since = chrono::Utc::now().timestamp_millis();
@@ -654,7 +685,9 @@ impl Engine {
                 if !self.exhausted.contains(&s.rule) && announce {
                     self.push_event(EventKind::QuotaExhausted { rule: s.rule, name });
                 }
-            } else if s.used * 10 >= s.limit * 8 && self.warned.get(&s.rule) != Some(&s.period_key) {
+            } else if u128::from(s.used) * 10 >= u128::from(s.limit) * 8
+                && self.warned.get(&s.rule) != Some(&s.period_key)
+            {
                 self.warned.insert(s.rule, s.period_key.clone());
                 if announce {
                     self.push_event(EventKind::QuotaWarning { rule: s.rule, name, percent: 80 });
@@ -833,61 +866,66 @@ impl Engine {
     }
 
     pub fn apps(&self) -> Vec<AppView> {
-        let mut apps: Vec<AppView> = self
-            .accountant
-            .apps()
-            .map(|s| {
-                let sample = self.app_samples.get(&s.app);
-                let scoped: Vec<&Rule> = self
-                    .rules
-                    .enabled()
-                    .filter(|r| match (&r.matcher.app, sample) {
-                        (Some(p), Some(proc_)) => p.matches_process(proc_),
-                        (Some(p), None) => p.matches_app(&s.app),
-                        (None, _) => false,
-                    })
-                    .collect();
-                // The one-click toggles control unconditional app-wide rules.
-                let one_click = |r: &&&Rule| app_only(r) && r.schedule.is_none() && r.network.is_none();
-                let block_rule = scoped
-                    .iter()
-                    .filter(one_click)
-                    .find(|r| matches!(r.action, Action::Block { direction: Direction::Both }))
-                    .map(|r| r.id);
-                let limit_rule = scoped
-                    .iter()
-                    .filter(one_click)
-                    .find(|r| matches!(r.action, Action::Limit { .. }))
-                    .map(|r| r.id);
-                let active = |r: &&&Rule| self.effective.get(r.id).is_some_and(|e| e.enabled);
-                let blocked = scoped.iter().filter(active).any(|r| {
-                    app_only(r)
-                        && (matches!(r.action, Action::Block { direction: Direction::Both })
-                            || self.exhausted.contains(&r.id))
-                });
-                let info = self.app_info.get(&s.app).and_then(Option::as_ref);
-                let waiting = self.pending.iter().any(|p| p.app == s.app);
-                AppView {
-                    app: s.app.clone(),
-                    name: info.map_or_else(|| s.name.clone(), |i| i.name.clone()),
-                    icon: info.is_some_and(|i| i.icon.is_some()),
-                    waiting,
-                    sha256: self.identities.get(&s.app).map(|f| f.sha256.clone()),
-                    program_since: self.identities.get(&s.app).map(|f| f.since),
-                    pids: s.pids.iter().copied().collect(),
-                    connections: s.connections,
-                    rate_up: s.rate_up,
-                    rate_down: s.rate_down,
-                    total_up: s.total_up,
-                    total_down: s.total_down,
-                    history: s.history.samples().collect(),
-                    rules: scoped.iter().map(|r| r.id).collect(),
-                    block_rule,
-                    limit_rule,
-                    blocked: blocked || waiting,
-                }
-            })
-            .collect();
+        let mut apps: Vec<AppView> =
+            self.accountant
+                .apps()
+                .map(|s| {
+                    let sample = self.app_samples.get(&s.app);
+                    let scoped: Vec<&Rule> = self
+                        .rules
+                        .enabled()
+                        .filter(|r| match (&r.matcher.app, sample) {
+                            (Some(p), Some(proc_)) => p.matches_process(proc_),
+                            (Some(p), None) => p.matches_app(&s.app),
+                            (None, _) => false,
+                        })
+                        .collect();
+                    // The one-click toggles control unconditional app-wide rules.
+                    let one_click = |r: &&&Rule| app_only(r) && r.schedule.is_none() && r.network.is_none();
+                    let block_rule = scoped
+                        .iter()
+                        .filter(one_click)
+                        .find(|r| matches!(r.action, Action::Block { direction: Direction::Both }))
+                        .map(|r| r.id);
+                    let limit_rule = scoped
+                        .iter()
+                        .filter(one_click)
+                        .find(|r| matches!(r.action, Action::Limit { .. }))
+                        .map(|r| r.id);
+                    // Decided like enforcement decides: an exhausted quota blocks,
+                    // otherwise the first allow or block rule wins.
+                    let in_force: Vec<&Rule> = self
+                        .effective
+                        .enabled()
+                        .filter(|r| app_only(r) && scoped.iter().any(|s| s.id == r.id))
+                        .collect();
+                    let blocked = in_force.iter().any(|r| self.exhausted.contains(&r.id))
+                        || in_force.iter().find(|r| r.action.is_access()).is_some_and(|r| {
+                            matches!(r.action, Action::Block { direction: Direction::Both })
+                        });
+                    let info = self.app_info.get(&s.app).and_then(Option::as_ref);
+                    let waiting = self.pending.iter().any(|p| p.app == s.app);
+                    AppView {
+                        app: s.app.clone(),
+                        name: info.map_or_else(|| s.name.clone(), |i| i.name.clone()),
+                        icon: info.is_some_and(|i| i.icon.is_some()),
+                        waiting,
+                        sha256: self.identities.get(&s.app).map(|f| f.sha256.clone()),
+                        program_since: self.identities.get(&s.app).map(|f| f.since),
+                        pids: s.pids.iter().copied().collect(),
+                        connections: s.connections,
+                        rate_up: s.rate_up,
+                        rate_down: s.rate_down,
+                        total_up: s.total_up,
+                        total_down: s.total_down,
+                        history: s.history.samples().collect(),
+                        rules: scoped.iter().map(|r| r.id).collect(),
+                        block_rule,
+                        limit_rule,
+                        blocked: blocked || waiting,
+                    }
+                })
+                .collect();
         apps.sort_by(|a, b| {
             (b.rate_up + b.rate_down)
                 .cmp(&(a.rate_up + a.rate_down))
@@ -1029,12 +1067,7 @@ impl Engine {
         let mut out = String::from("day,app,upload_bytes,download_bytes\n");
         for d in self.usage(days) {
             for a in d.apps {
-                let app = if a.app.0.contains([',', '"', '\n']) {
-                    format!("\"{}\"", a.app.0.replace('"', "\"\""))
-                } else {
-                    a.app.0.clone()
-                };
-                out += &format!("{},{app},{},{}\n", d.day, a.up, a.down);
+                out += &format!("{},{},{},{}\n", d.day, nwl_core::history::csv_field(&a.app.0), a.up, a.down);
             }
         }
         out
@@ -1203,6 +1236,14 @@ mod tests {
             .unwrap();
         let app = &e.apps()[0];
         assert_eq!(app.block_rule, Some(id));
+        assert!(app.blocked);
+        // An earlier allow rule wins over the block: the app isn't blocked.
+        let allow =
+            e.add_rule(rule(r#"{"match":{"app":"/opt/steam/steam"},"action":{"type":"allow"}}"#)).unwrap();
+        e.move_rule(allow, 0).unwrap();
+        assert!(!e.apps()[0].blocked, "shown the way it is enforced");
+        e.remove_rule(allow).unwrap();
+        let app = &e.apps()[0];
         assert!(app.blocked);
         e.remove_rule(id).unwrap();
         assert!(!e.apps()[0].blocked);
@@ -1516,7 +1557,6 @@ mod tests {
     #[test]
     fn backups_restore_and_merge() {
         let mut e = Engine::new(temp_store("backup"), 10).unwrap();
-        let rule = |json: &str| -> Rule { serde_json::from_str(json).unwrap() };
         e.add_rule(rule(r#"{"name":"a","match":{"app":"steam"},"action":{"type":"block"}}"#)).unwrap();
         e.set_network("test", Detected { name: Some("Pixel".into()), metered: Some(false) });
         e.set_metered(Some(true)).unwrap();
@@ -1579,14 +1619,22 @@ mod tests {
         e.answer(&steam, Answer::Once).unwrap();
         assert!(e.prompts().is_empty() && !e.apps()[0].blocked);
         assert_eq!(e.policy().rules.enabled().count(), 0);
+        let before = e.events_since(0).len();
+        e.ingest(snap(2000, 0, 0), at(12));
+        assert!(
+            !e.events_since(0)[before..].iter().any(|ev| matches!(ev.kind, EventKind::NewApp { .. })),
+            "allowed this time is not a new app"
+        );
         e.save().unwrap();
 
         // "This time" is forgotten on restart; "Block" adds a rule.
         let mut e = Engine::new(Store::open(dir.clone()).unwrap(), 10).unwrap();
         e.ingest(snap(0, 0, 0), at(12));
         assert_eq!(e.prompts().len(), 1);
+        e.add_rule(rule(r#"{"name":"allow all","action":{"type":"allow"}}"#)).unwrap();
         e.answer(&steam, Answer::Block).unwrap();
-        assert_eq!(e.rules.rules[0].name, "Block steam");
+        assert_eq!(e.rules.rules[0].name, "Block steam", "before the allow rule");
+        assert!(e.apps()[0].blocked);
         assert!(e.answer(&steam, Answer::Allow).is_err(), "nothing waiting any more");
         e.save().unwrap();
         let mut e = Engine::new(Store::open(dir).unwrap(), 10).unwrap();
@@ -1644,11 +1692,20 @@ mod tests {
         assert_eq!(conn.domain.as_deref(), Some("cdn.example.com"));
     }
 
+    fn rule(json: &str) -> Rule {
+        serde_json::from_str(json).unwrap()
+    }
+
     #[test]
     fn period_keys() {
         let t = at(12);
         assert_eq!(period_key(Period::Day, &t), "2026-10-12");
         assert_eq!(period_key(Period::Week, &t), "2026-W42");
         assert_eq!(period_key(Period::Month, &t), "2026-10");
+        let next = |current: &str, t: DateTime<Local>| next_period_key(Some(current), Period::Day, &t);
+        let late = Local.with_ymd_and_hms(2026, 10, 11, 23, 59, 0).unwrap();
+        assert_eq!(next("2026-10-12", late), "2026-10-12", "a small step back keeps the day");
+        assert_eq!(next("2027-03-01", t), "2026-10-12", "a clock far ahead was wrong");
+        assert_eq!(next("2026-10-11", t), "2026-10-12");
     }
 }

@@ -4,6 +4,7 @@
 use nwl_core::api::AppView;
 use nwl_core::model::AppId;
 use nwl_core::rate::format_bytes;
+use nwl_core::rules::glob_escape;
 use serde_json::{json, Value};
 
 /// Limit presets offered in the tray and on notifications, bytes/s.
@@ -59,11 +60,12 @@ pub fn request(target: &Target, action: &QuickAction) -> Option<Request> {
     let name = &target.name;
     Some(match action {
         QuickAction::Block if target.block_rule.is_some() => return None,
+        // First, so that no earlier allow rule overrides it.
         QuickAction::Block => Request {
             method: "POST",
-            path: "/api/rules".into(),
+            path: "/api/rules?index=0".into(),
             body: Some(
-                json!({"name": format!("Block {name}"), "match": {"app": target.app}, "action": {"type": "block"}}),
+                json!({"name": format!("Block {name}"), "match": {"app": glob_escape(&target.app.0)}, "action": {"type": "block"}}),
             ),
             done: format!("Blocked {name}"),
         },
@@ -76,7 +78,7 @@ pub fn request(target: &Target, action: &QuickAction) -> Option<Request> {
         QuickAction::Limit(rate) => {
             let body = json!({
                 "name": format!("Limit {name}"),
-                "match": {"app": target.app},
+                "match": {"app": glob_escape(&target.app.0)},
                 "action": {"type": "limit", "download": rate, "upload": rate},
             });
             let (method, path) = match target.limit_rule {
@@ -125,7 +127,7 @@ mod tests {
     #[test]
     fn requests() {
         let r = request(&target(None, None), &QuickAction::Block).unwrap();
-        assert_eq!((r.method, r.path.as_str()), ("POST", "/api/rules"));
+        assert_eq!((r.method, r.path.as_str()), ("POST", "/api/rules?index=0"));
         assert_eq!(r.body.unwrap()["match"]["app"], "/usr/bin/rclone");
         assert_eq!(request(&target(Some(4), None), &QuickAction::Block), None, "already blocked");
         assert_eq!(request(&target(Some(4), None), &QuickAction::Unblock).unwrap().path, "/api/rules/4");

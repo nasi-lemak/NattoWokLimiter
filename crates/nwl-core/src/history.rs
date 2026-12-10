@@ -115,7 +115,17 @@ pub struct TrafficHistory {
     minutes: BTreeMap<i64, Bucket>,
     #[serde(default)]
     hours: BTreeMap<i64, Bucket>,
+    /// When the clock last jumped far forward: pruning waits until the new
+    /// time has held for a while, so a clock that is briefly wrong (and
+    /// then corrected) doesn't throw away months of history.
+    #[serde(skip)]
+    jumped_at: Option<i64>,
 }
+
+/// How far ahead of the newest sample counts as a clock jump.
+const JUMP: i64 = 6 * HOUR;
+/// How long a jumped clock must hold before old samples are pruned.
+const SETTLE: i64 = HOUR;
 
 impl TrafficHistory {
     /// Adds traffic observed at `now` (unix seconds).
@@ -134,12 +144,28 @@ impl TrafficHistory {
         if sample.system == [0, 0] && sample.apps.is_empty() {
             return;
         }
+        let newest = self.minutes.last_key_value().map(|(t, _)| *t);
+        match newest {
+            Some(newest) if now > newest + JUMP => self.jumped_at = Some(now),
+            // Back from a jump: what was recorded at the wrong time goes.
+            Some(newest) if newest > now + MINUTE && self.jumped_at.is_some() => {
+                self.minutes.retain(|t, _| *t <= now);
+                self.hours.retain(|t, _| *t <= now);
+                self.jumped_at = None;
+            }
+            _ => {}
+        }
         self.minutes.entry(now.div_euclid(MINUTE) * MINUTE).or_default().add(&sample);
         self.hours.entry(now.div_euclid(HOUR) * HOUR).or_default().add(&sample);
         self.prune(now);
     }
 
     fn prune(&mut self, now: i64) {
+        match self.jumped_at {
+            Some(at) if now - at < SETTLE => return,
+            Some(_) => self.jumped_at = None,
+            None => {}
+        }
         let minute_cutoff = now - MINUTES_KEPT;
         while self.minutes.first_key_value().is_some_and(|(t, _)| *t < minute_cutoff) {
             self.minutes.pop_first();
@@ -210,14 +236,19 @@ impl TrafficHistory {
 
 /// CSV text: one row per point and app with traffic (long format, easy to
 /// pivot in a spreadsheet). The machine's totals use the app `(all traffic)`.
-pub fn to_csv(points: &[(i64, Bucket)], only: Option<&AppId>) -> String {
-    fn field(s: &str) -> String {
-        if s.contains([',', '"', '\n']) {
-            format!("\"{}\"", s.replace('"', "\"\""))
-        } else {
-            s.to_string()
-        }
+/// A CSV field: quoted when needed, and text a spreadsheet would run as a
+/// formula (`=`, `+`, `-`, `@`, tab, CR first) is prefixed with `'`.
+pub fn csv_field(s: &str) -> String {
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{s}") } else { s.to_string() };
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
     }
+}
+
+pub fn to_csv(points: &[(i64, Bucket)], only: Option<&AppId>) -> String {
+    let field = csv_field;
     let mut out = String::from("time_utc,unix_time,app,upload_bytes,download_bytes\n");
     for (t, b) in points {
         let time =
@@ -248,6 +279,34 @@ mod tests {
     }
 
     const T0: i64 = 1_794_960_000; // a UTC midnight
+
+    #[test]
+    fn csv_fields_are_never_formulas() {
+        assert_eq!(csv_field("/usr/bin/curl"), "/usr/bin/curl");
+        assert_eq!(csv_field("=HYPERLINK(\"x\")"), "\"'=HYPERLINK(\"\"x\"\")\"");
+        assert_eq!(csv_field("+1"), "'+1");
+        assert_eq!(csv_field("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+    }
+
+    #[test]
+    fn a_clock_briefly_far_ahead_keeps_the_history() {
+        let mut h = TrafficHistory::default();
+        let ff = app("/usr/bin/firefox");
+        h.record(T0, [1, 1], [(&ff, [1, 1])]);
+        // The clock jumps a year ahead, then is corrected.
+        let ahead = T0 + 365 * DAY;
+        h.record(ahead, [5, 5], [(&ff, [5, 5])]);
+        h.record(ahead + 60, [5, 5], []);
+        assert_eq!(h.hours.len(), 2, "nothing pruned yet");
+        h.record(T0 + 120, [2, 2], []);
+        assert_eq!(h.hours.keys().copied().collect::<Vec<_>>(), [T0], "the wrongly timed samples went");
+        assert_eq!(h.minutes.values().map(|b| b.system[0]).sum::<u64>(), 3);
+        // A jump that holds is believed: old samples are pruned after a while.
+        h.record(ahead, [1, 1], []);
+        h.record(ahead + SETTLE, [1, 1], []);
+        assert!(h.hours.keys().all(|t| *t >= ahead - HOURS_KEPT));
+    }
 
     #[test]
     fn records_into_both_tiers_and_aggregates() {
@@ -283,14 +342,19 @@ mod tests {
     fn prunes_old_buckets_and_views_follow_now() {
         let mut h = TrafficHistory::default();
         h.record(T0, [1, 1], []);
+        // After a gap (the machine was off) pruning waits until the new time
+        // has held for a while.
         h.record(T0 + 2 * DAY, [2, 2], []);
-        assert_eq!(h.minutes.len(), 1, "minutes older than a day are dropped");
-        assert_eq!(h.hours.len(), 2);
+        assert_eq!(h.minutes.len(), 2);
+        h.record(T0 + 2 * DAY + SETTLE, [2, 2], []);
+        assert_eq!(h.minutes.len(), 2, "minutes older than a day are dropped");
+        assert_eq!(h.hours.len(), 3);
         h.record(T0 + 100 * DAY, [3, 3], []);
-        assert_eq!(h.hours.len(), 1, "hours older than 90 days are dropped");
-        let q = h.series(Range::Quarter, None, T0 + 100 * DAY);
+        h.record(T0 + 100 * DAY + SETTLE, [3, 3], []);
+        assert_eq!(h.hours.len(), 2, "hours older than 90 days are dropped");
+        let q = h.series(Range::Quarter, None, T0 + 100 * DAY + SETTLE);
         assert_eq!(q.len(), 90);
-        assert_eq!(q.iter().map(|p| p.up).sum::<u64>(), 3);
+        assert_eq!(q.iter().map(|p| p.up).sum::<u64>(), 6);
     }
 
     #[test]
