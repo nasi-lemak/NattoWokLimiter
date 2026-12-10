@@ -80,7 +80,10 @@ jobs:
 
           # Rule data with every PowerShell quote mark and a subexpression
           # must reach Windows Firewall and QoS as data, unchanged.
-          $odd = 'C:\Tools\it''s $(exit 7) `x ‘q’ “q”\app.exe'
+          # (PowerShell treats the curly quotes as quote marks too, so they
+          # can't be written inside a literal here: built from code points.)
+          $marks = [char]0x2018, [char]0x2019, [char]0x201C, [char]0x201D
+          $odd = 'C:\Tools\it''s $(exit 7) `x ' + $marks[0] + 'q' + $marks[1] + ' ' + $marks[2] + 'q' + $marks[3] + '\app.exe'
           function Ours { @(Get-NetFirewallRule -Group NattoWokLimiter -ErrorAction SilentlyContinue) }
           function OurQos { @(Get-NetQosPolicy -ErrorAction SilentlyContinue | Where-Object Name -like 'NattoWokLimiter *') }
           function WaitFor([scriptblock]$ok, [string]$what) {
