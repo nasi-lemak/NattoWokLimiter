@@ -143,8 +143,8 @@ fn run_engine(
             Ok(snap) => {
                 lock().ingest(snap, chrono::Local::now());
                 apply(&mut enforcer, &mut monitor);
-                if last_save.elapsed() > Duration::from_secs(30) {
-                    if let Err(e) = lock().save() {
+                if last_save.elapsed() > Duration::from_secs(10) {
+                    if let Err(e) = lock().save_periodic() {
                         tracing::error!("saving state: {e:#}");
                     }
                     last_save = Instant::now();

@@ -31,6 +31,9 @@ const RULES: &str = "rules.json";
 const QUOTAS: &str = "quotas.json";
 const USAGE: &str = "usage.json";
 const HISTORY: &str = "history.json";
+/// How often the traffic history is written (it is large; a crash loses at
+/// most this much of it). Quota usage is written on every periodic save.
+const HISTORY_SAVE_SECS: u64 = 300;
 const KNOWN_APPS: &str = "known_apps.json";
 const NETWORK: &str = "network.json";
 const SETTINGS: &str = "settings.json";
@@ -91,6 +94,7 @@ pub struct Engine {
     usage: UsageDb,
     /// Per-minute and per-hour traffic, machine-wide and per app.
     history: nwl_core::history::TrafficHistory,
+    history_saved: Option<std::time::Instant>,
     /// Shared with [`PolicySnapshot`] so copying the policy stays cheap.
     known_apps: Arc<KnownApps>,
     snapshot: Snapshot,
@@ -241,6 +245,7 @@ impl Engine {
             quotas: store.recover(QUOTAS, &mut warnings).unwrap_or_default(),
             usage: store.recover(USAGE, &mut warnings).unwrap_or_default(),
             history: store.recover(HISTORY, &mut warnings).unwrap_or_default(),
+            history_saved: None,
             known_apps: Arc::new(store.recover(KNOWN_APPS, &mut warnings).unwrap_or_default()),
             store,
             snapshot: Snapshot::default(),
@@ -991,15 +996,31 @@ impl Engine {
     }
 
     /// Persists statistics if they changed. Rules are saved on every change.
+    /// Saves everything (at shutdown).
     pub fn save(&mut self) -> anyhow::Result<()> {
+        self.save_state(true)
+    }
+
+    /// Saves what changed, every few seconds: quota usage and the small
+    /// files each time (unchanged files aren't rewritten), the traffic
+    /// history, which is large, at most every [`HISTORY_SAVE_SECS`].
+    pub fn save_periodic(&mut self) -> anyhow::Result<()> {
+        self.save_state(false)
+    }
+
+    fn save_state(&mut self, everything: bool) -> anyhow::Result<()> {
         if !self.dirty {
             return Ok(());
         }
         self.store.save(QUOTAS, &self.quotas)?;
         self.store.save(USAGE, &self.usage)?;
-        self.store.save(HISTORY, &self.history)?;
         self.store.save(KNOWN_APPS, &*self.known_apps)?;
         self.store.save(IDENTITIES, &self.identities)?;
+        let history_due = self.history_saved.is_none_or(|t| t.elapsed().as_secs() >= HISTORY_SAVE_SECS);
+        if everything || history_due {
+            self.store.save(HISTORY, &self.history)?;
+            self.history_saved = Some(std::time::Instant::now());
+        }
         self.dirty = false;
         Ok(())
     }

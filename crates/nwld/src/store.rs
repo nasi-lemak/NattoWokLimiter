@@ -10,12 +10,22 @@ use std::path::PathBuf;
 
 pub struct Store {
     dir: PathBuf,
+    /// A hash of what each file last got, so unchanged state isn't
+    /// rewritten (and flushed to disk) on every save.
+    written: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+}
+
+fn digest(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
 }
 
 impl Store {
     pub fn open(dir: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        Ok(Self { dir, written: Default::default() })
     }
 
     #[cfg(test)]
@@ -52,6 +62,11 @@ impl Store {
         if bytes.len() < 64 * 1024 {
             bytes = serde_json::to_vec_pretty(value)?;
         }
+        let hash = digest(&bytes);
+        let mut written = self.written.lock().unwrap_or_else(|p| p.into_inner());
+        if written.get(name) == Some(&hash) && self.path(name).exists() {
+            return Ok(());
+        }
         let tmp = self.path(&format!("{name}.tmp"));
         let _ = fs::remove_file(&tmp);
         let mut options = fs::OpenOptions::new();
@@ -68,6 +83,7 @@ impl Store {
         }
         fs::rename(&tmp, &target)?;
         sync_dir(&self.dir);
+        written.insert(name.to_string(), hash);
         Ok(())
     }
 
@@ -125,6 +141,20 @@ mod save_tests {
         let dir = std::env::temp_dir().join(format!("nwld-store-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         Store::open(dir).unwrap()
+    }
+
+    #[test]
+    fn unchanged_state_is_not_rewritten() {
+        let s = store("same");
+        s.save("x.json", &vec![1, 2]).unwrap();
+        s.save("x.json", &vec![1, 2]).unwrap();
+        assert!(!s.path("x.json.bak").exists(), "the second save wrote nothing");
+        s.save("x.json", &vec![3]).unwrap();
+        assert!(s.path("x.json.bak").exists());
+        // A file removed meanwhile is written again.
+        fs::remove_file(s.path("x.json")).unwrap();
+        s.save("x.json", &vec![3]).unwrap();
+        assert_eq!(s.load::<Vec<i32>>("x.json").unwrap(), Some(vec![3]));
     }
 
     #[test]
