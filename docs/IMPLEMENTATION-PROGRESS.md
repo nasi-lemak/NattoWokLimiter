@@ -74,20 +74,53 @@ address; CNAME chains capped.
 *Checked*: unit tests (tracker, hostile names, caps); real-kernel test with a forged answer (wrong
 id) and an unsolicited one, both ignored.
 
+### Windows QoS names (72ce867, 53ff081)
+
+The Windows CI run got past the firewall checks and then failed every QoS update. The status only
+said "the last 4 attempts failed", so the daemon now keeps the last PowerShell error in that
+message, and CI prints the service log when a wait times out. That showed the cause:
+`New-NetQosPolicy` refuses names holding any of `\()/#*[]`, and QoS names were built from rule
+names (which can hold a program path). They are now `rule <id> part <n>`.
+*Checked*: unit test (names are letters, digits, spaces); Windows CI result pending.
+
+### Engine fixes (d06165a): A-22, A-23, A-39, A-41, A-44, A-46, A-53, A-54
+
+"Allow this time" no longer makes an app known for good. One-click blocks and "Block" answers go
+first, and the app list shows "blocked" the way enforcement decides. Rule ids in the reserved
+range are reassigned; rules, names and lists are capped. Rules built from an app's path escape
+glob characters. Quota periods survive a small step back of the clock; history survives a clock
+that is briefly far ahead. CSV cells can't be formulas. Rate and quota arithmetic saturates.
+*Checked*: unit tests for each (named in AUDIT.md).
+
+### Snapshot failures, Windows log, systemd hardening (ec2750e): A-24, A-48, A-38
+
+Without a snapshot, schedules and quota periods still advance and the policy is re-applied; three
+failures in a row set `monitoring_error` (CLI, dashboard). The Windows service log rotates at
+4 MiB. The systemd unit gained a capability bounding set and the other sandboxing options that
+leave cgroup writes possible.
+*Checked*: unit tests; `systemd-analyze security --offline` 9.0 → 5.6; the packages CI job checks
+eBPF counting and the nftables table under the hardened unit (result pending).
+
+### Counting edge cases (51329e4): A-20, A-21
+
+A missing reading keeps the previous one (no double count later); a failed eBPF map read is "no
+reading" for every socket; a socket first seen late that holds more than the interfaces moved is
+baselined. *Checked*: unit tests; eBPF kernel test still passes.
+
 ## Verification status
 
 | Check | Result |
 |-------|--------|
-| Linux unit + kernel tests (CI) | green at fe90f83, 0592ff7 |
-| Packages (deb/rpm install, auth, state dir) | green at fe90f83 |
-| macOS build | green at fe90f83 |
-| Windows service, firewall and QoS checks | pending at 0592ff7 |
+| Linux unit + kernel tests (CI) | green at 72ce867 |
+| Packages (deb/rpm install, auth, state dir) | green at 72ce867; hardened unit pending at ec2750e |
+| macOS build | green at 72ce867 |
+| Windows service, firewall and QoS checks | firewall checks pass; QoS failed at 72ce867 (name characters), fix pending at 53ff081 |
 | Windows real desktop (TESTING-WINDOWS.md) | not run: needs a real machine |
 
 ## Next
 
-1. Windows CI result for the firewall/QoS checks; fix whatever it finds.
-4. A-20/A-21/A-41: counting edge cases and clock jumps (B-9.2, B-9.3).
-5. A-22/A-23: allow-once and one-click block placement (B-12.2, B-11.5).
-6. Rule simulator (B-11.2) and `/api/capabilities` (B-3.3).
-7. A-06: Windows state directory ACL.
+1. Windows CI result for the QoS fix; fix whatever it finds next.
+2. Rule simulator (B-11.2) and `/api/capabilities` (B-3.3).
+3. A-06: Windows state directory ACL.
+4. A-16 remainder: ask mode exempts system services; A-18: persist known Windows programs.
+5. A-42 (PID reuse), A-51 (own cgroups marked), A-39 remainder (hashing size limit).

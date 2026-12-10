@@ -22,13 +22,13 @@ keeps the evidence.
 
 | ID | Status | Commit | How it was checked |
 |----|--------|--------|--------------------|
-| A-01 | fixed (CI) | 3ccfc74 | unit test `data_never_reaches_script_code`; Windows CI installs a block and a QoS limit for a path holding every PowerShell quote mark and `$(…)`, and reads them back unchanged |
+| A-01 | fixed (CI pending) | 3ccfc74, 53ff081 | unit test `data_never_reaches_script_code`; Windows CI installs a block and a QoS limit for a path holding every PowerShell quote mark and `$(…)`, and reads them back unchanged |
 | A-02 | fixed (CI) | dff17a3 | API tests (every route needs a session; viewers can't mutate; cross-site refused); Linux and Windows CI: 401 without a session, `nwl whoami` |
 | A-03 | mitigated | fe90f83 | blocks, exhausted quotas and "ask" now close already-open connections (engine test). Limits still don't apply to sockets opened before the app's process was placed; documented |
 | A-04 | fixed (tested) | dff17a3 | `untrusted_entries_are_contained` |
 | A-05 | fixed (tested) | dff17a3 | CSP, `nosniff`, `X-Frame-Options`, icon `sandbox` CSP; Playwright check that the dashboard still loads |
 | A-07 | fixed (tested) | dff17a3 | FIFO and oversized entries in `untrusted_entries_are_contained` |
-| A-08 | fixed (CI) | 3ccfc74 | staged generations; Windows CI checks that deleting one rule removes only its objects |
+| A-08 | fixed (CI pending) | 3ccfc74, 53ff081 | staged generations; Windows CI checks that deleting one rule removes only its objects |
 | A-09 | mitigated | 3ccfc74 | a block an earlier allow may overlap is not installed and reported per rule (no lockout, no silent broadening). Allow-then-block still can't be expressed with Windows Firewall alone |
 | A-10 | mitigated | 87b1fba | the enforcer runs outside the engine lock on an owned policy copy; re-apply requests coalesced (unit test). Saves still hold the lock |
 | A-11 | fixed (tested) | fe90f83 | shared runner with deadline and kill |
@@ -39,15 +39,28 @@ keeps the evidence.
 | A-16 | mitigated | fe90f83, 3ccfc74 | essential-traffic safelist (harness checks it loads); `nwld --clear`; ask mode still holds system services |
 | A-18 | mitigated | 3ccfc74 | rules whose program hasn't been seen are reported per rule; known programs aren't persisted yet |
 | A-17 | fixed (tested) | 8cf85cf | answers believed only for this host's own queries; `believes_only_answers_to_our_queries` (real kernel) ignores forged and unsolicited answers; names validated and capped |
+| A-20 | fixed (tested) | 51329e4 | `a_missing_reading_does_not_count_the_socket_again`; failed eBPF reads are "no reading" |
+| A-21 | mitigated | 51329e4 | `an_old_socket_seen_late_is_baselined`: a late socket holding more than the interfaces moved is baselined; smaller ones are still counted |
+| A-22 | fixed (tested) | d06165a | `new_apps_wait_for_an_answer` checks no new-app event and nothing remembered |
+| A-23 | fixed (tested) | d06165a | quick block and "Block" answer at index 0; `usage_rates_and_app_rules` checks an earlier allow shows the app unblocked |
+| A-24 | fixed (tested) | ec2750e | `schedules_run_while_traffic_cant_be_read` |
 | A-31 | fixed (tested) | fe90f83 | probe at start; without support app rules are gaps |
 | A-33 | fixed (tested) | 3ccfc74 | `ExecStopPost`, prerm, rpm script; manual: `kill -9` then `nwld --clear` removes the table |
-| A-34 | fixed (CI) | 3ccfc74 | failure actions; uninstall leaves no rules (Windows CI); rules kept over shutdown (needs a real machine to observe) |
-| A-36 | fixed (CI) | 3ccfc74 | non-ASCII quote marks in the Windows CI path |
+| A-34 | fixed (CI pending) | 3ccfc74, 53ff081 | failure actions; uninstall leaves no rules (Windows CI); rules kept over shutdown (needs a real machine to observe) |
+| A-36 | fixed (CI pending) | 3ccfc74, 53ff081 | non-ASCII quote marks in the Windows CI path |
+| A-38 | fixed (CI) | ec2750e | `systemd-analyze security` 9.0 → 5.6; the packages CI job checks eBPF and nftables work under the unit (CI result pending) |
+| A-39 | mitigated | d06165a | `ids_and_sizes_are_bounded`: 2000 rules, 256-byte texts, 256-entry lists. Hashing size limit and per-app maps not yet |
 | A-37 | fixed (CI) | dff17a3 | files `0600`; `.deb` CI checks the state directory is `700` |
 | A-40 | fixed (tested) | dff17a3 | entries are scoped to their owner's home |
+| A-41 | mitigated | d06165a | `period_keys` (small step back keeps the period), `a_clock_briefly_far_ahead_keeps_the_history`; DST/time zone untested |
 | A-43 | fixed | 3ccfc74 | `panic = "abort"` in release builds |
+| A-44 | fixed (tested) | d06165a | ids at or above 2^48 are reassigned (`ids_and_sizes_are_bounded`) |
 | A-45 | fixed (tested) | dff17a3 | `control_characters_are_removed` |
+| A-46 | fixed (tested) | d06165a | `csv_fields_are_never_formulas` |
 | A-47 | fixed (tested) | dff17a3 | `browser_login_and_cross_site` |
+| A-48 | fixed (tested) | ec2750e | `stays_under_the_cap` (4 MiB, one older file) |
+| A-53 | mitigated | d06165a | saturating rate, quota and warning arithmetic; user values are not capped |
+| A-54 | mitigated | d06165a | rules built from an app path escape `*`, `?`, `[`; name-only identities still match any process of that name |
 | A-56 | fixed (tested) | 87b1fba | `command_line_is_consistent` fails on the old code |
 | A-55 | mitigated | 3ccfc74 | Windows firewall/QoS output is now checked in CI; Linux with an existing connection isn't |
 | G-01 | open | | capability matrix: [PLATFORM-CAPABILITIES.md](PLATFORM-CAPABILITIES.md) written; not yet in the API/UI |

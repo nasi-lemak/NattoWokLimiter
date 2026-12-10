@@ -74,8 +74,11 @@ service hardening; least-privilege capabilities ·
 Status: not started (design: split the HTTP/UI side into an unprivileged process talking to a
 root enforcement helper over a validated command channel). Until then: no shell, data-only
 scripts (A-01), systemd `ProtectSystem`, `ProtectHome`, `PrivateTmp`, `UMask` ·
-Verified: — · Limits: the API runs in the privileged process. systemd hardening beyond the above
-(A-38: `NoNewPrivileges`, capability bounding set, address families) is open.
+Verified: — · Limits: the API runs in the privileged process. systemd hardening (A-38) added in
+ec2750e: capability bounding set, `NoNewPrivileges`, address families, namespaces,
+`MemoryDenyWriteExecute`, `Protect{Clock,Hostname,KernelLogs,KernelModules}` (`systemd-analyze
+security`: 9.0 → 5.6); CI checks eBPF and nftables still work under it. The set still includes
+`CAP_SYS_ADMIN` (older kernels' eBPF, cgroup moves); splitting the process removes that need.
 
 **B-4.5 Browser protections** · P0 · Evidence: A-05, A-47 ·
 Acceptance: Host check, DNS-rebinding, CSRF, session cookie, CSP, Origin/Fetch-Metadata check,
@@ -86,8 +89,9 @@ Status: done except rate limiting · Verified: unit, manual (Playwright: dashboa
 **B-4.6 Untrusted input hardening** · P0
 Evidence: A-01, A-04, A-07, A-17, A-39, A-42, A-44, A-46, A-49, A-53, A-54 ·
 Acceptance: each listed finding fixed with a test ·
-Status: partial: A-01, A-04, A-07, A-45 done; A-17, A-39, A-42, A-44, A-46, A-49, A-53, A-54
-open · Verified: unit, CI-Win (A-01) · Limits: see AUDIT.md.
+Status: partial: A-01, A-04, A-07, A-17, A-44, A-45, A-46 done; A-39, A-53, A-54 partly
+(rule sizes and counts capped, saturating arithmetic, path-built rules escape glob characters);
+A-42, A-49 open · Verified: unit, CI-Win (A-01) · Limits: see AUDIT.md.
 
 **B-4.7 Remote access off by default** · P0 · Status: done (loopback only, enforced at start) ·
 Verified: unit · Limits: remote management is B-26.
@@ -211,10 +215,15 @@ distinguished; loopback, LAN, Internet, VPN; unattributed traffic shown; coverag
 noted in the UI; no LAN/WAN/VPN split; unattributed not shown · Verified: kernel.
 
 **B-9.2 Counter edge cases** · P0 · Evidence: A-20, A-21 · Acceptance: no double counting after
-transient read failures or late sockets · Status: not started.
+transient read failures or late sockets · Status: done (51329e4): a missing reading keeps the
+previous one; a failed eBPF map read is "no reading", not zero; a late socket holding more than the
+interfaces moved is baselined · Verified: unit · Limits: a late socket that moved less than the
+interfaces did in one tick is still counted in full (it may really be new).
 
-**B-9.3 Suspend, resume, clock changes** · P0 · Evidence: A-41 · Status: not started (rates use
-monotonic time already).
+**B-9.3 Suspend, resume, clock changes** · P0 · Evidence: A-41 · Status: partial (d06165a):
+rates use monotonic time; quota periods don't restart on a small step back (< 2 h); history isn't
+pruned until a forward jump has held for an hour, and samples from a brief jump are dropped ·
+Verified: unit · Limits: suspend/resume not tested on a real machine.
 
 **B-9.4 Accuracy benchmark** · P1 · Acceptance: counted bytes vs a known transfer, per protocol ·
 Status: partial (limit accuracy measured in the kernel harness) · See BENCHMARKS.md.
@@ -248,7 +257,9 @@ quota's direction.
 
 **B-11.4 Domain + remote in one rule** · P1 · Evidence: A-28 · Status: not started.
 
-**B-11.5 One-click block inserted first** · P1 · Evidence: A-23 · Status: not started.
+**B-11.5 One-click block inserted first** · P1 · Evidence: A-23 · Status: done (d06165a): GUI
+one-click block and the "Block" answer go first; "blocked" in the app list is decided like
+enforcement · Verified: unit.
 
 ## 12. Ask before connecting
 
@@ -258,7 +269,8 @@ sample-based; the triggering connection is now closed (fe90f83). Documented as n
 **B-12.2 More answers and context** · P2 · Acceptance: once / session / always / this network /
 for a period / block once / block always / advanced; publisher, destination, port, network,
 previous decisions; grouping; storm limits; timeout default; GUI disconnect safe · Status:
-partial: allow, allow once, block; "allow once" is remembered permanently (A-22, open).
+partial: allow, allow once, block. "Allow once" is no longer remembered or reported as a new app
+(A-22, d06165a, unit test).
 
 **B-12.3 System services exempt** · P0 · Evidence: A-16 · Status: not started.
 
@@ -278,7 +290,8 @@ allowance.
 **B-14.2 Threshold actions** · P2 · Status: partial: warn at 80 %, block at 100 %; not: reduce
 bandwidth, ask, switch profile; thresholds not configurable.
 **B-14.3 Rollover robustness** · P0 · Evidence: A-41 · Acceptance: DST, time zone, restart,
-interrupted save tested · Status: partial (period keys tested; crash-safe saves done).
+interrupted save tested · Status: partial (period keys tested, including clock steps back;
+crash-safe saves done; DST and time-zone changes not tested).
 **B-14.4 Forecasts** · P2 · Status: not started.
 
 ## 15. DNS and destinations
@@ -328,7 +341,9 @@ still unbounded (admins only, each waits ≤ 5 s).
 **B-20.3 Policy versions; health and last-success times** · P1 · Status: partial: desired and
 installed policy fingerprints, last success and failing-since in status and `nwl status`;
 monitoring health separate from enforcement not done · Verified: unit.
-**B-20.4 Snapshot failure handling** · P1 · Evidence: A-24 · Status: not started.
+**B-20.4 Snapshot failure handling** · P1 · Evidence: A-24 · Status: done (ec2750e): schedules and
+quota periods advance and the policy is re-applied without a snapshot; after 3 failures the status
+carries `monitoring_error` (CLI, dashboard pill) · Verified: unit.
 
 ## 21–23. UI, accessibility, localization
 
@@ -408,7 +423,8 @@ cleanup); not: AUR, WinGet, signing, repair, keep/delete user data choice.
 ## 32. Diagnostics
 
 **B-32.1 Diagnostics** · P2 · Status: partial: status shows backends, warnings, gaps, last
-success; not: diagnostic bundle with redaction, log rotation on Windows (A-48), resource usage.
+success, monitoring failures; Windows log rotates at 4 MiB (A-48, unit test); not: diagnostic
+bundle with redaction, resource usage.
 
 ## 33. Documentation
 
