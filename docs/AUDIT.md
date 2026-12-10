@@ -22,14 +22,14 @@ keeps the evidence.
 
 | ID | Status | Commit | How it was checked |
 |----|--------|--------|--------------------|
-| A-01 | fixed (CI pending) | 3ccfc74, 53ff081 | unit test `data_never_reaches_script_code`; Windows CI installs a block and a QoS limit for a path holding every PowerShell quote mark and `$(…)`, and reads them back unchanged |
+| A-01 | fixed (CI, green at 9595bf0) | 3ccfc74, 53ff081 | unit test `data_never_reaches_script_code`; Windows CI installs a block and a QoS limit for a path holding every PowerShell quote mark and `$(…)`, and reads them back unchanged |
 | A-02 | fixed (CI) | dff17a3 | API tests (every route needs a session; viewers can't mutate; cross-site refused); Linux and Windows CI: 401 without a session, `nwl whoami` |
 | A-03 | mitigated | fe90f83 | blocks, exhausted quotas and "ask" now close already-open connections (engine test). Limits still don't apply to sockets opened before the app's process was placed; documented |
 | A-04 | fixed (tested) | dff17a3 | `untrusted_entries_are_contained` |
 | A-05 | fixed (tested) | dff17a3 | CSP, `nosniff`, `X-Frame-Options`, icon `sandbox` CSP; Playwright check that the dashboard still loads |
 | A-07 | fixed (tested) | dff17a3 | FIFO and oversized entries in `untrusted_entries_are_contained` |
-| A-06 | fixed (CI pending) | a26e5c4 | the service refuses a state folder that is a link or owned by another account, then sets a protected ACL (SYSTEM, Administrators); Windows CI reads the ACL back |
-| A-08 | fixed (CI pending) | 3ccfc74, 53ff081 | staged generations; Windows CI checks that deleting one rule removes only its objects |
+| A-06 | fixed (CI, green at 9595bf0) | a26e5c4 | the service refuses a state folder that is a link or owned by another account, then sets a protected ACL (SYSTEM, Administrators); Windows CI reads the ACL back |
+| A-08 | fixed (CI, green at 9595bf0) | 3ccfc74, 53ff081 | staged generations; Windows CI checks that deleting one rule removes only its objects |
 | A-09 | mitigated | 3ccfc74 | a block an earlier allow may overlap is not installed and reported per rule (no lockout, no silent broadening). Allow-then-block still can't be expressed with Windows Firewall alone |
 | A-10 | mitigated | 87b1fba | the enforcer runs outside the engine lock on an owned policy copy; re-apply requests coalesced (unit test). Saves still hold the lock |
 | A-11 | fixed (tested) | fe90f83 | shared runner with deadline and kill |
@@ -54,9 +54,9 @@ keeps the evidence.
 | A-33 | fixed (tested) | 3ccfc74 | `ExecStopPost`, prerm, rpm script; manual: `kill -9` then `nwld --clear` removes the table |
 | A-29 | mitigated | 964edec | domain rules are resolved again only when the DNS cache gains or loses a name (`cache_and_patterns` checks the generation); answers last at least 5 minutes, so address changes (and nft rebuilds, which reset limit buckets) are rate-bounded. Rebuilds aren't incremental |
 | A-32 | mitigated | f94051a | a rule whose app runs only in another network namespace reports it as not controlled (`apps_only_in_a_container_are_reported`). Containers and forwarded traffic still aren't filtered |
-| A-34 | fixed (CI pending) | 3ccfc74, 53ff081 | failure actions; uninstall leaves no rules (Windows CI); rules kept over shutdown (needs a real machine to observe) |
+| A-34 | fixed (CI, green at 9595bf0) | 3ccfc74, 53ff081 | failure actions; uninstall leaves no rules (Windows CI); rules kept over shutdown (needs a real machine to observe) |
 | A-35 | mitigated | 3ccfc74, 352a9d2 | a limit matching several programs is reported per rule ("applies to each of its N programs separately"; `a_limit_on_several_programs_says_each_gets_the_rate`). Splitting the rate isn't done |
-| A-36 | fixed (CI pending) | 3ccfc74, 53ff081 | non-ASCII quote marks in the Windows CI path |
+| A-36 | fixed (CI, green at 9595bf0) | 3ccfc74, 53ff081 | non-ASCII quote marks in the Windows CI path |
 | A-38 | fixed (CI) | ec2750e | `systemd-analyze security` 9.0 → 5.6; the packages CI job checks eBPF and nftables work under the unit (green at ec2750e) |
 | A-39 | mitigated | d06165a, ed668e4 | `ids_and_sizes_are_bounded`: 2000 rules, 256-byte texts, 256-entry lists; fingerprints only for regular files up to 2 GiB, pipes refused without blocking (`hashes_and_rehashes_on_change`). Per-app maps not yet bounded |
 | A-37 | fixed (CI) | dff17a3 | files `0600`; `.deb` CI checks the state directory is `700` |

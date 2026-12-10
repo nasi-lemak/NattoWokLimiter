@@ -126,17 +126,60 @@ real monitor-only daemon (which reported eBPF counting and "nothing is enforced"
   installed before they run again.
 *Checked*: A-16 and A-18 by unit tests; A-06 by the Windows CI job, which inspects the folder ACL.
 
+### Linux lifecycle, accounting and rule semantics (ed668e4 … 964edec): A-25 … A-29, A-32, A-35, A-39, A-42, A-49 … A-52
+
+- A-39: fingerprints only for regular files up to 2 GiB, opened without blocking (a FIFO can't
+  hang the engine).
+- A-51: app cgroups carry a `trusted.` xattr; cleanup and sync leave unmarked `nwl-*` cgroups alone.
+- A-42: closed sockets keep their owner's start time, so a reused pid isn't billed for them.
+- A-50: legacy-attached `nwl_*` eBPF programs left by a crash are detached at start.
+- A-28: `domains` + `remote` in one rule both have to hold.
+- A-27: quota usage is dropped when the rule under its id now matches other traffic.
+- A-26: each direction is decided by its own first allow/block rule, as nftables does.
+- A-25: unchanged state files aren't rewritten; history at most every 5 minutes.
+- A-52: roaming and over or near a data limit count as metered on Windows.
+- A-49: the SYSTEM service parses icons only from programs in protected folders.
+- A-35: a limit on several Windows programs says each gets the full rate.
+- A-29: domain rules are re-resolved only when the DNS cache changes.
+- A-32: apps that run only in another network namespace are reported as not controlled.
+*Checked*: unit tests named in AUDIT.md; A-51, A-50 on the real kernel as root.
+
+### Windows QoS read-back (637cbb0, cfe6964, 9595bf0)
+
+Windows stores QoS policy names in lower case, so the case-sensitive prefix match never found
+our policies (and left the ones from failed attempts behind). The CI check also read a property
+that doesn't exist (`ThrottleRateAction` is the right one) and read status before the apply had
+finished. *Checked*: Windows CI green at 9595bf0: service up, ACL, 401 without a session, block
+rules and QoS policy read back for a path full of quote marks, download gap reported, rule
+deletion removes only its objects, uninstall leaves nothing.
+
+### Temporary rules, redundant rules (a2ac652, 9595bf0): B-5.9, B-5.7
+
+- Rules can expire (`--for 1h`, dashboard "Block for…"), and are removed with an event.
+- `nwl rules` and the GUI point out allow/block rules that never decide anything because an
+  earlier rule takes all their traffic.
+*Checked*: unit tests; CLI against the demo daemon.
+
+### Upload limits queued with tc (7ddb6e2): A-30
+
+Upload limits are queued per rule (tc HTB, classified by nftables `meta priority`) on interfaces
+still on default queueing; others keep policing and say so. *Checked*: kernel harness, now in its
+own network namespace: TCP and UDP 1 MB/s within 15 % with no send errors (policing gave millions
+of `EPERM`s), someone else's qdisc untouched, nothing left after clear. The packages CI job checks
+the tree under the hardened unit.
+
 ## Verification status
 
 | Check | Result |
 |-------|--------|
-| Linux unit + kernel tests (CI) | green at 53ff081 |
-| Packages (deb/rpm install, auth, state dir, hardened unit) | green at ec2750e, 53ff081 |
-| macOS build | green at 53ff081 |
-| Windows service, firewall and QoS checks | firewall checks pass; QoS policy created but not read back at 53ff081; diagnostics pending at 6c23782 |
+| Linux unit + kernel tests (CI) | green at 9595bf0; 7ddb6e2 (upload queueing) pending |
+| Packages (deb/rpm install, auth, state dir, hardened unit) | green at 9595bf0; tc check added at 7ddb6e2, pending |
+| macOS build | green at 9595bf0 |
+| Windows service, firewall and QoS checks | green at 9595bf0 (QoS policy read back with its rate and program) |
 | Windows real desktop (TESTING-WINDOWS.md) | not run: needs a real machine |
 
 ## Next
 
-1. Windows CI result for the QoS read-back; fix whatever it shows.
-2. A-42 (PID reuse), A-51 (own cgroups marked), A-39 remainder (hashing size limit).
+1. Timed confirmation of risky rule changes (B-5.9 remainder).
+2. A-19: Windows UDP counting (ETW); download queueing on Linux (IFB).
+3. B-4.4: run the HTTP side without root.

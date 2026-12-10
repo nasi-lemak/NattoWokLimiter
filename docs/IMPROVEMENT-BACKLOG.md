@@ -438,9 +438,10 @@ no multi-gigabit links available here.
 
 **B-29.1 Security regression tests** · P0 · Status: partial: unauthorized changes, history
 access, rebinding, CSRF, malicious rule names (Windows), unsafe paths, corrupted state, second
-instance, external flush; not: PID reuse, failed rollback, malformed network data fuzzing.
-**B-29.2 Linux namespace-isolated tests** · P1 · Status: partial (kernel harness on loopback in
-CI); IPv6 and UDP limits not covered.
+instance, external flush, PID reuse (unit); not: failed rollback, malformed network data fuzzing.
+**B-29.2 Linux namespace-isolated tests** · P1 · Status: partial: the kernel harness runs in a
+network namespace of its own (7ddb6e2), on loopback, in CI; UDP upload limits covered; not
+covered: IPv6, download limits for UDP, a veth pair standing in for a real link.
 **B-29.3 Windows real-machine tests** · P0 · Same as B-7.7.
 **B-29.4 UI tests** · P2 · Status: partial (Playwright check of sign-in; egui unit tests).
 
