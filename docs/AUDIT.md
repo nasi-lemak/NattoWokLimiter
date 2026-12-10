@@ -50,7 +50,7 @@ keeps the evidence.
 | A-34 | fixed (CI pending) | 3ccfc74, 53ff081 | failure actions; uninstall leaves no rules (Windows CI); rules kept over shutdown (needs a real machine to observe) |
 | A-36 | fixed (CI pending) | 3ccfc74, 53ff081 | non-ASCII quote marks in the Windows CI path |
 | A-38 | fixed (CI) | ec2750e | `systemd-analyze security` 9.0 → 5.6; the packages CI job checks eBPF and nftables work under the unit (green at ec2750e) |
-| A-39 | mitigated | d06165a | `ids_and_sizes_are_bounded`: 2000 rules, 256-byte texts, 256-entry lists. Hashing size limit and per-app maps not yet |
+| A-39 | mitigated | d06165a, ed668e4 | `ids_and_sizes_are_bounded`: 2000 rules, 256-byte texts, 256-entry lists; fingerprints only for regular files up to 2 GiB, pipes refused without blocking (`hashes_and_rehashes_on_change`). Per-app maps not yet bounded |
 | A-37 | fixed (CI) | dff17a3 | files `0600`; `.deb` CI checks the state directory is `700` |
 | A-40 | fixed (tested) | dff17a3 | entries are scoped to their owner's home |
 | A-41 | mitigated | d06165a | `period_keys` (small step back keeps the period), `a_clock_briefly_far_ahead_keeps_the_history`; DST/time zone untested |
