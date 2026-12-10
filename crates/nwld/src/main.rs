@@ -279,6 +279,8 @@ fn main() -> anyhow::Result<()> {
             // No console under the service manager: log to a file.
             let dir = state_dir(&args);
             std::fs::create_dir_all(&dir)?;
+            // Before anything is written there (the log included).
+            store::secure_service_dir(&dir)?;
             let log = logfile::RotatingLog::open(dir.join("nwld.log"))?;
             tracing_subscriber::fmt()
                 .with_env_filter(filter())

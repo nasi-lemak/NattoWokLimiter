@@ -28,6 +28,7 @@ keeps the evidence.
 | A-04 | fixed (tested) | dff17a3 | `untrusted_entries_are_contained` |
 | A-05 | fixed (tested) | dff17a3 | CSP, `nosniff`, `X-Frame-Options`, icon `sandbox` CSP; Playwright check that the dashboard still loads |
 | A-07 | fixed (tested) | dff17a3 | FIFO and oversized entries in `untrusted_entries_are_contained` |
+| A-06 | fixed (CI pending) | next commit | the service refuses a state folder that is a link or owned by another account, then sets a protected ACL (SYSTEM, Administrators); Windows CI reads the ACL back |
 | A-08 | fixed (CI pending) | 3ccfc74, 53ff081 | staged generations; Windows CI checks that deleting one rule removes only its objects |
 | A-09 | mitigated | 3ccfc74 | a block an earlier allow may overlap is not installed and reported per rule (no lockout, no silent broadening). Allow-then-block still can't be expressed with Windows Firewall alone |
 | A-10 | mitigated | 87b1fba | the enforcer runs outside the engine lock on an owned policy copy; re-apply requests coalesced (unit test). Saves still hold the lock |

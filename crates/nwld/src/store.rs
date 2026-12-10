@@ -300,3 +300,108 @@ mod instance_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Windows: makes the service's state folder private. `ProgramData` lets
+/// every user create folders, and a folder's owner can always change its
+/// permissions; so a folder that is a link, or owned by anyone but SYSTEM or
+/// Administrators, is refused (someone else made it), and the folder gets a
+/// protected ACL: SYSTEM and Administrators only, nothing inherited (like
+/// `0700` on Linux).
+#[cfg(windows)]
+pub fn secure_service_dir(dir: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL,
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID,
+    };
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        anyhow::bail!("{} is a link or not a folder; remove it and start the service again", dir.display());
+    }
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid NUL-terminated path; the out pointers are written by the call and the
+    // descriptor is freed below.
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        anyhow::bail!("reading the owner of {}: error {rc}", dir.display());
+    }
+    // SAFETY: `owner` points into `sd`, which is alive until LocalFree.
+    let trusted = unsafe {
+        IsWellKnownSid(owner, WinLocalSystemSid) != 0
+            || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
+    };
+    // SAFETY: allocated by GetNamedSecurityInfoW.
+    unsafe { LocalFree(sd) };
+    if !trusted {
+        anyhow::bail!(
+            "{} was created by another account (it isn't owned by SYSTEM or Administrators); \
+             remove it and start the service again",
+            dir.display()
+        );
+    }
+
+    // SYSTEM and Administrators: full control, for the folder and what's in it.
+    let sddl: Vec<u16> = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)".encode_utf16().chain(Some(0)).collect();
+    let mut psd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid NUL-terminated SDDL; `psd` is freed below.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut psd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        anyhow::bail!("building the state folder's permissions: {}", io::Error::last_os_error());
+    }
+    let (mut present, mut defaulted) = (0, 0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    // SAFETY: `psd` is a valid descriptor; `dacl` points into it.
+    let ok = unsafe { GetSecurityDescriptorDacl(psd, &mut present, &mut dacl, &mut defaulted) } != 0;
+    let rc = if ok && present != 0 {
+        // SAFETY: valid path and DACL; owner, group and SACL are left unchanged.
+        unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            )
+        }
+    } else {
+        u32::MAX
+    };
+    // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+    unsafe { LocalFree(psd) };
+    if rc != ERROR_SUCCESS {
+        anyhow::bail!("setting the permissions of {}: error {rc}", dir.display());
+    }
+    Ok(())
+}

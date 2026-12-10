@@ -68,6 +68,11 @@ jobs:
           Start-Sleep -Seconds 8
           $svc = Get-Service NattoWokLimiter
           if ($svc.Status -ne 'Running') { Get-Content "$env:ProgramData\NattoWokLimiter\nwld.log" -ErrorAction SilentlyContinue; throw "service is $($svc.Status)" }
+          # The state folder is private: SYSTEM and Administrators only, nothing inherited.
+          $acl = Get-Acl "$env:ProgramData\NattoWokLimiter"
+          if (-not $acl.AreAccessRulesProtected) { throw "the state folder inherits permissions" }
+          $who = @($acl.Access | ForEach-Object { $_.IdentityReference.Value })
+          if ($who | Where-Object { $_ -notmatch 'SYSTEM$|Administrators$' }) { throw "the state folder is open to: $($who -join ', ')" }
           $health = Invoke-RestMethod http://127.0.0.1:7657/api/health
           "nwld $($health.version) is up"
           # The API needs a session; nwl gets one from the sign-in pipe.
