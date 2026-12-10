@@ -32,8 +32,30 @@ fn stat(path: &Path) -> Option<(u64, i64)> {
     Some((meta.len(), modified))
 }
 
+/// Larger files aren't fingerprinted: no real program is this big, and
+/// hashing one would keep the worker busy for minutes.
+pub const MAX_HASH_BYTES: u64 = 2 << 30;
+
+/// SHA-256 of a regular file of at most [`MAX_HASH_BYTES`]. Anything else
+/// (a pipe, a device, a folder, a huge file) is refused rather than read.
 pub fn hash_file(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
+    use std::io::{Error, ErrorKind};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Opening a FIFO for reading would wait for a writer; non-blocking
+    // makes it return at once, and the check below refuses it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    if meta.len() > MAX_HASH_BYTES {
+        return Err(Error::new(ErrorKind::InvalidInput, "file too large to fingerprint"));
+    }
+    // Read at most the limit, even if the file grows meanwhile.
+    let mut file = file.take(MAX_HASH_BYTES);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     loop {
@@ -124,6 +146,15 @@ mod tests {
         hasher.check(file.clone());
         let second = wait();
         assert_ne!(second[0].1.sha256, first[0].1.sha256, "a changed file is hashed again");
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo");
+            let _ = std::fs::remove_file(&fifo);
+            let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            assert!(hash_file(&fifo).is_err(), "a pipe is refused, not waited on");
+            assert!(hash_file(&dir).is_err(), "a folder is refused");
+        }
         hasher.check(dir.join("missing"));
         std::thread::sleep(Duration::from_millis(50));
         assert!(hasher.results().is_empty(), "missing files are skipped");
