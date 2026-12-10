@@ -373,6 +373,12 @@ async fn run(args: Args, stop: impl std::future::Future<Output = ()> + Send + 's
     let (monitor, enforcer, warning) = backends(&args)?;
     engine.status.monitor = monitor.name().to_string();
     engine.status.enforcer = enforcer.name().to_string();
+    engine.capabilities = nwl_core::api::Capabilities {
+        monitor: monitor.name().to_string(),
+        enforcer: enforcer.name().to_string(),
+        monitoring: monitor.capabilities(),
+        enforcement: enforcer.capabilities(),
+    };
     engine.status.enforcing = !args.monitor_only && warning.is_none();
     for w in monitor.warnings().into_iter().chain(warning) {
         tracing::warn!("{w}");

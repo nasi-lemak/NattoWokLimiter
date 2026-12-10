@@ -137,7 +137,42 @@ impl LinuxMonitor {
     }
 }
 
+/// The monitor's capabilities, with or without the eBPF counters.
+pub fn monitor_capabilities(ebpf: bool) -> Vec<crate::Capability> {
+    use crate::{Capability as C, Support::*};
+    let no_ebpf = "needs the eBPF counters (root, cgroup v2)";
+    vec![
+        C::new("sockets", Yes, "sock_diag and /proc", "CI, kernel tests"),
+        if ebpf {
+            C::new(
+                "tcp_bytes",
+                Yes,
+                "eBPF: IP packet sizes, headers and retransmissions included",
+                "kernel test",
+            )
+        } else {
+            C::new("tcp_bytes", Yes, "tcp_info: TCP payload bytes", "CI")
+        },
+        if ebpf {
+            C::new("udp_bytes", Yes, "eBPF", "kernel test")
+        } else {
+            C::new("udp_bytes", No, no_ebpf, "")
+        },
+        if ebpf {
+            C::new("short_lived", Yes, "eBPF keeps closed sockets' counters", "kernel test")
+        } else {
+            C::new("short_lived", No, no_ebpf, "")
+        },
+        C::new("interface_totals", Yes, "/proc/net/dev", "CI"),
+        C::new("close_connections", Yes, "sock_diag destroy (TCP and UDP)", ""),
+    ]
+}
+
 impl Monitor for LinuxMonitor {
+    fn capabilities(&self) -> Vec<crate::Capability> {
+        monitor_capabilities(self.counters.is_some())
+    }
+
     fn name(&self) -> &'static str {
         if self.counters.is_some() {
             "linux (sock_diag + eBPF)"
@@ -370,7 +405,39 @@ fn run_nft(script: &str) -> Result<()> {
     crate::run_piped(cmd, script.as_bytes(), NFT_TIMEOUT, "nft")
 }
 
+/// The enforcer's capabilities, with or without cgroup matching in nftables.
+pub fn enforcer_capabilities(apps: bool) -> Vec<crate::Capability> {
+    use crate::{Capability as C, Support::*};
+    let no_cgroup = "nftables here can't match cgroups (`socket cgroupv2`, Linux 5.13+): app rules are reported as not enforced";
+    let policing = "policing: packets above the rate are dropped; sockets opened before the app was placed aren't limited";
+    vec![
+            if apps {
+                C::new("block_app", Yes, "nftables `socket cgroupv2`", "kernel test")
+            } else {
+                C::new("block_app", No, no_cgroup, "")
+            },
+            C::new("block_remote", Yes, "nftables", "kernel test (table loads)"),
+            C::new("block_user", Yes, "nftables `meta skuid`", ""),
+            C::new("allow_before_block", Yes, "rule order kept in the table", ""),
+            if apps {
+                C::new("limit_download", Partial, policing, "kernel test (1 MB/s within 15 %)")
+            } else {
+                C::new("limit_download", No, no_cgroup, "")
+            },
+            if apps { C::new("limit_upload", Partial, policing, "") } else { C::new("limit_upload", No, no_cgroup, "") },
+            C::new("limit_global", Partial, "policing", ""),
+            C::new("quota", Yes, "a used-up quota becomes a block", ""),
+            C::new("domain_rules", Partial, "addresses from this machine's DNS answers and lookups; shared addresses (CDNs) match other sites too", "kernel test (forged answers ignored)"),
+            C::new("essential_traffic", Yes, "DHCP, DHCPv6, neighbour discovery, MLD, path MTU; the API on loopback", "kernel test"),
+            C::new("tamper_repair", Yes, "the table is checked every 10 s and reinstalled", "kernel test"),
+        ]
+}
+
 impl Enforcer for LinuxEnforcer {
+    fn capabilities(&self) -> Vec<crate::Capability> {
+        enforcer_capabilities(self.cgroup_match)
+    }
+
     fn name(&self) -> &'static str {
         "linux (cgroup v2 + nftables)"
     }

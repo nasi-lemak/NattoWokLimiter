@@ -410,3 +410,147 @@ pub struct ImportResult {
     pub skipped: usize,
     pub replaced: bool,
 }
+
+/// How far a backend supports a capability on this machine, now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Support {
+    Yes,
+    /// Works with the limitation in `detail`.
+    Partial,
+    No,
+    /// Demo backend: nothing real is monitored or enforced.
+    Simulated,
+}
+
+/// One row of the capability matrix (`GET /api/capabilities`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capability {
+    /// Stable identifier, the same on every platform (`block_app`, ...).
+    pub id: String,
+    pub name: String,
+    pub support: Support,
+    /// The limitation, or how it is done.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    /// How it was tested on a real system: "kernel test", "CI", ... Empty
+    /// means only unit tests; code that merely compiles is never claimed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evidence: String,
+}
+
+/// What the running backends can do (decided at start: e.g. without eBPF
+/// UDP isn't counted per app).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub monitor: String,
+    pub enforcer: String,
+    pub monitoring: Vec<Capability>,
+    pub enforcement: Vec<Capability>,
+}
+
+/// Display names of the capability ids.
+pub const CAPABILITY_NAMES: &[(&str, &str)] = &[
+    ("sockets", "Connections and the app that owns them"),
+    ("tcp_bytes", "TCP traffic per app"),
+    ("udp_bytes", "UDP and QUIC traffic per app"),
+    ("short_lived", "Connections that open and close between samples"),
+    ("interface_totals", "Machine totals per network interface"),
+    ("close_connections", "Closing a connection"),
+    ("block_app", "Block an app"),
+    ("block_remote", "Block by address, port or protocol"),
+    ("block_user", "Block by user"),
+    ("allow_before_block", "An allow rule before a broader block"),
+    ("limit_download", "Download limit"),
+    ("limit_upload", "Upload limit"),
+    ("limit_global", "Limit without an app"),
+    ("quota", "Quotas (block when used up)"),
+    ("domain_rules", "Rules by domain name"),
+    ("essential_traffic", "Essential traffic never blocked"),
+    ("tamper_repair", "Detects and repairs outside changes"),
+];
+
+impl Capability {
+    pub fn new(id: &str, support: Support, detail: &str, evidence: &str) -> Self {
+        let name = CAPABILITY_NAMES.iter().find(|(i, _)| *i == id).map_or(id, |(_, n)| n);
+        Capability {
+            id: id.to_string(),
+            name: name.to_string(),
+            support,
+            detail: detail.to_string(),
+            evidence: evidence.to_string(),
+        }
+    }
+
+    /// Every id of `ids` with the same support and detail (demo, monitor-only).
+    pub fn all(ids: &[&str], support: Support, detail: &str) -> Vec<Self> {
+        ids.iter().map(|id| Capability::new(id, support, detail, "")).collect()
+    }
+}
+
+pub const MONITORING_IDS: &[&str] =
+    &["sockets", "tcp_bytes", "udp_bytes", "short_lived", "interface_totals", "close_connections"];
+pub const ENFORCEMENT_IDS: &[&str] = &[
+    "block_app",
+    "block_remote",
+    "block_user",
+    "allow_before_block",
+    "limit_download",
+    "limit_upload",
+    "limit_global",
+    "quota",
+    "domain_rules",
+    "essential_traffic",
+    "tamper_repair",
+];
+
+/// A connection to try against the rules (`POST /api/simulate`). Nothing is
+/// sent anywhere; the answer is what the rules decide now.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimulateRequest {
+    /// The program's full path (or just its name).
+    pub app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<std::net::IpAddr>,
+    /// Looked up among the DNS answers seen so far when `remote` is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_port: Option<u16>,
+    /// TCP when not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<Protocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+}
+
+/// What one rule does to the simulated connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleTrace {
+    pub rule: RuleId,
+    pub name: String,
+    /// The rule matches the connection and is in effect now.
+    pub applies: bool,
+    pub outcome: String,
+    /// Set when the rule applies but this system doesn't (fully) enforce it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_enforced: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimulateResult {
+    /// One line: "blocked by rule 3", "allowed (no rule decides)", ...
+    pub verdict: String,
+    pub blocked: bool,
+    /// The allow/block rule (or used-up quota) that decides.
+    pub decided_by: Option<RuleId>,
+    pub limits: Vec<RuleId>,
+    pub quotas: Vec<RuleId>,
+    /// Every rule in evaluation order.
+    pub rules: Vec<RuleTrace>,
+    /// Things that change the picture: paused, monitor-only, no address for
+    /// the domain, ...
+    pub notes: Vec<String>,
+}

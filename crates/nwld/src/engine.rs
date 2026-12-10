@@ -13,10 +13,12 @@ use nwl_core::api::{
 use nwl_core::api::{
     AppView, ConnView, EnforcementStatus, Event, EventKind, Overview, RemoteView, UsageDay, UsageEntry,
 };
+use nwl_core::api::{RuleTrace, SimulateRequest, SimulateResult};
 use nwl_core::dns::DnsCache;
 use nwl_core::model::{AppId, ConnKey, Connection, Direction, ProcessInfo, Snapshot};
 use nwl_core::network::{Detected, Network, Overrides};
 use nwl_core::quota::{QuotaStatus, QuotaTracker, QuotaUsage};
+use nwl_core::rate::format_bytes;
 use nwl_core::remotes::{RemoteStats, RemoteTracker};
 use nwl_core::rules::{Action, AppPattern, Day, MatchCtx, Matcher, Period, Rule, RuleError, RuleId, RuleSet};
 use nwl_core::spikes::SpikeDetector;
@@ -108,6 +110,8 @@ pub struct Engine {
     events: VecDeque<Event>,
     next_event_id: u64,
     pub status: EnforcementStatus,
+    /// What the running backends can do (set at start).
+    pub capabilities: nwl_core::api::Capabilities,
     snapshot_failures: u32,
     /// Warnings fixed at startup (degraded backends), shown alongside the
     /// enforcer's per-tick warnings.
@@ -245,6 +249,7 @@ impl Engine {
             // `after=<last id seen>`), with room for a million events a second.
             next_event_id: (chrono::Utc::now().timestamp().max(1) as u64) * 1_000_000,
             status: EnforcementStatus::default(),
+            capabilities: Default::default(),
             snapshot_failures: 0,
             startup_warnings: Vec::new(),
             period_keys: BTreeMap::new(),
@@ -746,6 +751,127 @@ impl Engine {
         format!("{:016x}", h.finish())
     }
 
+    /// What the rules decide now for a made-up connection (nothing is sent).
+    pub fn simulate(&self, req: &SimulateRequest) -> SimulateResult {
+        use nwl_core::model::Protocol;
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        let mut notes = Vec::new();
+        let mut remote = req.remote;
+        if let (None, Some(domain)) = (remote, req.domain.as_deref()) {
+            let pattern = nwl_core::dns::DomainPattern(domain.trim().to_ascii_lowercase());
+            let now = chrono::Utc::now().timestamp();
+            let dns = self.dns.lock().unwrap_or_else(|p| p.into_inner());
+            remote = dns.addresses(std::slice::from_ref(&pattern), now).into_iter().next();
+            match remote {
+                Some(ip) => notes.push(format!("{domain} was last seen at {ip}; that address is used")),
+                None => notes.push(format!(
+                    "no DNS answer for {domain} has been seen, so rules by address or domain can't match it"
+                )),
+            }
+        }
+        let unspecified = match remote {
+            Some(IpAddr::V6(_)) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        };
+        let conn = Connection {
+            key: ConnKey {
+                protocol: req.protocol.unwrap_or(Protocol::Tcp),
+                local: SocketAddr::new(unspecified, req.local_port.unwrap_or(0)),
+                remote: remote.map(|ip| SocketAddr::new(ip, req.port.unwrap_or(0))),
+                cookie: 0,
+            },
+            state: None,
+            pid: Some(0),
+            uid: req.uid,
+            bytes_sent: None,
+            bytes_recv: None,
+            rtt_us: None,
+            closed: false,
+        };
+        let app = req.app.trim();
+        let is_path = app.contains(['/', '\\']);
+        let name = app.rsplit(['/', '\\']).next().unwrap_or(app).to_string();
+        let process = ProcessInfo { pid: 0, name, exe: is_path.then(|| app.into()), uid: req.uid };
+        if !is_path {
+            notes.push("only a name was given: rules written for a program's path can't match".into());
+        }
+        let ctx = MatchCtx { conn: &conn, process: Some(&process) };
+        let decision = self.effective.decide(&ctx, &self.exhausted);
+
+        let gap = |id: RuleId| {
+            let reasons: Vec<&str> =
+                self.status.gaps.iter().filter(|g| g.rule == id).map(|g| g.reason.as_str()).collect();
+            (!reasons.is_empty()).then(|| reasons.join("; "))
+        };
+        let mut rules = Vec::new();
+        for rule in &self.effective.rules {
+            let own = self.rules.get(rule.id);
+            let (applies, outcome) = if own.is_some_and(|r| !r.enabled) {
+                (false, "off".to_string())
+            } else if !rule.enabled {
+                (false, "not in effect now (schedule or network)".to_string())
+            } else if let Some(why) = rule.matcher.mismatch(&ctx) {
+                (false, format!("doesn't apply: {why}"))
+            } else {
+                let decides = decision.access_rule == Some(rule.id);
+                let outcome = match &rule.action {
+                    Action::Quota { limit, period, .. } => {
+                        let used = self.quotas.used(rule.id, &self.key_for(*period));
+                        let used =
+                            format!("{} of {} used this {}", format_bytes(used), limit, period_name(*period));
+                        if decides {
+                            format!("decides: blocks, the quota is used up ({used})")
+                        } else {
+                            format!("counts toward the quota ({used})")
+                        }
+                    }
+                    Action::Limit { download, upload } => {
+                        let rate =
+                            |r: &Option<nwl_core::rate::Rate>| r.map_or("no limit".into(), |r| r.to_string());
+                        format!("limits: download {}, upload {}", rate(download), rate(upload))
+                    }
+                    Action::Allow if decides => "decides: allows".into(),
+                    Action::Block { direction } if decides => {
+                        format!("decides: blocks ({direction:?})").to_lowercase()
+                    }
+                    _ => match decision.access_rule {
+                        Some(first) => format!("would apply, but rule {first} decides first"),
+                        None => "would apply".into(),
+                    },
+                };
+                (true, outcome)
+            };
+            let not_enforced = if applies { gap(rule.id) } else { None };
+            rules.push(RuleTrace { rule: rule.id, name: rule.name.clone(), applies, outcome, not_enforced });
+        }
+
+        if self.status.paused {
+            notes.push("rules are paused: right now nothing is blocked or limited".into());
+        } else if !self.status.enforcing {
+            notes.push("monitor-only mode: nothing is enforced".into());
+        }
+        let verdict = match (decision.blocked, decision.access_rule) {
+            (true, Some(id)) => format!("blocked by rule {id}"),
+            (false, Some(id)) => format!("allowed by rule {id}"),
+            (_, None) => "allowed (no allow or block rule applies)".to_string(),
+        };
+        let verdict = if !decision.blocked && !decision.limits.is_empty() {
+            let ids: Vec<String> = decision.limits.iter().map(|id| id.to_string()).collect();
+            format!("{verdict}, limited by rule {}", ids.join(", "))
+        } else {
+            verdict
+        };
+        SimulateResult {
+            verdict,
+            blocked: decision.blocked,
+            decided_by: decision.access_rule,
+            limits: decision.limits,
+            quotas: decision.quotas,
+            rules,
+            notes,
+        }
+    }
+
     pub fn policy(&self) -> Policy<'_> {
         if self.status.paused {
             return Policy { rules: &self.no_rules, exhausted_quotas: &[], snapshot: &self.snapshot };
@@ -1206,6 +1332,58 @@ mod tests {
         e.ingest(snap(3000, 100, 1300), at(13));
         assert!(e.policy().exhausted_quotas.is_empty(), "new day, new quota");
         assert_eq!(e.quota_status()[0].used, 100);
+    }
+
+    #[test]
+    fn simulated_connections_are_explained_rule_by_rule() {
+        let mut e = Engine::new(temp_store("simulate"), 10).unwrap();
+        let steam = "/opt/steam/steam";
+        let ids: Vec<RuleId> = [
+            r#"{"name":"lan ok","match":{"app":"/opt/steam/steam","remote":["10.0.0.0/8"]},"action":{"type":"allow"}}"#,
+            r#"{"name":"no steam","match":{"app":"/opt/steam/steam"},"action":{"type":"block"}}"#,
+            r#"{"name":"slow","match":{"app":"/opt/steam/steam"},"action":{"type":"limit","download":1000000}}"#,
+            r#"{"name":"nights","match":{"app":"/opt/steam/steam"},"action":{"type":"block"},"schedule":{"days":["mon"],"from":"01:00","until":"02:00"}}"#,
+            r#"{"name":"off","enabled":false,"action":{"type":"block"}}"#,
+        ]
+        .iter()
+        .map(|json| e.add_rule(rule(json)).unwrap())
+        .collect();
+        e.ingest(snap(0, 0, 0), at(12));
+        e.status.gaps =
+            vec![nwl_core::api::RuleGap { rule: ids[2], reason: "no download limits here".into() }];
+
+        let ask = |remote: &str| SimulateRequest {
+            app: steam.into(),
+            remote: Some(remote.parse().unwrap()),
+            port: Some(443),
+            ..Default::default()
+        };
+        let lan = e.simulate(&ask("10.1.2.3"));
+        assert!(!lan.blocked);
+        assert_eq!(lan.decided_by, Some(ids[0]));
+        assert_eq!(lan.verdict, format!("allowed by rule {}, limited by rule {}", ids[0], ids[2]));
+        let outcomes: Vec<&str> = lan.rules.iter().map(|r| r.outcome.as_str()).collect();
+        assert_eq!(outcomes[0], "decides: allows");
+        assert_eq!(outcomes[1], format!("would apply, but rule {} decides first", ids[0]));
+        assert!(outcomes[2].starts_with("limits: download"));
+        assert_eq!(lan.rules[2].not_enforced.as_deref(), Some("no download limits here"));
+        assert_eq!(outcomes[3], "not in effect now (schedule or network)");
+        assert_eq!(outcomes[4], "off");
+
+        let wan = e.simulate(&ask("8.8.8.8"));
+        assert!(wan.blocked);
+        assert_eq!(wan.verdict, format!("blocked by rule {}", ids[1]));
+        assert_eq!(wan.rules[0].outcome, "doesn't apply: a different remote address");
+
+        let other = e.simulate(&SimulateRequest { app: "curl".into(), ..Default::default() });
+        assert_eq!(other.verdict, "allowed (no allow or block rule applies)");
+        assert!(other.notes.iter().any(|n| n.contains("only a name")));
+        let unknown = e.simulate(&SimulateRequest {
+            app: steam.into(),
+            domain: Some("example.org".into()),
+            ..Default::default()
+        });
+        assert!(unknown.notes.iter().any(|n| n.contains("no DNS answer for example.org")));
     }
 
     #[test]

@@ -272,6 +272,10 @@ fn interfaces() -> Vec<InterfaceCounters> {
 }
 
 impl Monitor for WindowsMonitor {
+    fn capabilities(&self) -> Vec<crate::Capability> {
+        crate::winplan::monitor_capabilities()
+    }
+
     fn name(&self) -> &'static str {
         "windows (IP Helper + TCP EStats)"
     }
@@ -451,6 +455,10 @@ fn generation() -> String {
 }
 
 impl Enforcer for WindowsEnforcer {
+    fn capabilities(&self) -> Vec<crate::Capability> {
+        crate::winplan::enforcer_capabilities()
+    }
+
     fn name(&self) -> &'static str {
         "windows (Windows Firewall + QoS policies)"
     }

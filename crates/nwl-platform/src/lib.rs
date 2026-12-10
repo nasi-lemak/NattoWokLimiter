@@ -60,6 +60,10 @@ pub trait Monitor: Send {
         Vec::new()
     }
 
+    /// What this monitor does on this machine (one row per
+    /// [`nwl_core::api::MONITORING_IDS`]).
+    fn capabilities(&self) -> Vec<Capability>;
+
     /// Closes a connection (the kernel aborts it; the app sees a reset).
     fn close(&mut self, key: &ConnKey) -> Result<()> {
         let _ = key;
@@ -104,6 +108,7 @@ pub struct EnforceReport {
 }
 
 pub use nwl_core::api::RuleGap;
+pub use nwl_core::api::{Capability, Support};
 
 /// Applies policies. `apply` is called every tick with the full desired
 /// state and must be idempotent and cheap when nothing changed.
@@ -112,6 +117,9 @@ pub trait Enforcer: Send {
     fn apply(&mut self, policy: &Policy<'_>) -> Result<EnforceReport>;
     /// Removes everything this enforcer installed.
     fn clear(&mut self) -> Result<()>;
+    /// What this enforcer does on this machine (one row per
+    /// [`nwl_core::api::ENFORCEMENT_IDS`]).
+    fn capabilities(&self) -> Vec<Capability>;
 }
 
 /// Monitor-only mode: never touches the system.
@@ -126,6 +134,9 @@ impl Enforcer for NullEnforcer {
     }
     fn clear(&mut self) -> Result<()> {
         Ok(())
+    }
+    fn capabilities(&self) -> Vec<Capability> {
+        Capability::all(nwl_core::api::ENFORCEMENT_IDS, Support::No, "monitor-only mode: nothing is enforced")
     }
 }
 
@@ -250,4 +261,50 @@ pub fn targeted_apps(rules: &RuleSet, snapshot: &Snapshot) -> BTreeMap<AppId, BT
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nwl_core::api::{CAPABILITY_NAMES, ENFORCEMENT_IDS, MONITORING_IDS};
+
+    fn ids(caps: &[Capability]) -> Vec<&str> {
+        caps.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    fn every_backend_answers_every_capability_once() {
+        let (monitor, enforcer) = sim::simulated();
+        let mut monitors = vec![winplan::monitor_capabilities(), monitor.capabilities()];
+        let mut enforcers =
+            vec![winplan::enforcer_capabilities(), enforcer.capabilities(), NullEnforcer.capabilities()];
+        #[cfg(target_os = "linux")]
+        for on in [true, false] {
+            monitors.push(linux::monitor_capabilities(on));
+            enforcers.push(linux::enforcer_capabilities(on));
+        }
+        for caps in &monitors {
+            assert_eq!(ids(caps), MONITORING_IDS);
+        }
+        for caps in &enforcers {
+            assert_eq!(ids(caps), ENFORCEMENT_IDS);
+        }
+        for c in monitors.iter().chain(&enforcers).flatten() {
+            assert!(CAPABILITY_NAMES.iter().any(|(id, _)| *id == c.id), "{} has a name", c.id);
+            // Anything short of full support says why.
+            assert!(c.support == Support::Yes || !c.detail.is_empty(), "{}", c.id);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_claims_follow_what_was_found_at_start() {
+        let support =
+            |caps: Vec<Capability>, id: &str| caps.into_iter().find(|c| c.id == id).unwrap().support;
+        assert_eq!(support(linux::monitor_capabilities(false), "udp_bytes"), Support::No);
+        assert_eq!(support(linux::monitor_capabilities(true), "udp_bytes"), Support::Yes);
+        assert_eq!(support(linux::enforcer_capabilities(false), "block_app"), Support::No);
+        assert_eq!(support(linux::enforcer_capabilities(true), "block_app"), Support::Yes);
+    }
 }

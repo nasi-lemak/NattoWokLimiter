@@ -385,6 +385,52 @@ pub fn apply_input(plan: &Plan, generation: &str) -> String {
     base64(payload.to_string().as_bytes())
 }
 
+/// What the Windows monitor does (IP Helper, TCP EStats).
+pub fn monitor_capabilities() -> Vec<crate::Capability> {
+    use crate::{Capability as C, Support::*};
+    vec![
+        C::new("sockets", Yes, "IP Helper TCP and UDP tables, IPv4 and IPv6", "CI"),
+        C::new("tcp_bytes", Partial, "TCP EStats: needs Administrator; connections seen after start", ""),
+        C::new("udp_bytes", No, "needs ETW or a WFP driver", ""),
+        C::new("short_lived", No, "connections are only seen at samples", ""),
+        C::new("interface_totals", Yes, "GetIfTable2", ""),
+        C::new("close_connections", Partial, "IPv4 TCP only", ""),
+    ]
+}
+
+/// What the Windows enforcer does (Windows Firewall, QoS policies).
+pub fn enforcer_capabilities() -> Vec<crate::Capability> {
+    use crate::{Capability as C, Support::*};
+    vec![
+        C::new(
+            "block_app",
+            Partial,
+            "Windows Firewall program rules, for programs seen running or given as a full path",
+            "CI (rules installed and read back)",
+        ),
+        C::new("block_remote", Yes, "Windows Firewall", ""),
+        C::new("block_user", No, "not expressible in Windows Firewall rules here", ""),
+        C::new(
+            "allow_before_block",
+            No,
+            "Windows Firewall applies blocks first: such blocks are not installed and reported",
+            "",
+        ),
+        C::new("limit_download", No, "needs a packet driver", ""),
+        C::new(
+            "limit_upload",
+            Partial,
+            "QoS throttle per program (a rule matching N programs allows N times the rate)",
+            "CI (policy installed and read back)",
+        ),
+        C::new("limit_global", No, "needs a packet driver", ""),
+        C::new("quota", Yes, "a used-up quota becomes a block", ""),
+        C::new("domain_rules", Partial, "addresses from lookups only", ""),
+        C::new("essential_traffic", No, "rules only cover what they name", ""),
+        C::new("tamper_repair", No, "outside changes aren't detected", ""),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

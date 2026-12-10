@@ -120,6 +120,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/export", get(export))
         .route("/api/import", post(import))
         .route("/api/quotas", get(quotas))
+        .route("/api/capabilities", get(capabilities))
+        .route("/api/simulate", post(simulate))
         .route("/api/events", get(events))
         .route("/api/usage", get(usage))
         .route("/api/remotes", get(remotes))
@@ -154,8 +156,9 @@ fn is_public(path: &str) -> bool {
 /// The role a request needs.
 fn required_role(method: &Method, path: &str) -> Role {
     let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
-    // Signing yourself out is allowed to every session.
-    if safe || path == "/api/session" {
+    // Signing yourself out and trying a connection against the rules (it
+    // changes nothing) are allowed to every session.
+    if safe || path == "/api/session" || path == "/api/simulate" {
         Role::Viewer
     } else {
         Role::Admin
@@ -403,6 +406,17 @@ async fn list_rules(State(s): State<AppState>) -> impl IntoResponse {
 struct AddQuery {
     /// Insert at this position instead of at the end (e.g. to undo a delete).
     index: Option<usize>,
+}
+
+async fn simulate(State(s): State<AppState>, Json(req): Json<nwl_core::api::SimulateRequest>) -> Response {
+    if req.app.trim().is_empty() || req.app.len() > 4096 {
+        return error(StatusCode::BAD_REQUEST, "`app` is the program's path or name");
+    }
+    Json(s.engine().simulate(&req)).into_response()
+}
+
+async fn capabilities(State(s): State<AppState>) -> Response {
+    Json(s.engine().capabilities.clone()).into_response()
 }
 
 async fn add_rule(State(s): State<AppState>, Query(q): Query<AddQuery>, Json(rule): Json<Rule>) -> Response {
@@ -1022,6 +1036,8 @@ mod tests {
         ("GET", "/api/usage.csv"),
         ("GET", "/api/stream"),
         ("GET", "/api/session"),
+        ("GET", "/api/capabilities"),
+        ("POST", "/api/simulate"),
     ];
 
     #[tokio::test]
@@ -1045,6 +1061,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn simulate_and_capabilities() {
+        let (app, _) = app();
+        let rule = r#"{"name":"no steam","match":{"app":"/opt/steam/steam"},"action":{"type":"block"}}"#;
+        call(&app, "POST", "/api/rules", "localhost", true, rule).await;
+        let req = r#"{"app":"/opt/steam/steam","remote":"1.2.3.4","port":443}"#;
+        let (code, v) = call(&app, "POST", "/api/simulate", "localhost", true, req).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(v["blocked"], true);
+        assert_eq!(v["verdict"], "blocked by rule 1");
+        let req = r#"{"app":"/usr/bin/curl","remote":"1.2.3.4"}"#;
+        let (_, v) = call(&app, "POST", "/api/simulate", "localhost", true, req).await;
+        assert_eq!(v["blocked"], false);
+        assert_eq!(v["rules"][0]["outcome"], "doesn't apply: a different app");
+        let (code, _) = call(&app, "POST", "/api/simulate", "localhost", true, r#"{"app":" "}"#).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let (code, v) = call(&app, "GET", "/api/capabilities", "localhost", false, "").await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(v["enforcement"].is_array());
+    }
+
+    #[tokio::test]
     async fn viewers_cannot_change_anything() {
         let (app, _) = app();
         let viewer = format!("Bearer {}", VIEWER.with(|t| t.borrow().clone()));
@@ -1056,9 +1093,10 @@ mod tests {
                 &[(CLIENT_HEADER, "t"), ("content-type", "application/json"), ("authorization", &viewer)],
             )
             .await;
-            if *method == "GET" {
-                assert_ne!(resp.status(), StatusCode::FORBIDDEN, "viewer GET {uri}");
-                assert_ne!(resp.status(), StatusCode::UNAUTHORIZED, "viewer GET {uri}");
+            // Trying a connection against the rules changes nothing.
+            if *method == "GET" || *uri == "/api/simulate" {
+                assert_ne!(resp.status(), StatusCode::FORBIDDEN, "viewer {method} {uri}");
+                assert_ne!(resp.status(), StatusCode::UNAUTHORIZED, "viewer {method} {uri}");
             } else {
                 assert_eq!(resp.status(), StatusCode::FORBIDDEN, "viewer {method} {uri}");
             }

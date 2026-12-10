@@ -231,44 +231,54 @@ pub struct MatchCtx<'a> {
 
 impl Matcher {
     pub fn matches(&self, ctx: &MatchCtx<'_>) -> bool {
+        self.mismatch(ctx).is_none()
+    }
+
+    /// Why the matcher doesn't match (the first condition that fails), or
+    /// `None` when it matches.
+    pub fn mismatch(&self, ctx: &MatchCtx<'_>) -> Option<&'static str> {
         let key = &ctx.conn.key;
         if let Some(app) = &self.app {
             match ctx.process {
                 Some(p) if app.matches_process(p) => {}
-                _ => return false,
+                _ => return Some("a different app"),
             }
         }
         if self.protocol.is_some_and(|p| p != key.protocol) {
-            return false;
+            return Some("a different protocol");
         }
         // Domains without known addresses match nothing (an empty `remote`
         // would mean every address).
         if !self.domains.is_empty() && self.remote.is_empty() {
-            return false;
+            return Some("no address is known for its domains yet");
         }
         if !self.remote.is_empty() {
-            let Some(remote) = key.remote else { return false };
+            let Some(remote) = key.remote else { return Some("no remote address") };
             let ip = normalize_ip(remote.ip());
             if !self.remote.iter().any(|net| net.contains(&ip)) {
-                return false;
+                return Some(if self.domains.is_empty() {
+                    "a different remote address"
+                } else {
+                    "a remote address its domains don't resolve to"
+                });
             }
         }
         if !self.remote_ports.is_empty() {
-            let Some(remote) = key.remote else { return false };
+            let Some(remote) = key.remote else { return Some("no remote port") };
             if !self.remote_ports.iter().any(|r| r.contains(remote.port())) {
-                return false;
+                return Some("a different remote port");
             }
         }
         if !self.local_ports.is_empty() && !self.local_ports.iter().any(|r| r.contains(key.local.port())) {
-            return false;
+            return Some("a different local port");
         }
         if let Some(uid) = self.uid {
             let owner = ctx.conn.uid.or(ctx.process.and_then(|p| p.uid));
             if owner != Some(uid) {
-                return false;
+                return Some("a different user");
             }
         }
-        true
+        None
     }
 }
 

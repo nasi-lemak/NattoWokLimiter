@@ -193,6 +193,10 @@ impl Monitor for SimulatedMonitor {
         "simulated (demo data)"
     }
 
+    fn capabilities(&self) -> Vec<crate::Capability> {
+        crate::Capability::all(nwl_core::api::MONITORING_IDS, crate::Support::Simulated, "demo data")
+    }
+
     /// The demo app reconnects at once, as real apps tend to.
     fn close(&mut self, key: &ConnKey) -> Result<()> {
         let i = self
@@ -357,6 +361,14 @@ pub struct SimulatedEnforcer {
 impl Enforcer for SimulatedEnforcer {
     fn name(&self) -> &'static str {
         "simulated"
+    }
+
+    fn capabilities(&self) -> Vec<crate::Capability> {
+        crate::Capability::all(
+            nwl_core::api::ENFORCEMENT_IDS,
+            crate::Support::Simulated,
+            "nothing is installed",
+        )
     }
 
     fn apply(&mut self, policy: &Policy<'_>) -> Result<EnforceReport> {

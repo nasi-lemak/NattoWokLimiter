@@ -282,6 +282,29 @@ enum Cmd {
     },
     /// Show which account and role this CLI signs in with.
     Whoami,
+    /// Try a connection against the rules: which rule decides and why.
+    /// Nothing is sent; viewers may use it.
+    Simulate {
+        /// The program's full path (or just its name).
+        app: String,
+        /// Remote address.
+        #[arg(long, conflicts_with = "domain")]
+        remote: Option<std::net::IpAddr>,
+        /// Remote domain (uses an address from the DNS answers seen so far).
+        #[arg(long)]
+        domain: Option<String>,
+        /// Remote port.
+        #[arg(long)]
+        port: Option<u16>,
+        /// UDP instead of TCP.
+        #[arg(long)]
+        udp: bool,
+        /// Numeric user id the program runs as (Unix).
+        #[arg(long)]
+        uid: Option<u32>,
+    },
+    /// What blocking, limiting and monitoring can do on this computer.
+    Capabilities,
     /// Who may use NattoWok Limiter on this computer.
     Access {
         /// Let every local account watch (read-only).
@@ -1015,6 +1038,62 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             if print || !open_browser(&url) {
                 println!("{url}");
                 eprintln!("(this link signs a browser in once, within a minute)");
+            }
+        }
+        Cmd::Simulate { app, remote, domain, port, udp, uid } => {
+            let req = nwl_core::api::SimulateRequest {
+                app,
+                remote,
+                domain,
+                port,
+                local_port: None,
+                protocol: udp.then_some(nwl_core::model::Protocol::Udp),
+                uid,
+            };
+            let v = c.call("POST", "/api/simulate", Some(serde_json::to_value(&req)?))?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!("{}", clean(v["verdict"].as_str().unwrap_or("?")));
+                for n in v["notes"].as_array().into_iter().flatten() {
+                    println!("note      {}", clean(n.as_str().unwrap_or("")));
+                }
+                for r in v["rules"].as_array().into_iter().flatten() {
+                    let mark = if r["applies"] == true { "*" } else { " " };
+                    println!(
+                        "{mark} {:>4}  {:<24}  {}",
+                        r["rule"].as_u64().unwrap_or(0),
+                        clean(r["name"].as_str().unwrap_or("")),
+                        clean(r["outcome"].as_str().unwrap_or(""))
+                    );
+                    if let Some(gap) = r["not_enforced"].as_str() {
+                        println!("        NOT ENFORCED on this system: {}", clean(gap));
+                    }
+                }
+            }
+        }
+        Cmd::Capabilities if cli.json => raw("/api/capabilities")?,
+        Cmd::Capabilities => {
+            let v = c.get("/api/capabilities")?;
+            println!("monitor   {}", clean(v["monitor"].as_str().unwrap_or("?")));
+            println!("enforcer  {}", clean(v["enforcer"].as_str().unwrap_or("?")));
+            for section in ["monitoring", "enforcement"] {
+                println!("\n{section}");
+                for cap in v[section].as_array().into_iter().flatten() {
+                    let support = match cap["support"].as_str().unwrap_or("") {
+                        "yes" => "yes",
+                        "partial" => "partly",
+                        "simulated" => "demo",
+                        _ => "NO",
+                    };
+                    println!("  {support:<6}  {}", clean(cap["name"].as_str().unwrap_or("")));
+                    if let Some(d) = cap["detail"].as_str() {
+                        println!("          {}", clean(d));
+                    }
+                    if let Some(t) = cap["evidence"].as_str() {
+                        println!("          tested: {}", clean(t));
+                    }
+                }
             }
         }
         Cmd::Whoami => {
