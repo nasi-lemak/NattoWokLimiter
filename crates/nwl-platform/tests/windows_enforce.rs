@@ -398,9 +398,23 @@ mod e2e {
         }
     }
 
+    /// Speeds that were off. All are measured before the test fails.
+    static OFF: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    fn check(ok: bool, what: String) {
+        println!("windows_enforce:   {}{what}", if ok { "" } else { "WRONG: " });
+        if !ok {
+            OFF.lock().unwrap().push(what);
+        }
+    }
+
     fn near(what: &str, got: u64, want: u64) {
-        println!("windows_enforce:   {what}: {} KB/s", got / 1000);
-        assert!((want * 8 / 10..=want * 115 / 100).contains(&got), "{what}: {got} B/s instead of {want}");
+        let ok = (want * 8 / 10..=want * 115 / 100).contains(&got);
+        check(ok, format!("{what}: {} KB/s, limit {} KB/s", got / 1000, want / 1000));
+    }
+
+    fn free(what: &str, got: u64, least: u64) {
+        check(got > least, format!("{what}: {} KB/s", got / 1000));
     }
 
     fn limits(b: &mut Bench, client: &Path, other: &Path, folder: PathBuf) {
@@ -426,9 +440,7 @@ mod e2e {
             let got = speed(client, bulk);
             let twin = String::from_utf8(twin.wait_with_output().unwrap().stdout).unwrap();
             near("two downloads of one app together", got + twin.trim().parse::<u64>().unwrap(), 500_000);
-            let free = speed(other, bulk);
-            println!("windows_enforce:   another app: {} MB/s", free / 1_000_000);
-            assert!(free > 20_000_000, "another app isn't slowed: {free}");
+            free("another app", speed(other, bulk), 20_000_000);
 
             b.apply(&limit(r#""upload":"300KB/s","download":"1MB/s""#, &one));
             ask(client, "upload", bulk);
@@ -449,7 +461,7 @@ mod e2e {
             b.apply(&limit(r#""download":"2MB/s""#, ""));
             near("everything together", speed(other, bulk), 2_000_000);
             b.apply("[]");
-            assert!(speed(client, bulk) > 20_000_000, "limits gone");
+            free("after the limits", speed(client, bulk), 20_000_000);
         }
 
         step("a real download is limited");
@@ -462,16 +474,16 @@ mod e2e {
             let out = Command::new(&curl).args(args).output().unwrap();
             String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().unwrap() as u64
         };
-        let free = fetch();
-        println!("windows_enforce:   without a limit: {} KB/s", free / 1000);
-        assert!(free > 2_000_000, "the connection is fast enough to tell: {free}");
+        free("without a limit", fetch(), 2_000_000);
         let curl = json(&curl);
         b.apply(&format!(
             r#"[{{"id":1,"match":{{"app":{curl}}},"action":{{"type":"limit","download":"500KB/s"}}}}]"#
         ));
         near("with a limit of 500 KB/s", fetch(), 500_000);
         b.apply("[]");
-        assert!(fetch() > 2_000_000, "the limit is gone");
+        free("after the limit", fetch(), 2_000_000);
+        let off = std::mem::take(&mut *OFF.lock().unwrap());
+        assert!(off.is_empty(), "wrong speeds: {off:#?}");
     }
 
     fn hold(b: &mut Bench, tcp: SocketAddr) {

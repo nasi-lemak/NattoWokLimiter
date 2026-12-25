@@ -108,8 +108,8 @@ const DOH_NAMES: &[&str] = &[
 
 const ENCRYPTED_DNS: &[(&str, &str)] = &[
     ("DNS over TLS and QUIC", "tls"),
-    ("DNS over HTTPS, by address", "address"),
-    ("DNS over HTTPS, by name", "name"),
+    ("DNS over HTTPS (by address)", "address"),
+    ("DNS over HTTPS (by name)", "name"),
 ];
 
 fn encrypted_dns_rule(kind: &str) -> Value {
