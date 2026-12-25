@@ -137,7 +137,7 @@ pub fn uninstall() -> anyhow::Result<()> {
     // A running service removes its rules when it stops; a crashed or hung
     // one didn't, so remove them here too.
     let mut enforcer = nwl_platform::native_enforcer(nwl_platform::EnforcerOptions::default())
-        .context("opening Windows Firewall")?;
+        .context("opening the filtering platform")?;
     enforcer.clear().map_err(|e| anyhow::anyhow!("removing installed rules: {e}"))?;
     println!("removed the {DISPLAY_NAME} service and its firewall rules and limits");
     Ok(())

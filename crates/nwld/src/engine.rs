@@ -1210,6 +1210,10 @@ impl Engine {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         serde_json::to_string(&p.rules.rules).unwrap_or_default().hash(&mut h);
         p.exhausted_quotas.hash(&mut h);
+        if let Some(hold) = &p.hold {
+            hold.system_too.hash(&mut h);
+            hold.allowed.iter().collect::<std::collections::BTreeSet<_>>().hash(&mut h);
+        }
         format!("{:016x}", h.finish())
     }
 
@@ -2964,6 +2968,43 @@ mod tests {
         e.answer(&steam, Answer::Allow).unwrap();
         tick(&mut e, 200);
         assert!(e.prompts().is_empty(), "allowed for good");
+    }
+
+    /// Where the system can stop a program nobody knows (Windows), what it
+    /// stopped comes in as a connection that is already closed.
+    #[test]
+    fn programs_stopped_before_they_connect_are_asked_about() {
+        let mut e = Engine::new(temp_store("ask-hold"), 10).unwrap();
+        e.ingest(Snapshot::default(), at(12));
+        assert!(e.policy().hold.is_none(), "not asking: nobody is held");
+        let version = e.policy_version();
+        e.set_settings(DaemonSettings { ask_new_apps: true, ..DaemonSettings::default() }).unwrap();
+        let hold = e.policy().hold.expect("asking");
+        assert!(hold.allowed.is_empty() && !hold.system_too);
+        assert_ne!(e.policy_version(), version, "enforcement must change");
+
+        let steam = AppId("/opt/steam/steam".into());
+        let mut attempt = snap(1000, 0, 0);
+        attempt.connections[0].closed = true;
+        e.ingest(attempt, at(12));
+        assert_eq!(e.prompts().len(), 1);
+        assert_eq!(e.prompts()[0].app, steam);
+        assert!(e.policy().hold.unwrap().allowed.is_empty(), "still held");
+
+        // Allowed for an hour: let through, though it stays undecided.
+        e.answer(&steam, Answer::AllowFor(3600)).unwrap();
+        assert_eq!(e.policy().hold.unwrap().allowed, std::slice::from_ref(&steam));
+        let later = at(12) + chrono::Duration::minutes(61);
+        e.ingest(snap(2000, 0, 0), later);
+        assert!(e.policy().hold.unwrap().allowed.is_empty(), "the hour is over");
+        e.answer(&steam, Answer::Allow).unwrap();
+        e.ingest(snap(3000, 0, 0), later);
+        let policy = e.policy();
+        let known = policy.known_apps.contains(&steam);
+        assert!(known || policy.hold.unwrap().allowed.contains(&steam), "for good");
+
+        e.set_paused(true);
+        assert!(e.policy().hold.is_none(), "paused: nothing is held");
     }
 
     #[test]

@@ -1,0 +1,26 @@
+name: Packet driver
+description: >-
+  Fetches WinDivert 2.2.2 (LGPL-3.0 or GPL-2.0, https://reqrypt.org/windivert.html), as its author
+  signed it, into a folder named by NWL_DRIVER_FOLDER. It isn't part of this repository. A Python
+  package carries it, so pip checks the download against a fixed hash.
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        Set-Content driver.txt 'pydivert==4.0.1 --hash=sha256:848e8da98a39b4da056758f51b53af33cdf027d8c55eff19d910922b61347db1'
+        pip download --no-deps --require-hashes -r driver.txt -d target/driver-wheel
+        if ($LASTEXITCODE -ne 0) { throw "pip failed" }
+        Copy-Item target/driver-wheel/*.whl target/driver.zip
+        Expand-Archive target/driver.zip target/driver-files -Force
+        $to = New-Item -ItemType Directory target/driver -Force
+        $from = 'target/driver-files/pydivert/windivert_dll'
+        Copy-Item $from/WinDivert64.dll $to/WinDivert.dll
+        Copy-Item $from/WinDivert64.sys $to/
+        $license = Get-ChildItem target/driver-files/*.dist-info/licenses/LICENSE-LGPL*
+        @("WinDivert 2.2.2, Copyright (C) basil, https://reqrypt.org/windivert.html",
+          "Used under the GNU Lesser General Public License, version 3:", "") + (Get-Content $license) |
+          Set-Content $to/WinDivert-LICENSE.txt
+        $signed = Get-AuthenticodeSignature $to/WinDivert64.sys
+        if ($signed.Status -ne 'Valid') { throw "the driver's signature is $($signed.Status)" }
+        "NWL_DRIVER_FOLDER=$to" >> $env:GITHUB_ENV

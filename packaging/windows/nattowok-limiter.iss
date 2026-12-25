@@ -1,5 +1,7 @@
 ; Windows installer for NattoWok Limiter (Inno Setup 6).
 ; Built by CI: iscc /DAppVersion=x.y.z packaging\windows\nattowok-limiter.iss
+; With /DDriverFolder=PATH (WinDivert.dll, WinDivert64.sys and WinDivert-LICENSE.txt),
+; the packet driver for download limits is offered, unticked.
 ; Installs nwld (as the "NattoWokLimiter" service, started now and with
 ; Windows), the nwl CLI and the nattowok-limiter desktop app, with Start menu entries.
 
@@ -32,6 +34,10 @@ CloseApplications=yes
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 Name: "autostart"; Description: "Start the app with Windows, in the tray"; Flags: unchecked
+#ifdef DriverFolder
+Name: "driver"; Description: "Limit downloads too: installs the WinDivert packet driver (some antivirus and anti-cheat programs object to it)"; \
+  GroupDescription: "Packet driver:"; Flags: unchecked
+#endif
 
 [Files]
 Source: "..\..\target\release\nwld.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -39,6 +45,12 @@ Source: "..\..\target\release\nwl.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\nattowok-limiter.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef DriverFolder
+; Windows may keep the driver loaded until the next restart: it is deleted then.
+Source: "{#DriverFolder}\WinDivert.dll"; DestDir: "{app}"; Tasks: driver; Flags: onlyifdoesntexist uninsrestartdelete
+Source: "{#DriverFolder}\WinDivert64.sys"; DestDir: "{app}"; Tasks: driver; Flags: onlyifdoesntexist uninsrestartdelete
+Source: "{#DriverFolder}\WinDivert-LICENSE.txt"; DestDir: "{app}"; Tasks: driver; Flags: ignoreversion
+#endif
 
 [InstallDelete]
 ; The desktop app was called nattowok.exe before the rename (avoids clashing with NattoWokScanner).

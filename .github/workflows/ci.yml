@@ -50,20 +50,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p nwl-platform --no-run
-      # The packet driver isn't part of this repository: WinDivert 2.2.2 as its
-      # author signed it, taken from a Python package that carries it.
-      - name: Packet driver
-        run: |
-          Set-Content driver.txt 'pydivert==4.0.1 --hash=sha256:848e8da98a39b4da056758f51b53af33cdf027d8c55eff19d910922b61347db1'
-          pip download --no-deps --require-hashes -r driver.txt -d driver-wheel
-          if ($LASTEXITCODE -ne 0) { throw "pip failed" }
-          Copy-Item driver-wheel\*.whl driver.zip
-          Expand-Archive driver.zip driver-files
-          New-Item -ItemType Directory driver | Out-Null
-          Copy-Item driver-files\pydivert\windivert_dll\WinDivert64.dll driver\WinDivert.dll
-          Copy-Item driver-files\pydivert\windivert_dll\WinDivert64.sys driver\
-          Get-AuthenticodeSignature driver\WinDivert64.sys | Format-List Status, SignerCertificate
-          "NWL_DRIVER_FOLDER=$PWD\driver" >> $env:GITHUB_ENV
+      - uses: ./.github/actions/packet-driver
       - name: Enforcement
         run: cargo test -p nwl-platform --test windows_enforce
         env:
@@ -172,11 +159,12 @@ jobs:
           if ((OurQos).Count -ne 0) { throw "QoS policies left behind" }
           # The rule itself is kept for the next start; the install test below
           # starts with it in place.
+      - uses: ./.github/actions/packet-driver
       - name: Installer
         run: |
           choco install innosetup --no-progress -y
           $version = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq nwld).version
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" packaging\windows\nattowok-limiter.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DDriverFolder=$env:NWL_DRIVER_FOLDER" packaging\windows\nattowok-limiter.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
           Copy-Item target\installer\nattowok-limiter-setup-x86_64.exe .
       - name: Install silently, check the service, uninstall
@@ -195,6 +183,20 @@ jobs:
           }
           for ($i = 0; $i -lt 30 -and (& $ours).Count -ne 4; $i++) { Start-Sleep -Seconds 1 }
           if ((& $ours).Count -ne 4) { throw "kept rule not enforced after install" }
+          # Not asked for: no driver, and that is said.
+          if (Test-Path "$dir\WinDivert.dll") { throw "the driver was installed without asking" }
+          $can = { ((& "$dir\nwl.exe" --json capabilities | ConvertFrom-Json).enforcement | Where-Object id -eq limit_download).support }
+          if ((& $can) -ne 'no') { throw "limit_download without the driver: $(& $can)" }
+          # With it, the installed service limits a real download.
+          Start-Process .\nattowok-limiter-setup-x86_64.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/MERGETASKS=driver' -Wait
+          Start-Sleep -Seconds 8
+          if ((& $can) -ne 'yes') { Get-Content "$env:ProgramData\NattoWokLimiter\nwld.log" -Tail 30; throw "limit_download with the driver: $(& $can)" }
+          $curl = "$env:SystemRoot\System32\curl.exe"
+          & "$dir\nwl.exe" limit $curl --down 500KB/s
+          Start-Sleep -Seconds 5
+          $speed = [double](& $curl -s -o NUL --max-time 8 -w '%{speed_download}' https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe)
+          "limited to 500 KB/s, measured $([int]($speed / 1000)) KB/s"
+          if ($speed -lt 350000 -or $speed -gt 600000) { & "$dir\nwl.exe" status; throw "the limit didn't hold" }
           Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
           Start-Sleep -Seconds 5
           if (Get-Service NattoWokLimiter -ErrorAction SilentlyContinue) { throw "service left behind after uninstall" }

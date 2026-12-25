@@ -454,10 +454,13 @@ fn receive_loop(handle: &Handle, shared: &Shared) {
 /// How long to believe which limits a connection falls under: ports are
 /// used again by other programs.
 const FLOW_AGE: Duration = Duration::from_secs(5);
-/// The socket tables are read at most this often, for connections not in
-/// them ...
+/// The socket tables are read again for the first packet of a connection (a
+/// fast one could move megabytes before the next look) ...
+const NEW_READS_PER_SECOND: u32 = 200;
+/// ... but past that many a second, and while its owner isn't found, only
+/// this often ...
 const TABLE_AGE_NEW: Duration = Duration::from_millis(20);
-/// ... and for ones that are being checked again.
+/// ... and for connections that are being checked again, this often.
 const TABLE_AGE_OLD: Duration = Duration::from_secs(1);
 const MAX_FLOWS: usize = 65_536;
 
@@ -468,8 +471,11 @@ type Flow = (Protocol, SocketAddr, SocketAddr, bool);
 #[derive(Default)]
 struct Flows {
     limits: Option<Arc<Limits>>,
-    known: HashMap<Flow, (Instant, Arc<[Class]>)>,
+    /// Since when, whether the owner was found, and the limits.
+    known: HashMap<Flow, (Instant, bool, Arc<[Class]>)>,
     sockets: Option<(Instant, Sockets)>,
+    /// Reads for first packets: in the second since, how many.
+    first_reads: Option<(Instant, u32)>,
 }
 
 impl Flows {
@@ -477,12 +483,25 @@ impl Flows {
         let Some(limits) = self.limits.clone() else { return Arc::default() };
         let (out, now) = (address.outbound(), Instant::now());
         let flow = (h.protocol, h.src, h.dst, out);
-        if let Some((at, classes)) = self.known.get(&flow) {
-            if now.duration_since(*at) < FLOW_AGE {
-                return classes.clone();
+        let max_age = match self.known.get(&flow) {
+            Some((at, sure, classes)) => {
+                let life = if *sure { FLOW_AGE } else { TABLE_AGE_NEW };
+                if now.duration_since(*at) < life {
+                    return classes.clone();
+                }
+                if *sure {
+                    TABLE_AGE_OLD
+                } else {
+                    TABLE_AGE_NEW
+                }
             }
-        }
-        let max_age = if self.known.contains_key(&flow) { TABLE_AGE_OLD } else { TABLE_AGE_NEW };
+            None => {
+                if self.first_read(now) {
+                    self.sockets = None;
+                }
+                TABLE_AGE_NEW
+            }
+        };
         // Loopback packets are seen once, on their way out: they are the
         // sender's upload and the receiver's download.
         let mut ends = Vec::new();
@@ -501,13 +520,21 @@ impl Flows {
         classes.sort();
         classes.dedup();
         let classes: Arc<[Class]> = classes.into();
-        if sure {
-            if self.known.len() >= MAX_FLOWS {
-                self.known.clear();
-            }
-            self.known.insert(flow, (now, classes.clone()));
+        if self.known.len() >= MAX_FLOWS {
+            self.known.clear();
         }
+        self.known.insert(flow, (now, sure, classes.clone()));
         classes
+    }
+
+    /// Whether the tables may be read right away for a new connection.
+    fn first_read(&mut self, now: Instant) -> bool {
+        let (since, count) = self.first_reads.get_or_insert((now, 0));
+        if now.duration_since(*since) >= Duration::from_secs(1) {
+            (*since, *count) = (now, 0);
+        }
+        *count += 1;
+        *count <= NEW_READS_PER_SECOND
     }
 
     fn owner(
