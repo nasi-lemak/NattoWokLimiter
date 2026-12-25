@@ -369,6 +369,10 @@ plugged in again; filters no longer repaired after one failed update; programs o
 without a question; a trace that somebody stopped, or wrote made-up traffic into; `allow` rules by
 domain that ignored subdomains on Windows.
 
+The test for a stopped trace then showed one more, fixed in c0f9987: traces were stopped by handle, and
+Windows gives the handle of a trace that somebody else stopped to the next one, so cleaning up after
+the first could stop the second. They are now stopped by name.
+
 Not done: a real desktop; closing one IPv6 connection by hand; holding before the first packet on
 Linux; QUIC and ECH names.
 
@@ -390,6 +394,7 @@ Linux; QUIC and ECH names.
 | Flow and interface | local: 220 tests, clippy for Linux, Windows and wasm, screenshots in light and dark; CI green at f5e2d72 on all four jobs |
 | UX redesign | green at 73a4184 on all four jobs; the review's fixes: local tests, lints for four targets, screenshots |
 | Windows real desktop (TESTING-WINDOWS.md) | not run: needs a real machine |
+| Windows filters, traces, packet driver | run on Windows in CI at c0f9987 (`windows_enforce`, and the `windows::` tests with `NWL_E2E`): blocking, holding, counting, names, limits on loopback and for a real download and upload; not on a desktop |
 
 ## Next
 

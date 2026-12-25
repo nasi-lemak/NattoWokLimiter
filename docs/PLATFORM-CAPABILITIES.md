@@ -46,9 +46,9 @@ what an ISP meters); `tcp_info` and Windows count payload.
 | Block by remote address / port / protocol | ✔ implemented (rendering tested; table loads in the kernel harness) | ✔ verified (network and port range out, local port in; Windows CI) | ✘ |
 | Block by user (`uid`) | ✔ implemented (`meta skuid`) | ✘ | ✘ |
 | `allow` before a later `block` (first match wins) | ✔ implemented (rule order kept in the table) | ✔ verified (filter weights follow the rule order; Windows CI). The filters are also compared with the rule engine for generated rules and connections. An allow doesn't open what Windows Firewall itself blocks | ✘ |
-| Download limit per app | ✔ verified (policing, 1 MB/s within ±15 % in the kernel harness) | ✔ verified with the packet driver (Windows CI: a real HTTPS download with a 500 KB/s limit ran at 481–484 KB/s, two downloads of one app together at 479 KB/s; other apps not slowed). ✘ without it (reported) | ✘ |
-| Upload limit per app | ✔ verified (queued with tc HTB; TCP and UDP 1 MB/s within ±15 %, no send errors, in the kernel harness; policing on interfaces with their own queueing) | ◐ With the packet driver: kept, but TCP doesn't use all of it (Windows CI: 231–241 KB/s of 300 KB/s; datagrams 291–296 KB/s). Without the driver a QoS throttle: installation verified in CI, rate not measured; per program, so a rule matching N programs allows N × the rate (A-35) | ✘ |
-| Global limit (no app) | ✔ implemented | ✔ verified with the packet driver (Windows CI: 1990–2019 KB/s of 2000 KB/s). ✘ without the driver (reported) | ✘ |
+| Download limit per app | ✔ verified (policing, 1 MB/s within ±15 % in the kernel harness) | ✔ verified with the packet driver (Windows CI: a real HTTPS download with a 500 KB/s limit ran at 481–484 KB/s; on loopback, two downloads of one app together at 5.04–5.06 MB/s of 5 MB/s; other apps not held to it). ✘ without it (reported) | ✘ |
+| Upload limit per app | ✔ verified (queued with tc HTB; TCP and UDP 1 MB/s within ±15 %, no send errors, in the kernel harness; policing on interfaces with their own queueing) | ✔ verified with the packet driver (Windows CI: a real HTTPS upload with a 300 KB/s limit ran at 288 KB/s; on loopback 3.01–3.03 MB/s of 3 MB/s, datagrams 2.91–2.96 MB/s). Without the driver a QoS throttle: installation verified in CI, rate not measured; per program, so a rule matching N programs allows N × the rate (A-35) | ✘ |
+| Global limit (no app) | ✔ implemented | ✔ verified with the packet driver (Windows CI: on loopback 20.1–20.2 MB/s of 20 MB/s). ✘ without the driver (reported) | ✘ |
 | Quota (block when used up) | ✔ implemented (engine tested; enforcement = block) | ✔ implemented (enforcement = block both directions) | ✘ |
 | Quota (slow down when used up) | ✔ verified: becomes a limit rule; end to end with the daemon in a private network namespace, a 500 kB/s `then` measured 567 kB/s, full speed again once removed. Only sockets opened after the app was placed slow down (see the limit row below) | ✔ implemented with the packet driver (becomes a limit). ◐ Without it a QoS throttle: uploads only, per program (A-35); a download `then` is reported as not enforced | ✘ |
 | Domain rule | ◐ addresses from DNS answers, TLS handshakes and lookups (see limits) | ◐ addresses from the DNS client's events and lookups (see limits) | ✘ |
@@ -95,7 +95,8 @@ nwld's own folder, and only administrators can write there, limits work in both 
 * A queue holds up to 0.2 s of traffic (at least 24 KB), then drops, which makes TCP senders slow
   down. Downloads are held back after they crossed the link, as on Linux.
 * Traffic inside the computer (`--include-loopback`) moves in packets of up to 64 KB, too few a
-  second under a limit below about 1 MB/s: TCP then stays well under the limit.
+  second under a slow limit: at 300 KB/s, TCP reached only about 210 KB/s (Windows CI). At 3 MB/s it
+  used all of it. Traffic on the network isn't affected.
 * Not limited: IP fragments after the first, and protocols other than TCP and UDP.
 * Some antivirus programs flag WinDivert, because malware has used it too, and some games' anti-cheat
   refuses to run beside it. That is why the installer offers it unticked.
