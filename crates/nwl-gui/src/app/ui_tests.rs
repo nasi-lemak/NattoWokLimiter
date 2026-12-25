@@ -285,6 +285,49 @@ fn getting_started_can_turn_on_asking_and_goes_away() {
     assert!(!w.shows("Getting started"));
 }
 
+#[test]
+fn a_new_app_can_be_answered_later() {
+    let mut d = sample();
+    let prompts = json!([{"app": "/usr/bin/curl", "name": "curl", "since": 5000},
+                         {"app": "/usr/bin/firefox", "name": "firefox", "since": 6000}]);
+    d.overview.as_mut().unwrap().prompts = serde_json::from_value(prompts).unwrap();
+    let mut w = window([1180.0, 820.0], d);
+    assert!(w.shows("A new app wants to go online") && w.shows("1 more waiting"));
+    w.click("Later");
+    assert!(!w.shows("A new app wants to go online"));
+    assert!(w.shows("2 new apps are on hold until you answer."));
+    // One that comes later is asked about.
+    let new = serde_json::from_value(json!({"app": "/usr/bin/wget", "name": "wget", "since": 7000}));
+    lock(&w.state().data).overview.as_mut().unwrap().prompts.push(new.unwrap());
+    w.harness.run_steps(3);
+    assert!(w.shows("A new app wants to go online"));
+    w.click("Answer");
+    assert!(w.shows("2 more waiting"));
+    assert!(!w.shows("on hold until you answer."));
+}
+
+/// While the answer is on its way, frames keep being drawn (a spinner turns)
+/// and must not ask again: every request starts the fetching over.
+#[test]
+fn views_are_asked_for_once() {
+    let mut w = window([1180.0, 820.0], sample());
+    w.click("History");
+    w.harness.run_steps(20);
+    let asked: Vec<_> = w.asked.try_iter().filter(|r| matches!(r, Request::History(Some(_)))).collect();
+    assert_eq!(asked.len(), 1);
+    w.click("7 days");
+    w.harness.run_steps(20);
+    let asked: Vec<_> = w.asked.try_iter().filter(|r| matches!(r, Request::History(_))).collect();
+    assert!(matches!(asked[..], [Request::History(Some((Range::Week, None)))]));
+    w.click("Applications");
+    w.click("firefox");
+    w.harness.run_steps(20);
+    let asked: Vec<_> = w.asked.try_iter().collect();
+    let remotes = asked.iter().filter(|r| matches!(r, Request::Remotes(Some(_)))).count();
+    let closed = asked.iter().filter(|r| matches!(r, Request::History(None))).count();
+    assert_eq!((remotes, closed), (1, 1));
+}
+
 /// Nothing is laid out past the window's edge, or squeezed to a sliver.
 #[test]
 fn everything_fits_the_window() {

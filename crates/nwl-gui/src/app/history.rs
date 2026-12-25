@@ -169,9 +169,10 @@ impl NwlApp {
 
     /// Keeps the poller fetching exactly the history view on screen, and
     /// nothing while the History tab is closed.
-    pub(super) fn sync_history_query(&self) {
+    pub(super) fn sync_history_query(&mut self) {
         let wanted = (self.tab == Tab::History).then(|| (self.history_range, self.history_app.clone()));
-        if lock(&self.data).history_query != wanted {
+        if self.asked_history != wanted {
+            self.asked_history = wanted.clone();
             let _ = self.poller.send(Request::History(wanted));
         }
     }

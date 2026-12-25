@@ -184,9 +184,9 @@ impl NwlApp {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.hyperlink_to("Source code", nwl_core::SOURCE);
+                web_link(ui, "Source code", nwl_core::SOURCE);
                 ui.label("·");
-                ui.hyperlink_to("License text", "https://www.gnu.org/licenses/gpl-3.0.html");
+                web_link(ui, "License text", "https://www.gnu.org/licenses/gpl-3.0.html");
             });
         });
     }
@@ -198,14 +198,16 @@ impl NwlApp {
             let d = lock(&self.data);
             // Only an administrator can answer.
             let prompts = d.overview.as_ref().map(|o| o.prompts.as_slice()).filter(|_| d.is_admin());
-            let Some(p) = prompts.and_then(|p| p.first()).cloned() else { return };
+            let mut due = prompts.unwrap_or_default().iter().filter(|p| p.since > self.ask_later);
+            let Some(p) = due.next().cloned() else { return };
+            let more = due.count();
             let conns: Vec<ConnView> = d
                 .connections
                 .iter()
                 .filter(|c| c.app.as_ref() == Some(&p.app) && c.conn.key.remote.is_some())
                 .cloned()
                 .collect();
-            (p, prompts.map_or(0, |p| p.len() - 1), conns)
+            (p, more, conns)
         };
         // A dialog in front comes first.
         if ctx.memory(|m| m.top_modal_layer().is_some()) {
@@ -216,6 +218,7 @@ impl NwlApp {
         let palette = crate::theme::current();
         let mut answer = None;
         let mut details = false;
+        let mut later = false;
         let width = (ctx.content_rect().width() - 60.0).min(400.0);
         egui::Window::new("A new app wants to go online")
             .id(egui::Id::new("prompt"))
@@ -288,7 +291,11 @@ impl NwlApp {
                     .on_hover_text("Allow or block it for a while, then ask again");
                 });
                 ui.horizontal_wrapped(|ui| {
-                    details = ui.link("See what it's doing").clicked();
+                    details = link(ui, "See what it's doing").clicked();
+                    ui.weak("·");
+                    later = link(ui, "Later")
+                        .on_hover_text("Keep new apps on hold and answer when you like")
+                        .clicked();
                     if more > 0 {
                         ui.weak(format!("· {more} more waiting after this one"));
                     }
@@ -296,6 +303,11 @@ impl NwlApp {
             });
         if details {
             self.show_app(p.app.clone());
+        }
+        if later {
+            let d = lock(&self.data);
+            let prompts = d.overview.iter().flat_map(|o| &o.prompts);
+            self.ask_later = prompts.map(|p| p.since).max().unwrap_or(p.since);
         }
         if let Some(answer) = answer {
             let target = crate::actions::Target {

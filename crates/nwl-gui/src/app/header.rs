@@ -44,6 +44,7 @@ fn rules_with_gaps(e: &nwl_core::api::EnforcementStatus) -> String {
 enum NoticeAction {
     Resume,
     ShowRule(u64),
+    Answer,
 }
 
 /// Something the user should know, shown above the tabs.
@@ -248,6 +249,20 @@ impl NwlApp {
     /// Problems and states that change what the rest of the window means.
     pub(super) fn notices(&mut self, ui: &mut Ui) {
         let mut list = notices(&lock(&self.data));
+        let later = {
+            let d = lock(&self.data);
+            let prompts = d.overview.iter().filter(|_| d.is_admin()).flat_map(|o| &o.prompts);
+            prompts.filter(|p| p.since <= self.ask_later).count()
+        };
+        if later > 0 {
+            let (apps, are) = if later == 1 { ("app", "is") } else { ("apps", "are") };
+            list.push(Notice {
+                color: col_accent(),
+                text: format!("{later} new {apps} {are} on hold until you answer."),
+                button: Some(("Answer", NoticeAction::Answer)),
+                hide: false,
+            });
+        }
         list.retain(|n| !self.hidden_notices.contains(&n.text));
         for n in list {
             let mut clicked = false;
@@ -280,6 +295,7 @@ impl NwlApp {
             match n.button {
                 Some((_, NoticeAction::Resume)) if clicked => self.set_paused(false),
                 Some((_, NoticeAction::ShowRule(id))) if clicked => self.show_rule(id),
+                Some((_, NoticeAction::Answer)) if clicked => self.ask_later = 0,
                 _ => {}
             }
         }
@@ -315,16 +331,16 @@ impl NwlApp {
         let mut open_in_browser = false;
         let d = lock(&self.data);
         end_first(ui, |ui| {
-            if ui.link("About").clicked() {
+            if link(ui, "About").clicked() {
                 self.show_about = true;
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if ui.link("Open in browser").on_hover_text("The same dashboard in your web browser").clicked() {
+            if link(ui, "Open in browser").on_hover_text("The same dashboard in your web browser").clicked() {
                 open_in_browser = true;
             }
             // DB-IP's free databases ask for a credit where their data shows.
             if d.status.as_ref().is_some_and(|s| s.geoip.iter().any(|f| f.contains("dbip"))) {
-                ui.hyperlink_to(RichText::new("IP geolocation by DB-IP").small(), "https://db-ip.com");
+                web_link(ui, RichText::new("IP geolocation by DB-IP").small(), "https://db-ip.com");
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let text = match &d.status {

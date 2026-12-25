@@ -85,6 +85,14 @@ pub struct NwlApp {
     welcomed: bool,
     /// Notices hidden until the app restarts.
     hidden_notices: std::collections::HashSet<String>,
+    /// What the poller was last asked to fetch. Compared with what is on
+    /// screen, not with what has arrived: that would ask again every frame
+    /// until the answer is there.
+    asked_history: Option<(Range, Option<AppId>)>,
+    asked_remotes: Option<AppId>,
+    /// "Later" on the new-app card: apps first seen up to then (unix ms)
+    /// are only counted in a notice.
+    ask_later: i64,
     event_filter: EventFilter,
     event_search: String,
     /// The newest event when the Events tab was last open; later ones count
@@ -176,6 +184,9 @@ impl NwlApp {
             show_graph: crate::prefs::load("graph").is_none_or(|v| v != "off"),
             welcomed: crate::prefs::load("welcomed").is_some(),
             hidden_notices: Default::default(),
+            ask_later: 0,
+            asked_history: None,
+            asked_remotes: None,
             event_filter: EventFilter::All,
             event_search: String::new(),
             seen_event: None,

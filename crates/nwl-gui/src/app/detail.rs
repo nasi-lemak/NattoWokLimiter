@@ -92,7 +92,7 @@ impl NwlApp {
                     action_badge(ui, r);
                     let title = if r.name.is_empty() { r.action_summary() } else { r.name.clone() };
                     let text = if r.enabled { RichText::new(&title) } else { RichText::new(&title).weak() };
-                    if ui.link(text).on_hover_text("Show it in the Rules tab").clicked() {
+                    if link(ui, text).on_hover_text("Show it in the Rules tab").clicked() {
                         open_rule = Some(r.id);
                     }
                     let state = if r.enabled { r.action_summary() } else { "off".into() };

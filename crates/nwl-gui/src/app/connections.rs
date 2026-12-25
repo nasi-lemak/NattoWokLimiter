@@ -120,7 +120,7 @@ fn policy(ui: &mut Ui, c: &ConnView) -> Option<ConnAction> {
     let color = ink(color);
     match rule {
         Some(id) => {
-            let link = ui.link(RichText::new(format!("{text} #{id}")).color(color));
+            let link = link(ui, RichText::new(format!("{text} #{id}")).color(color));
             link.on_hover_text("Show the rule").clicked().then_some(ConnAction::ShowRule(id))
         }
         None => {

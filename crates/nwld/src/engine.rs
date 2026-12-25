@@ -695,8 +695,34 @@ impl Engine {
         self.store.save(SETTINGS, &self.settings)
     }
 
+    /// New apps to ask about. One that the user's rules block already isn't
+    /// asked about, but stays held: once no rule blocks it, it is.
     pub fn prompts(&self) -> Vec<Prompt> {
-        self.pending.clone()
+        let undecided = |p: &&Prompt| !self.blocked_by_rule(&p.app, self.app_samples.get(&p.app));
+        self.pending.iter().filter(undecided).cloned().collect()
+    }
+
+    /// Whether the user's rules about the whole app block it both ways now:
+    /// in each direction the first allow or block rule for it wins.
+    fn blocked_by_rule(&self, app: &AppId, process: Option<&ProcessInfo>) -> bool {
+        let about_it: Vec<&Rule> = self
+            .effective
+            .enabled()
+            .filter(|r| r.id < nwl_core::rules::RESERVED_RULE_IDS && app_only(r))
+            .filter(|r| match (&r.matcher.app, process) {
+                (Some(p), Some(process)) => p.matches_process(process),
+                (Some(p), None) => p.matches_app(app),
+                (None, _) => false,
+            })
+            .collect();
+        let blocks = |dir: Direction| {
+            about_it.iter().find_map(|r| match r.action {
+                Action::Allow => Some(false),
+                Action::Block { direction } if direction == dir || direction == Direction::Both => Some(true),
+                _ => None,
+            })
+        };
+        blocks(Direction::In) == Some(true) && blocks(Direction::Out) == Some(true)
     }
 
     /// The user's answer about a new app.
@@ -1017,7 +1043,9 @@ impl Engine {
                     Arc::make_mut(&mut self.known_apps).remove(&app);
                     let since = chrono::Utc::now().timestamp_millis();
                     self.pending.push(Prompt { app: app.clone(), name: name.clone(), since });
-                    self.push_event(EventKind::AskNewApp { app: app.clone(), name });
+                    if !self.blocked_by_rule(&app, Some(process)) {
+                        self.push_event(EventKind::AskNewApp { app: app.clone(), name });
+                    }
                     asked = true;
                 } else {
                     new_apps.push((app.clone(), name));
@@ -1641,34 +1669,20 @@ impl Engine {
                 // Decided like enforcement decides: an exhausted quota blocks,
                 // otherwise in each direction the first allow or block rule
                 // for it wins. Blocked means blocked both ways.
-                let in_force: Vec<&Rule> = self
-                    .effective
-                    .enabled()
-                    .filter(|r| app_only(r) && scoped.iter().any(|s| s.id == r.id))
-                    .collect();
-                let blocks_first = |dir: Direction| {
-                    in_force
-                        .iter()
-                        .find_map(|r| match r.action {
-                            Action::Allow => Some(false),
-                            Action::Block { direction }
-                                if direction == dir || direction == Direction::Both =>
-                            {
-                                Some(true)
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or(false)
-                };
-                let blocked = in_force.iter().any(|r| self.exhausted.contains(&r.id))
-                    || (blocks_first(Direction::In) && blocks_first(Direction::Out));
+                let by_rule = self.blocked_by_rule(&s.app, sample);
+                let blocked = by_rule
+                    || self
+                        .effective
+                        .enabled()
+                        .filter(|r| app_only(r) && scoped.iter().any(|s| s.id == r.id))
+                        .any(|r| self.exhausted.contains(&r.id));
                 let info = self.app_info.get(&s.app).and_then(Option::as_ref);
-                let waiting = self.pending.iter().any(|p| p.app == s.app);
+                let held = self.pending.iter().any(|p| p.app == s.app);
                 AppView {
                     app: s.app.clone(),
                     name: info.map_or_else(|| s.name.clone(), |i| i.name.clone()),
                     icon: info.is_some_and(|i| i.icon.is_some()),
-                    waiting,
+                    waiting: held && !by_rule,
                     sha256: self.identities.get(&s.app).map(|f| f.sha256.clone()),
                     program_since: self.identities.get(&s.app).map(|f| f.since),
                     pids: s.pids.iter().copied().collect(),
@@ -1681,7 +1695,7 @@ impl Engine {
                     rules: scoped.iter().map(|r| r.id).collect(),
                     block_rule,
                     limit_rule,
-                    blocked: blocked || waiting,
+                    blocked: blocked || held,
                 }
             })
             .collect();
@@ -1878,7 +1892,7 @@ impl Engine {
             status: self.status.clone(),
             last_event: self.next_event_id - 1,
             network: self.network_view(),
-            prompts: self.pending.clone(),
+            prompts: self.prompts(),
         }
     }
 }
@@ -2791,6 +2805,46 @@ mod tests {
         e.ingest(snap(0, 0, 0), at(12));
         e.set_settings(DaemonSettings { ask_new_apps: false, ..DaemonSettings::default() }).unwrap();
         assert!(e.prompts().is_empty() && e.policy().rules.enabled().count() == 0);
+    }
+
+    /// An app the user's own rule blocks isn't asked about, but is never let
+    /// go because of it either.
+    #[test]
+    fn apps_a_rule_blocks_are_not_asked_about() {
+        let mut e = Engine::new(temp_store("ask-blocked"), 10).unwrap();
+        e.ingest(Snapshot::default(), at(12));
+        e.set_settings(DaemonSettings { ask_new_apps: true, ..DaemonSettings::default() }).unwrap();
+        e.ingest(snap(0, 0, 0), at(12));
+        assert_eq!(e.prompts().len(), 1);
+
+        // Rules that don't block all of it leave the question open.
+        for json in [
+            r#"{"name":"","match":{"app":"steam"},"action":{"type":"block","direction":"out"}}"#,
+            r#"{"name":"","match":{"app":"steam","remote_ports":[443]},"action":{"type":"block"}}"#,
+            r#"{"name":"","match":{"app":"steam"},"enabled":false,"action":{"type":"block"}}"#,
+            r#"{"name":"","match":{"app":"steam"},"action":{"type":"allow"}}"#,
+        ] {
+            let id = e.add_rule(rule(json)).unwrap();
+            assert!(e.prompts().len() == 1 && e.apps()[0].waiting && e.apps()[0].blocked, "{json}");
+            e.remove_rule(id).unwrap();
+        }
+
+        let id =
+            e.add_rule(rule(r#"{"name":"","match":{"app":"steam"},"action":{"type":"block"}}"#)).unwrap();
+        assert!(e.prompts().is_empty() && e.overview().prompts.is_empty(), "answered by the rule");
+        assert!(!e.apps()[0].waiting && e.apps()[0].blocked);
+        e.remove_rule(id).unwrap();
+        assert_eq!(e.prompts().len(), 1, "asked again without the rule");
+        assert!(e.apps()[0].blocked, "and held all along");
+
+        // Blocked before it was first seen: no question, no notification.
+        let mut e = Engine::new(temp_store("ask-blocked-before"), 10).unwrap();
+        e.ingest(Snapshot::default(), at(12));
+        e.set_settings(DaemonSettings { ask_new_apps: true, ..DaemonSettings::default() }).unwrap();
+        e.add_rule(rule(r#"{"name":"","match":{"app":"steam"},"action":{"type":"block"}}"#)).unwrap();
+        e.ingest(snap(0, 0, 0), at(12));
+        assert!(e.prompts().is_empty() && e.apps()[0].blocked);
+        assert!(!e.events_since(0).iter().any(|ev| matches!(ev.kind, EventKind::AskNewApp { .. })));
     }
 
     /// A change is previewed against the connections open now, and nothing

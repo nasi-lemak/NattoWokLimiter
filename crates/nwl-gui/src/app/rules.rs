@@ -392,7 +392,7 @@ impl NwlApp {
             if let Some(asking) = asking.filter(|_| admin) {
                 let state = if asking { "New apps wait for your answer." } else { "New apps are allowed." };
                 ui.weak(state);
-                if ui.link("Change").on_hover_text("Settings: ask before new apps use the network").clicked()
+                if link(ui, "Change").on_hover_text("Settings: ask before new apps use the network").clicked()
                 {
                     self.show_settings = true;
                 }
@@ -930,7 +930,12 @@ fn rule_notes(
     if let Some(q) = quotas.iter().find(|q| q.rule == r.id) {
         ui.horizontal_wrapped(|ui| {
             let color = quota_color(q);
-            quota_bar(ui, 200.0, q.used as f32 / q.limit.max(1) as f32, color);
+            quota_bar(
+                ui,
+                (ui.available_width() - 190.0).clamp(60.0, 200.0),
+                q.used as f32 / q.limit.max(1) as f32,
+                color,
+            );
             ui.label(RichText::new(quota_text(q)).small().color(ink(color)));
             if let Some(f) = quota_forecast(q) {
                 ui.weak(RichText::new(format!("· {f}")).small());

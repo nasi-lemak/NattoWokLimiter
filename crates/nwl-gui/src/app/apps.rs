@@ -213,8 +213,8 @@ impl NwlApp {
             let d = lock(&self.data);
             self.expanded.as_ref().map(|id| (id.clone(), d.apps().iter().find(|a| a.app == *id).cloned()))
         };
-        let tracked = lock(&self.data).remotes_app.clone();
-        if tracked != self.expanded {
+        if self.asked_remotes != self.expanded {
+            self.asked_remotes = self.expanded.clone();
             let _ = self.poller.send(Request::Remotes(self.expanded.clone()));
         }
         let Some((id, view)) = open else { return self.app_list(ui, false) };

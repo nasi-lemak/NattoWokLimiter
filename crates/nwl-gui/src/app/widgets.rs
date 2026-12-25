@@ -311,6 +311,20 @@ pub(super) fn skip_dragged(ctx: &egui::Context) {
     }
 }
 
+/// A text that does something when clicked. egui's own link is announced as
+/// plain text (its selectable text overrides the role).
+pub(super) fn link(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    let link = ui.link(text);
+    ui.ctx().accesskit_node_builder(link.id, |node| node.set_role(egui::accesskit::Role::Link));
+    link
+}
+
+/// Opens a web page.
+pub(super) fn web_link(ui: &mut Ui, text: impl Into<egui::WidgetText>, url: &str) {
+    let link = ui.hyperlink_to(text, url);
+    ui.ctx().accesskit_node_builder(link.id, |node| node.set_role(egui::accesskit::Role::Link));
+}
+
 /// Names a text box for screen readers, for where no label stands beside it.
 pub(super) fn text_name(edit: &egui::Response, name: &str) {
     edit.ctx.accesskit_node_builder(edit.id, |node| node.set_label(name));

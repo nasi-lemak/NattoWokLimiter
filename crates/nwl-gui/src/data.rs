@@ -207,17 +207,24 @@ async fn handle(client: &Client, data: &Shared, request: Request, timers: &mut T
         Request::Usage(days) => {
             lock(data).usage_days = days;
             timers.usage_due = Instant::now();
+            fetch_view(client, data, timers).await;
         }
         Request::Remotes(app) => {
-            let mut d = lock(data);
-            d.remotes.clear();
-            d.remotes_app = app;
+            {
+                let mut d = lock(data);
+                d.remotes.clear();
+                d.remotes_app = app;
+            }
+            fetch_view(client, data, timers).await;
         }
         Request::History(query) => {
-            let mut d = lock(data);
-            d.history = None;
-            d.history_query = query;
+            {
+                let mut d = lock(data);
+                d.history = None;
+                d.history_query = query;
+            }
             timers.history_due = Instant::now();
+            fetch_view(client, data, timers).await;
         }
         Request::Call(call) => run_call(client, data, call).await,
         Request::Simulate(req) => {
@@ -268,7 +275,10 @@ pub fn spawn_poller(
                 pollster::block_on(poll(&client, &data, &mut timers));
                 repaint();
                 match rx.recv_timeout(Duration::from_secs(1)) {
-                    Ok(request) => pollster::block_on(handle(&client, &data, request, &mut timers)),
+                    Ok(request) => {
+                        pollster::block_on(handle(&client, &data, request, &mut timers));
+                        repaint();
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
@@ -292,6 +302,7 @@ pub fn spawn_poller(client: Client, data: Shared, repaint: impl Fn() + 'static) 
                 match rx.try_recv() {
                     Ok(request) => {
                         handle(&client, &data, request, &mut timers).await;
+                        repaint();
                         break;
                     }
                     Err(mpsc::TryRecvError::Empty) => crate::client::sleep(50).await,
@@ -301,6 +312,44 @@ pub fn spawn_poller(client: Client, data: Shared, repaint: impl Fn() + 'static) 
         }
     });
     tx
+}
+
+/// Fetches what only the open view shows: an app's hosts, history, usage.
+async fn fetch_view(client: &Client, data: &Shared, timers: &mut Timers) {
+    let remotes_app = lock(data).remotes_app.clone();
+    if let Some(app) = &remotes_app {
+        let path = format!("/api/remotes?limit=20&app={}", crate::client::encode(&app.0));
+        let remotes: Option<Vec<RemoteView>> = client.get(&path).await.ok();
+        let mut d = lock(data);
+        // Ignore a response for an app that is no longer selected.
+        if let Some(r) = remotes.filter(|_| d.remotes_app == remotes_app) {
+            d.remotes = r;
+        }
+    }
+    // These change slowly (minute buckets): refresh every 10 s.
+    let history_query = lock(data).history_query.clone();
+    if let Some((range, app)) = history_query.as_ref().filter(|_| Instant::now() >= timers.history_due) {
+        let range =
+            serde_json::to_value(range).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+        let mut path = format!("/api/history?range={range}");
+        if let Some(a) = app {
+            path += &format!("&app={}", crate::client::encode(&a.0));
+        }
+        if let Ok(h) = client.get::<HistoryView>(&path).await {
+            timers.history_due = Instant::now() + Duration::from_secs(10);
+            let mut d = lock(data);
+            if d.history_query == history_query {
+                d.history = Some(h);
+            }
+        }
+    }
+    if Instant::now() >= timers.usage_due {
+        let days = lock(data).usage_days.max(7);
+        if let Ok(u) = client.get::<Vec<UsageDay>>(&format!("/api/usage?days={days}")).await {
+            timers.usage_due = Instant::now() + Duration::from_secs(10);
+            lock(data).usage = u;
+        }
+    }
 }
 
 async fn poll(client: &Client, data: &Shared, timers: &mut Timers) {
@@ -330,42 +379,12 @@ async fn poll(client: &Client, data: &Shared, timers: &mut Timers) {
     let rules: Option<Vec<Rule>> = client.get("/api/rules").await.ok();
     let connections: Option<Vec<ConnView>> = client.get("/api/connections").await.ok();
     let last_event = lock(data).last_event;
-    let events: Vec<Event> = if overview.last_event > last_event {
-        client.get(&format!("/api/events?after={last_event}")).await.unwrap_or_default()
-    } else {
-        vec![]
-    };
-    let remotes_app = lock(data).remotes_app.clone();
-    let remotes: Option<Vec<RemoteView>> = match &remotes_app {
-        Some(app) => {
-            client.get(&format!("/api/remotes?limit=20&app={}", crate::client::encode(&app.0))).await.ok()
-        }
-        None => None,
-    };
-    // History changes slowly (minute buckets): refresh every 10 s.
-    let history_query = lock(data).history_query.clone();
-    let history: Option<HistoryView> = match &history_query {
-        Some((range, app)) if Instant::now() >= timers.history_due => {
-            timers.history_due = Instant::now() + Duration::from_secs(10);
-            let range = serde_json::to_value(range)
-                .ok()
-                .and_then(|v| v.as_str().map(String::from))
-                .unwrap_or_default();
-            let mut path = format!("/api/history?range={range}");
-            if let Some(a) = app {
-                path += &format!("&app={}", crate::client::encode(&a.0));
-            }
-            client.get(&path).await.ok()
-        }
-        _ => None,
-    };
-    let usage_days = lock(data).usage_days.max(7);
-    let usage: Option<Vec<UsageDay>> = if Instant::now() >= timers.usage_due {
-        timers.usage_due = Instant::now() + Duration::from_secs(10);
-        client.get(&format!("/api/usage?days={usage_days}")).await.ok()
+    let events: Option<Vec<Event>> = if overview.last_event > last_event {
+        client.get(&format!("/api/events?after={last_event}")).await.ok()
     } else {
         None
     };
+    fetch_view(client, data, timers).await;
 
     let (notifications, missing) = {
         let mut d = lock(data);
@@ -394,7 +413,11 @@ async fn poll(client: &Client, data: &Shared, timers: &mut Timers) {
         d.app_history.retain(|k, _| live.contains(k));
         let notify_after = *d.notify_after.get_or_insert(overview.last_event);
         let mut notifications = Vec::new();
-        for e in events {
+        // Up to date even if there were none (ids don't start from zero).
+        if events.is_some() {
+            d.last_event = d.last_event.max(overview.last_event);
+        }
+        for e in events.unwrap_or_default() {
             if e.id > notify_after && d.notify.wants(&e.kind) {
                 if let Some((title, body)) = crate::notify::text(&e.kind) {
                     notifications.push((title, body, crate::notify::buttons(&e.kind)));
@@ -415,16 +438,6 @@ async fn poll(client: &Client, data: &Shared, timers: &mut Timers) {
         }
         if let Some(c) = connections {
             d.connections = c;
-        }
-        if let Some(u) = usage {
-            d.usage = u;
-        }
-        // Ignore a response for an app that is no longer selected.
-        if let Some(r) = remotes.filter(|_| d.remotes_app == remotes_app) {
-            d.remotes = r;
-        }
-        if let Some(h) = history.filter(|_| d.history_query == history_query) {
-            d.history = Some(h);
         }
         // Apps whose icon to fetch, a few per tick.
         let missing: Vec<AppId> = overview
