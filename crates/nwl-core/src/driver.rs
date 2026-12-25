@@ -44,8 +44,6 @@ pub enum DriverState {
 pub struct OtherDriver {
     /// Its file, as Windows knows it.
     pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
     pub fit: Fit,
 }
 
@@ -54,22 +52,19 @@ pub struct OtherDriver {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fit {
-    /// Both programs use the same one.
+    /// Both programs use the same one. (Its version is only known once it is
+    /// opened: 2.2.2's file says 2.0. See [`DriverError::TooOld`].)
     Shared,
-    /// Older than 2.2.
-    TooOld,
     /// Registered, but its file is gone, so Windows can't start it.
     Missing,
 }
 
 impl Fit {
-    /// `version`: `None` when the file doesn't say. (Its real version is
-    /// checked once it is opened.)
-    pub fn of(running: bool, file_exists: bool, version: Option<(u16, u16)>) -> Self {
-        match version {
-            _ if !running && !file_exists => Fit::Missing,
-            Some(v) if !fits(v) => Fit::TooOld,
-            _ => Fit::Shared,
+    pub fn of(running: bool, file_exists: bool) -> Self {
+        if running || file_exists {
+            Fit::Shared
+        } else {
+            Fit::Missing
         }
     }
 }
@@ -139,11 +134,11 @@ impl DriverError {
             DriverError::Files => {
                 "The driver's files couldn't be written or removed. Security software may have stopped it."
             }
-            DriverError::Signature => "Windows doesn't accept the driver's signature, so it was removed again.",
+            DriverError::Signature => "Windows doesn't accept the driver's signature, so it can't be used.",
             DriverError::Refused => {
-                "Windows or security software refuses to load the driver, so it was removed again."
+                "Windows or security software refuses to load the driver, so it can't be used."
             }
-            DriverError::Start => "The driver didn't start, so it was removed again.",
+            DriverError::Start => "The driver didn't start, so it can't be used.",
             DriverError::TooOld => {
                 "Another program has loaded an older WinDivert, which can't be shared. Close that program, restart \
                  the computer and try again."
@@ -175,15 +170,10 @@ mod tests {
 
     #[test]
     fn another_programs_driver() {
-        assert_eq!(Fit::of(true, true, Some((2, 2))), Fit::Shared);
-        assert_eq!(
-            Fit::of(true, false, None),
-            Fit::Shared,
-            "loaded, then deleted: still there until a restart"
-        );
-        assert_eq!(Fit::of(true, true, Some((2, 1))), Fit::TooOld);
-        assert_eq!(Fit::of(true, true, Some((3, 0))), Fit::TooOld);
-        assert_eq!(Fit::of(false, false, None), Fit::Missing);
-        assert_eq!(Fit::of(false, true, Some((2, 2))), Fit::Shared, "Windows starts it when asked");
+        assert_eq!(Fit::of(true, true), Fit::Shared);
+        assert_eq!(Fit::of(true, false), Fit::Shared, "loaded, then deleted: still there until a restart");
+        assert_eq!(Fit::of(false, true), Fit::Shared, "Windows starts it when asked");
+        assert_eq!(Fit::of(false, false), Fit::Missing);
+        assert!(fits((2, 2)) && fits((2, 3)) && !fits((2, 1)) && !fits((3, 0)));
     }
 }

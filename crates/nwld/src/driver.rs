@@ -147,12 +147,7 @@ mod setup {
     pub fn install(archive: Option<&Path>) -> Result<()> {
         let folder = folder()?;
         if let Some(other) = driver::other(Some(&folder)) {
-            println!(
-                "another program has WinDivert {} too: {} ({:?})",
-                other.version.as_deref().unwrap_or("(unknown version)"),
-                other.path,
-                other.fit
-            );
+            println!("another program has WinDivert too: {} ({:?})", other.path, other.fit);
         }
         let had = driver::installed(&folder);
         let zip = match archive {

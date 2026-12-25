@@ -184,7 +184,9 @@ impl Api {
         });
         if !fits(version.into()) {
             let [major, minor] = version;
-            let e = std::io::Error::other(format!("another program loaded WinDivert {major}.{minor}"));
+            let e = std::io::Error::other(format!(
+                "another program loaded WinDivert {major}.{minor}, which is too old"
+            ));
             return Err((DriverError::TooOld, e));
         }
         Ok(handle)
@@ -357,7 +359,9 @@ impl Divert {
             let what = match why {
                 DriverError::Signature => "starting the packet driver (Windows doesn't accept its signature)",
                 DriverError::Refused => "starting the packet driver (Windows or security software blocks it)",
-                DriverError::TooOld => "sharing the packet driver (it is too old)",
+                DriverError::TooOld => {
+                    "sharing the packet driver (close the program that loaded it and restart the computer)"
+                }
                 _ => "starting the packet driver",
             };
             Error::io(what, e)

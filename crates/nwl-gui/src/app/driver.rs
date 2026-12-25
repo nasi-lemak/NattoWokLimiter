@@ -164,24 +164,18 @@ impl NwlApp {
 /// What another program's WinDivert means here.
 fn other_program(ui: &mut Ui, d: &PacketDriver) {
     let Some(other) = &d.other else { return };
-    let version = other.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
     let text = match other.fit {
-        Fit::Shared if d.state == DriverState::NotInstalled => format!(
-            "ℹ Another program already brought WinDivert{version} along, which works here too: both share one. \
-             Only the files NattoWok Limiter needs to talk to it are missing."
-        ),
-        Fit::Shared => format!(
-            "ℹ Another program brought WinDivert{version} along too. Windows runs one for both, and removing it \
+        Fit::Shared if d.state == DriverState::NotInstalled => {
+            "ℹ Another program already brought WinDivert along. Windows runs one for both, if that one is \
+             version 2.2 or later. NattoWok Limiter still needs its own files to use it."
+        }
+        Fit::Shared => {
+            "ℹ Another program brought WinDivert along too. Windows runs one for both, and removing it \
              here doesn't take it away from that program."
-        ),
-        Fit::TooOld => format!(
-            "⚠ Another program has loaded WinDivert{version}, which is too old to share. Speed limits that need \
-             the driver work once that program is closed and the computer restarted."
-        ),
+        }
         Fit::Missing => "⚠ Another program left an entry for WinDivert behind, but its file is gone, which keeps \
                          the driver from starting. Restarting the computer, or installing that program again, \
-                         usually helps."
-            .to_string(),
+                         usually helps.",
     };
     ui.add_space(4.0);
     let color = if other.fit == Fit::Shared { col_down() } else { col_accent() };

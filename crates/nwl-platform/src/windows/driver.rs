@@ -12,9 +12,6 @@ use nwl_core::driver::{DriverError, Fit, OtherDriver};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use windows_sys::Win32::Storage::FileSystem::{
-    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
-};
 use windows_sys::Win32::System::Services::*;
 
 const SERVICE: &str = "WinDivert";
@@ -105,28 +102,6 @@ fn is_in(file: &Path, folder: &Path) -> bool {
     file.parent().is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(folder.as_os_str()))
 }
 
-/// The version in a file's version information.
-fn version(file: &Path) -> Option<(u16, u16)> {
-    let path = wide(file);
-    // SAFETY: `path` is NUL-terminated; the buffer is sized as the API says,
-    // and what it points at is copied before it goes.
-    unsafe {
-        let size = GetFileVersionInfoSizeW(path.as_ptr(), null_mut());
-        let mut data = vec![0u8; size as usize];
-        if size == 0 || GetFileVersionInfoW(path.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
-            return None;
-        }
-        let (mut info, mut len) = (null_mut(), 0);
-        if VerQueryValueW(data.as_ptr().cast(), wide("\\").as_ptr(), &mut info, &mut len) == 0
-            || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
-        {
-            return None;
-        }
-        let v = info.cast::<VS_FIXEDFILEINFO>().read_unaligned().dwFileVersionMS;
-        Some(((v >> 16) as u16, v as u16))
-    }
-}
-
 /// WinDivert as another program than the one in `own` brought it along.
 pub fn other(own: Option<&Path>) -> Option<OtherDriver> {
     let service = open(SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS)?;
@@ -134,12 +109,7 @@ pub fn other(own: Option<&Path>) -> Option<OtherDriver> {
     if own.is_some_and(|own| is_in(&file, own)) {
         return None;
     }
-    let version = version(&file);
-    Some(OtherDriver {
-        path: file.display().to_string(),
-        version: version.map(|(major, minor)| format!("{major}.{minor}")),
-        fit: Fit::of(service.running(), file.is_file(), version),
-    })
+    Some(OtherDriver { path: file.display().to_string(), fit: Fit::of(service.running(), file.is_file()) })
 }
 
 /// Before the driver file in `own` goes: marks Windows' entry for it, if

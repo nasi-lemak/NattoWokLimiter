@@ -36,7 +36,9 @@ refuses to run beside it. So it is never installed without being asked for.
 Windows runs one WinDivert for all programs that use it, whichever loaded it first.
 
 * **Another program has already loaded it:** NattoWok Limiter shares it if it is version 2.2 or later 2.x.
-  Settings says so, and says if it is too old to share.
+  Settings says that there is another one. Its version only shows when it is opened (the file's own
+  information is wrong: 2.2.2 says 2.0), so one that is too old is reported when installing ours, or as
+  soon as a limit needs it.
 * **NattoWok Limiter's files are still needed then:** the driver is only half of it. The other half,
   `WinDivert.dll`, is loaded from our own folder and nowhere else, because it runs inside a service with
   full rights.

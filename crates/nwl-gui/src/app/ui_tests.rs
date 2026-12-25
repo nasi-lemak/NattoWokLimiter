@@ -859,13 +859,13 @@ fn the_packet_driver_is_explained_and_installed_from_settings() {
     assert_eq!(*RUNS.lock().unwrap(), [true]);
     assert!(w.asked.try_iter().any(|r| matches!(r, Request::Capabilities)), "the new state is asked for");
     let now = on_windows(json!({"state": "running", "can_install": true,
-        "other": {"path": "C:\\other\\WinDivert64.sys", "version": "2.2", "fit": "shared"}}));
+        "other": {"path": "C:\\other\\WinDivert64.sys", "fit": "shared"}}));
     let holds = nwl_core::api::Capability::new("ask_first_packet", nwl_core::api::Support::Yes, "", "");
     let mut caps = now.capabilities.unwrap().unwrap();
     caps.enforcement.push(holds);
     lock(&w.state().data).capabilities = Some(Ok(caps));
     w.harness.run_steps(3);
-    assert!(w.shows("Installed and in use") && w.shows("Another program brought WinDivert 2.2"));
+    assert!(w.shows("Installed and in use") && w.shows("Another program brought WinDivert along"));
     assert!(!w.shows("very first packets"));
     assert!(w.shows("Remove the packet driver") && !w.shows("Only these need it"));
 }
