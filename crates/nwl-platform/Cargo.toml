@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 nwl-core.workspace = true
+ipnet.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -24,6 +25,11 @@ windows-sys = { workspace = true, features = [
     "Win32_Networking_WinSock",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    # Filters that block (WFP).
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Rpc",
     "Win32_System_Threading",
     "Win32_System_ProcessStatus",
     # Per-process UDP counts (kernel network ETW provider).
@@ -47,4 +53,9 @@ serde_json.workspace = true
 # itself as the throttled client application.
 [[test]]
 name = "linux_enforce"
+harness = false
+
+# Runs against real Windows; needs Administrator. Skipped unless NWL_E2E=1.
+[[test]]
+name = "windows_enforce"
 harness = false

@@ -100,6 +100,11 @@ pub struct Policy<'a> {
     /// backends that install rules by program path cover programs that
     /// are not running right now.
     pub known_apps: &'a BTreeSet<AppId>,
+    /// Hold every program that isn't known until the user answers. Backends
+    /// that can stop a program's first packet do so and report the attempt
+    /// (Windows); others leave it to the engine, which holds a program once
+    /// it is seen.
+    pub hold: Option<winplan::Hold>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -255,8 +260,7 @@ pub fn native_enforcer(opts: EnforcerOptions) -> Result<Box<dyn Enforcer>> {
     }
     #[cfg(windows)]
     {
-        let _ = opts;
-        Ok(Box::new(windows::WindowsEnforcer::new()?))
+        Ok(Box::new(windows::WindowsEnforcer::new(opts)?))
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
@@ -311,8 +315,8 @@ mod tests {
             winplan::monitor_capabilities(false),
             monitor.capabilities(),
         ];
-        let mut enforcers =
-            vec![winplan::enforcer_capabilities(), enforcer.capabilities(), NullEnforcer.capabilities()];
+        let mut enforcers = vec![enforcer.capabilities(), NullEnforcer.capabilities()];
+        enforcers.extend([true, false].map(winplan::enforcer_capabilities));
         #[cfg(target_os = "linux")]
         for on in [true, false] {
             monitors.push(linux::monitor_capabilities(on));

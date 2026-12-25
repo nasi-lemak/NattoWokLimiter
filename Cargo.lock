@@ -2951,6 +2951,7 @@ dependencies = [
 name = "nwl-platform"
 version = "0.1.0"
 dependencies = [
+ "ipnet",
  "libc",
  "nwl-core",
  "png 0.18.1",

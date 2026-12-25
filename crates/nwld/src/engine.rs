@@ -26,6 +26,7 @@ use nwl_core::rules::{
 };
 use nwl_core::spikes::SpikeDetector;
 use nwl_platform::appinfo::{AppCatalog, AppInfo};
+use nwl_platform::winplan::Hold;
 use nwl_platform::{EnforceReport, Policy};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -169,6 +170,7 @@ pub struct PolicySnapshot {
     pub exhausted: Vec<RuleId>,
     pub snapshot: Snapshot,
     pub known_apps: Arc<KnownApps>,
+    pub hold: Option<Hold>,
     pub version: String,
 }
 
@@ -179,6 +181,7 @@ impl PolicySnapshot {
             exhausted_quotas: &self.exhausted,
             snapshot: &self.snapshot,
             known_apps: &self.known_apps,
+            hold: self.hold.clone(),
         }
     }
 }
@@ -1190,6 +1193,7 @@ impl Engine {
             exhausted: p.exhausted_quotas.to_vec(),
             snapshot: self.snapshot.clone(),
             known_apps: Arc::clone(&self.known_apps),
+            hold: p.hold.clone(),
             version: self.policy_version(),
         }
     }
@@ -1404,6 +1408,7 @@ impl Engine {
                 exhausted_quotas: &[],
                 snapshot: &self.snapshot,
                 known_apps: &self.known_apps,
+                hold: None,
             };
         }
         Policy {
@@ -1411,7 +1416,22 @@ impl Engine {
             exhausted_quotas: &self.exhausted,
             snapshot: &self.snapshot,
             known_apps: &self.known_apps,
+            hold: self.hold(),
         }
+    }
+
+    /// Who may connect without being asked about first, when new apps are
+    /// held. Not before the first sample ever (everything is new then), nor
+    /// when an app that was stopped couldn't be asked about.
+    fn hold(&self) -> Option<Hold> {
+        let can_ask = self.settings.ask_new_apps
+            && !self.suppress_new_app_events
+            && self.pending.len() < MAX_WAITING
+            && self.known_apps.len() < MAX_PROGRAMS;
+        can_ask.then(|| Hold {
+            allowed: self.not_asked.keys().cloned().collect(),
+            system_too: self.settings.ask_system_services,
+        })
     }
 
     /// Open connections the current rules block, to be closed. Firewall

@@ -41,6 +41,25 @@ jobs:
           cat kernel-tests.txt
           while read -r t; do sudo NWL_E2E=1 "$t"; done < kernel-tests.txt
 
+  # The Windows backend against real Windows: filters, traces and limits with
+  # real traffic. Apart from the build below, so its answer comes early.
+  windows-kernel:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p nwl-platform --no-run
+      - name: Enforcement
+        run: cargo test -p nwl-platform --test windows_enforce
+        env:
+          NWL_E2E: "1"
+          RUST_BACKTRACE: "1"
+      - name: Monitoring
+        run: cargo test -p nwl-platform --lib -- --nocapture windows::
+        env:
+          NWL_E2E: "1"
+
   windows:
     runs-on: windows-latest
     permissions:
@@ -87,12 +106,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "nwl status failed" }
 
           # Rule data with every PowerShell quote mark and a subexpression
-          # must reach Windows Firewall and QoS as data, unchanged.
+          # must reach the filters and QoS as data, unchanged.
           # (PowerShell treats the curly quotes as quote marks too, so they
           # can't be written inside a literal here: built from code points.)
           $marks = [char]0x2018, [char]0x2019, [char]0x201C, [char]0x201D
           $odd = 'C:\Tools\it''s $(exit 7) `x ' + $marks[0] + 'q' + $marks[1] + ' ' + $marks[2] + 'q' + $marks[3] + '\app.exe'
-          function Ours { @(Get-NetFirewallRule -Group NattoWokLimiter -ErrorAction SilentlyContinue) }
+          # Our filters for rules, as Windows lists them.
+          function Ours {
+            netsh wfp show filters file=wfp.xml verbose=on | Out-Null
+            @(([xml](Get-Content wfp.xml -Raw)).wfpdiag.filters.item |
+              Where-Object { $_.displayData.description -eq 'NattoWokLimiter' -and $_.displayData.name -like 'rule *' })
+          }
           function OurQos { @(Get-NetQosPolicy -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object Name -like 'NattoWokLimiter *') }
           function WaitFor([scriptblock]$ok, [string]$what) {
             for ($i = 0; $i -lt 30; $i++) { if (& $ok) { return }; Start-Sleep -Seconds 1 }
@@ -104,11 +128,13 @@ jobs:
           }
           target\release\nwl.exe block $odd
           if ($LASTEXITCODE -ne 0) { throw "nwl block failed" }
-          WaitFor { (Ours).Count -eq 2 } "two firewall rules (in and out)"
+          WaitFor { (Ours).Count -eq 4 } "four filters (in and out, IPv4 and IPv6)"
           foreach ($r in Ours) {
-            $program = ($r | Get-NetFirewallApplicationFilter).Program
-            if ($program -ne $odd) { throw "rule $($r.DisplayName) has program '$program'" }
-            if ($r.Action -ne 'Block') { throw "rule $($r.DisplayName) is $($r.Action)" }
+            # WFP names a program by its device, in lower case.
+            $program = @($r.filterCondition.item | Where-Object fieldKey -eq 'FWPM_CONDITION_ALE_APP_ID').conditionValue.byteBlob.data
+            $program = [Text.Encoding]::Unicode.GetString([Convert]::FromHexString($program)).TrimEnd([char]0)
+            if (-not $program.EndsWith($odd.Substring(2).ToLowerInvariant())) { throw "filter $($r.displayData.name) has program '$program'" }
+            if ($r.action.type -ne 'FWP_ACTION_BLOCK') { throw "filter $($r.displayData.name) is $($r.action.type)" }
           }
           target\release\nwl.exe limit $odd --up 1MB/s --down 1MB/s
           if ($LASTEXITCODE -ne 0) { throw "nwl limit failed" }
@@ -124,11 +150,11 @@ jobs:
           $limit = (target\release\nwl.exe --json rules | ConvertFrom-Json) | Where-Object { $_.action.type -eq 'limit' }
           target\release\nwl.exe rm $limit.id
           WaitFor { (OurQos).Count -eq 0 } "the QoS policy to go"
-          if ((Ours).Count -ne 2) { throw "the block rules went with the limit" }
+          if ((Ours).Count -ne 4) { throw "the block rules went with the limit" }
 
           target\release\nwld.exe --uninstall-service
           if (Get-Service NattoWokLimiter -ErrorAction SilentlyContinue) { throw "service still installed" }
-          if ((Ours).Count -ne 0) { throw "firewall rules left behind: $((Ours).DisplayName -join ', ')" }
+          if ((Ours).Count -ne 0) { throw "filters left behind: $((Ours).displayData.name -join ', ')" }
           if ((OurQos).Count -ne 0) { throw "QoS policies left behind" }
           # The rule itself is kept for the next start; the install test below
           # starts with it in place.
@@ -148,13 +174,17 @@ jobs:
           & "$dir\nwl.exe" status
           if ($LASTEXITCODE -ne 0) { throw "nwl status failed" }
           # The block rule from the service test is back in force.
-          $ours = { @(Get-NetFirewallRule -Group NattoWokLimiter -ErrorAction SilentlyContinue) }
-          for ($i = 0; $i -lt 30 -and (& $ours).Count -ne 2; $i++) { Start-Sleep -Seconds 1 }
-          if ((& $ours).Count -ne 2) { throw "kept rule not enforced after install" }
+          $ours = {
+            netsh wfp show filters file=wfp.xml verbose=on | Out-Null
+            @(([xml](Get-Content wfp.xml -Raw)).wfpdiag.filters.item |
+              Where-Object { $_.displayData.description -eq 'NattoWokLimiter' -and $_.displayData.name -like 'rule *' })
+          }
+          for ($i = 0; $i -lt 30 -and (& $ours).Count -ne 4; $i++) { Start-Sleep -Seconds 1 }
+          if ((& $ours).Count -ne 4) { throw "kept rule not enforced after install" }
           Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
           Start-Sleep -Seconds 5
           if (Get-Service NattoWokLimiter -ErrorAction SilentlyContinue) { throw "service left behind after uninstall" }
-          if ((& $ours).Count -ne 0) { throw "firewall rules left behind after uninstall" }
+          if ((& $ours).Count -ne 0) { throw "filters left behind after uninstall" }
           if (Test-Path "$dir\nwld.exe") { throw "files left behind after uninstall" }
       # Downloads for testing; kept a week. Uploading is a convenience, so a
       # full artifact quota on the account must not fail the build.

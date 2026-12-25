@@ -5,12 +5,13 @@
 //!   per-connection bytes (requires Administrator), an ETW trace of the
 //!   kernel network provider for per-process UDP bytes (Administrator, see
 //!   [`crate::udpetw`]), `GetIfTable2` for totals.
-//! * Enforcement: Windows Firewall rules and QoS policies, see
-//!   [`crate::winplan`].
+//! * Enforcement: Windows Filtering Platform filters ([`wfp`]) and limits by
+//!   QoS policies, see [`crate::winplan`].
 
 pub mod appinfo;
 mod etw;
 pub mod netcost;
+pub mod wfp;
 
 use crate::{udpetw, winplan, EnforceReport, Enforcer, Error, Monitor, Policy, Result};
 use nwl_core::model::{
@@ -27,6 +28,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0};
+use windows_sys::Win32::System::ProcessStatus::EnumProcesses;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -255,6 +257,21 @@ fn image_path(pid: u32) -> Option<PathBuf> {
     }
 }
 
+/// The program files of every running process that can be asked.
+pub fn running_programs() -> Vec<PathBuf> {
+    let mut pids = vec![0u32; 16 * 1024];
+    let mut used = 0;
+    let size = (pids.len() * 4) as u32;
+    // SAFETY: a buffer of the size given.
+    if unsafe { EnumProcesses(pids.as_mut_ptr(), size, &mut used) } == 0 {
+        return vec![];
+    }
+    let mut out: Vec<PathBuf> = pids[..used as usize / 4].iter().filter_map(|&p| image_path(p)).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn interfaces() -> Vec<InterfaceCounters> {
     let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     // SAFETY: GetIfTable2 allocates the table, freed with FreeMibTable.
@@ -394,6 +411,7 @@ impl Monitor for WindowsMonitor {
             udp_rows.push((key, row.dwOwningPid));
         }
         self.udp_rows(&mut snap, udp_rows, &mut live);
+        held_rows(&mut snap, wfp::take_attempts());
 
         self.estats_enabled.retain(|k| live.contains(k));
         snap.interfaces = interfaces();
@@ -487,31 +505,185 @@ impl WindowsMonitor {
     }
 }
 
+/// Programs held before their first packet: Windows says which file it was
+/// but not which process, so each gets a process number no process has
+/// (Windows' own are multiples of four).
+fn held_rows(snap: &mut Snapshot, attempts: Vec<wfp::Attempt>) {
+    for (i, a) in attempts.into_iter().enumerate() {
+        let running = snap.processes.values().find(|p| p.exe.as_deref() == Some(&a.exe)).map(|p| p.pid);
+        let pid = running.unwrap_or(u32::MAX - 4 * i as u32);
+        let name = a.exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        snap.processes.entry(pid).or_insert(ProcessInfo { pid, name, exe: Some(a.exe), uid: None });
+        snap.connections.push(Connection {
+            key: a.key,
+            state: None,
+            pid: Some(pid),
+            uid: None,
+            bytes_sent: Some(0),
+            bytes_recv: Some(0),
+            rtt_us: None,
+            closed: true,
+        });
+    }
+}
+
 /// Bound on programs remembered by the enforcer itself.
 const MAX_SEEN_PROGRAMS: usize = 100_000;
+/// How often the installed filters are checked to still be there.
+const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Waits longer after each failure in a row: 2, 4, 8 … up to 60 seconds.
+#[derive(Default)]
+struct Backoff {
+    retry_at: Option<Instant>,
+    failures: u32,
+    error: String,
+}
+
+impl Backoff {
+    /// The last error, while it is too early to try again.
+    fn waiting(&self) -> Option<&str> {
+        self.retry_at.is_some_and(|t| Instant::now() < t).then_some(self.error.as_str())
+    }
+
+    fn failed(&mut self, e: &Error) {
+        self.failures += 1;
+        let wait = 2u64.saturating_pow(self.failures.min(6)).min(60);
+        self.retry_at = Some(Instant::now() + std::time::Duration::from_secs(wait));
+        self.error = e.to_string().chars().take(500).collect();
+    }
+}
 
 pub struct WindowsEnforcer {
+    options: winplan::Options,
     /// Every executable seen so far, so app rules keep applying to programs
-    /// that are not running right now (firewall rules are by path); at most
+    /// that are not running right now (filters are by path); at most
     /// [`MAX_SEEN_PROGRAMS`] beyond the engine's own list.
     known_apps: BTreeSet<AppId>,
-    /// The plan installed last (without its generation).
-    installed: Option<String>,
-    /// After a failed apply: when to try again, and how many failed in a row.
-    retry_at: Option<std::time::Instant>,
-    failures: u32,
-    last_error: String,
+    wfp: Option<wfp::Wfp>,
+    /// The filters in force, rules and hold; `None`: unknown (at start).
+    rules: Option<Vec<winplan::Filter>>,
+    hold: Vec<winplan::Filter>,
+    /// What the last filter update couldn't express.
+    skipped: wfp::Skipped,
+    filters_backoff: Backoff,
+    checked_at: Instant,
+    /// The QoS policies installed last (without their generation).
+    qos: Option<String>,
+    qos_backoff: Backoff,
+    /// Programs that belong to Windows, which are never asked about.
+    system_programs: Vec<AppId>,
 }
 
 impl WindowsEnforcer {
-    pub fn new() -> Result<Self> {
+    pub fn new(options: crate::EnforcerOptions) -> Result<Self> {
+        let options = winplan::Options {
+            include_loopback: options.include_loopback,
+            api_port: options.api_port,
+            packet_driver: false,
+        };
         Ok(Self {
+            options,
             known_apps: BTreeSet::new(),
-            installed: None,
-            retry_at: None,
-            failures: 0,
-            last_error: String::new(),
+            wfp: None,
+            rules: None,
+            hold: Vec::new(),
+            skipped: wfp::Skipped::default(),
+            filters_backoff: Backoff::default(),
+            checked_at: Instant::now(),
+            qos: None,
+            qos_backoff: Backoff::default(),
+            system_programs: Vec::new(),
         })
+    }
+
+    /// Brings the filters in line with the plan. Returns whether anything
+    /// changed, and whether someone else had removed some.
+    fn update_filters(&mut self, plan: &winplan::Plan) -> Result<(bool, bool)> {
+        let (rules, hold) = (&plan.filters[..], &plan.hold[..]);
+        let mut tampered = false;
+        if self.checked_at.elapsed() >= CHECK_EVERY {
+            self.checked_at = Instant::now();
+            if self.rules.is_some() && self.wfp.as_ref().is_some_and(|w| !w.intact()) {
+                tampered = true;
+                self.rules = None;
+                self.hold.clear();
+            }
+        }
+        let rules_differ = self.rules.as_deref() != Some(rules);
+        if !rules_differ && self.hold == hold {
+            return Ok((false, tampered));
+        }
+        if self.wfp.is_none() {
+            self.wfp = Some(wfp::Wfp::open()?);
+        }
+        let wfp = self.wfp.as_mut().expect("just opened");
+        let result = (|| {
+            if rules_differ {
+                self.skipped = wfp.set_rules(rules.iter())?;
+                self.rules = Some(rules.to_vec());
+            }
+            if self.hold != hold {
+                wfp.set_hold(hold.iter())?;
+                self.hold = hold.to_vec();
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            // The filtering service may have restarted: open it again next
+            // time. Rules already in force stay (they outlive the session).
+            self.wfp = None;
+            self.hold.clear();
+            return Err(e);
+        }
+        Ok((true, tampered))
+    }
+
+    /// QoS policies, installed by PowerShell. A failure is reported for the
+    /// limits it concerns; blocking doesn't depend on it.
+    fn update_qos(&mut self, plan: &winplan::Plan, report: &mut EnforceReport) {
+        let payload = plan.payload().to_string();
+        if self.qos.as_deref() == Some(payload.as_str()) {
+            return;
+        }
+        let error = match self.qos_backoff.waiting() {
+            Some(e) => e.to_string(),
+            None => match run_powershell(winplan::APPLY_SCRIPT, &winplan::apply_input(plan, &generation())) {
+                Ok(()) => {
+                    self.qos = Some(payload);
+                    self.qos_backoff = Backoff::default();
+                    report.changed = true;
+                    return;
+                }
+                Err(e) => {
+                    tracing::error!("upload limits couldn't be installed: {e}");
+                    self.qos_backoff.failed(&e);
+                    self.qos_backoff.error.clone()
+                }
+            },
+        };
+        let limits: BTreeSet<_> = plan.qos.iter().map(|q| q.rule).collect();
+        report.gaps.extend(limits.into_iter().map(|rule| crate::RuleGap {
+            rule,
+            reason: format!("the upload limit couldn't be installed, trying again shortly: {error}"),
+        }));
+    }
+
+    /// Programs that come with Windows. They aren't asked about, so they
+    /// must not fail the first time they are used either.
+    fn system_programs(&mut self) -> &[AppId] {
+        if self.system_programs.is_empty() {
+            let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+            for folder in [root.clone(), root.join("System32"), root.join("SysWOW64")] {
+                let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path());
+                self.system_programs.extend(
+                    files
+                        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+                        .map(|p| AppId(p.to_string_lossy().into_owned())),
+                );
+            }
+        }
+        &self.system_programs
     }
 }
 
@@ -538,11 +710,11 @@ fn generation() -> String {
 
 impl Enforcer for WindowsEnforcer {
     fn capabilities(&self) -> Vec<crate::Capability> {
-        crate::winplan::enforcer_capabilities()
+        crate::winplan::enforcer_capabilities(self.options.packet_driver)
     }
 
     fn name(&self) -> &'static str {
-        "windows (Windows Firewall + QoS policies)"
+        "windows (Windows Filtering Platform + QoS policies)"
     }
 
     fn apply(&mut self, policy: &Policy<'_>) -> Result<EnforceReport> {
@@ -555,49 +727,66 @@ impl Enforcer for WindowsEnforcer {
         self.known_apps
             .extend(policy.snapshot.processes.values().filter(|p| p.exe.is_some()).map(|p| p.app_id()));
         self.known_apps.extend(policy.known_apps.iter().cloned());
-        let plan = winplan::plan(policy.rules, policy.exhausted_quotas, &self.known_apps);
-        let payload = plan.payload().to_string();
+        let mut plan = winplan::plan(policy.rules, policy.exhausted_quotas, &self.known_apps, &self.options);
+        if let Some(mut hold) = policy.hold.clone() {
+            if !hold.system_too {
+                hold.allowed.extend_from_slice(self.system_programs());
+            }
+            // Only what the engine knows: programs seen here may be waiting.
+            winplan::add_hold(&mut plan, &hold, policy.known_apps, &self.options);
+        }
         let mut report = EnforceReport {
-            changed: false,
-            warnings: Vec::new(),
             gaps: plan
                 .gaps
                 .iter()
                 .map(|g| crate::RuleGap { rule: g.rule, reason: g.reason.clone() })
                 .collect(),
+            ..Default::default()
         };
-        if self.installed.as_deref() == Some(payload.as_str()) {
-            return Ok(report);
-        }
-        if self.retry_at.is_some_and(|t| std::time::Instant::now() < t) {
+        if let Some(e) = self.filters_backoff.waiting() {
             return Err(Error::Other(format!(
-                "the last {} attempt(s) to update Windows Firewall failed ({}); the previous rules stay in force, \
+                "the last {} attempt(s) to update the filters failed ({e}); the previous rules stay in force, \
                  retrying shortly",
-                self.failures, self.last_error
+                self.filters_backoff.failures
             )));
         }
-        match run_powershell(winplan::APPLY_SCRIPT, &winplan::apply_input(&plan, &generation())) {
-            Ok(()) => {
-                self.installed = Some(payload);
-                self.failures = 0;
-                self.retry_at = None;
-                report.changed = true;
-                Ok(report)
+        match self.update_filters(&plan) {
+            Ok((changed, tampered)) => {
+                self.filters_backoff = Backoff::default();
+                report.changed = changed;
+                if tampered {
+                    report.warnings.push(
+                        "another program had removed filters of this one; they have been put back".into(),
+                    );
+                }
             }
             Err(e) => {
-                // Back off: 2, 4, 8 … up to 60 seconds.
-                self.failures += 1;
-                let wait = 2u64.saturating_pow(self.failures.min(6)).min(60);
-                self.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(wait));
-                self.last_error = e.to_string().chars().take(500).collect();
-                Err(e)
+                self.filters_backoff.failed(&e);
+                return Err(e);
             }
         }
+        for (rule, program) in &self.skipped.programs {
+            if let Some(rule) = *rule {
+                report.gaps.push(crate::RuleGap {
+                    rule,
+                    reason: format!("Windows can't match the program {program}"),
+                });
+            }
+        }
+        self.update_qos(&plan, &mut report);
+        Ok(report)
     }
 
     fn clear(&mut self) -> Result<()> {
-        self.installed = None;
-        run_powershell(winplan::CLEAR_SCRIPT, "")
+        self.rules = None;
+        self.hold.clear();
+        self.qos = None;
+        let mut wfp = match self.wfp.take() {
+            Some(w) => w,
+            None => wfp::Wfp::open()?,
+        };
+        let filters = wfp.clear();
+        run_powershell(winplan::CLEAR_SCRIPT, "").and(filters)
     }
 }
 

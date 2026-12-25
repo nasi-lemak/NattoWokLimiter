@@ -419,6 +419,7 @@ mod tests {
             exhausted_quotas: &[],
             snapshot: &snap,
             known_apps: &Default::default(),
+            hold: None,
         })
         .unwrap();
         run(&mut mon, &mut acc, 3);
@@ -434,6 +435,7 @@ mod tests {
             exhausted_quotas: &[],
             snapshot: &snap,
             known_apps: &Default::default(),
+            hold: None,
         })
         .unwrap();
         run(&mut mon, &mut acc, 3);

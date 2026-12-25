@@ -344,6 +344,7 @@ impl Helper {
                         exhausted_quotas: &exhausted,
                         snapshot: &last,
                         known_apps: &no_apps,
+                        hold: None,
                     };
                     self.enforcer
                         .apply(&policy)
@@ -672,8 +673,13 @@ mod tests {
             owner: None,
         };
         let rules = RuleSet::new(vec![rule]).unwrap();
-        let policy =
-            Policy { rules: &rules, exhausted_quotas: &[], snapshot: &snap, known_apps: &BTreeSet::new() };
+        let policy = Policy {
+            rules: &rules,
+            exhausted_quotas: &[],
+            snapshot: &snap,
+            known_apps: &BTreeSet::new(),
+            hold: None,
+        };
         assert!(enforcer.apply(&policy).unwrap().changed);
         assert!(!enforcer.apply(&policy).unwrap().changed, "nothing new the second time");
         enforcer.clear().unwrap();

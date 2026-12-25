@@ -225,6 +225,7 @@ mod e2e {
                     exhausted_quotas: &[],
                     snapshot: &snap,
                     known_apps: &Default::default(),
+                    hold: None,
                 })
                 .unwrap();
             assert!(report.warnings.is_empty(), "{:?}", report.warnings);
@@ -242,6 +243,7 @@ mod e2e {
                     exhausted_quotas: &[],
                     snapshot: &snap,
                     known_apps: &Default::default(),
+                    hold: None,
                 })
                 .unwrap();
             let child = Command::new(&self.client)
@@ -359,6 +361,7 @@ mod e2e {
                 exhausted_quotas: &[],
                 snapshot: &snap,
                 known_apps: &Default::default(),
+                hold: None,
             })
             .unwrap();
         let lo = String::from_utf8_lossy(&tc("qdisc show dev lo").stdout).into_owned();
@@ -406,6 +409,7 @@ mod e2e {
             exhausted_quotas: &[],
             snapshot: &snap,
             known_apps: &Default::default(),
+            hold: None,
         };
         h.enforcer.apply(&policy).unwrap();
         check(
