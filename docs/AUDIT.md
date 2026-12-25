@@ -209,7 +209,7 @@ Every other finding is **open**. "(CI)" results are confirmed once the commit's 
 * **G-06** Windows: download limits, per-app UDP/QUIC, RTT, first-connection authorization need WFP
   or ETW (see PLATFORM-CAPABILITIES.md).
 * **G-07** macOS: only the demo backend; nothing enforced.
-* **G-08** Web dashboard is a canvas (egui): no screen-reader access.
+* **G-08** Web dashboard is a canvas (egui): no screen-reader access (still so: eframe doesn't support it in the browser; the desktop app does, untested with a real reader).
 * **G-09** No localization.
 
 ## What is already done well (keep)

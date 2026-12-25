@@ -340,7 +340,9 @@ previous decisions; grouping; storm limits; timeout default; GUI disconnect safe
 partial: allow, allow once, block; allow or block for a while (bc0f814; 15 min / 1 h / 8 h in the dashboard,
 `nwl answer APP allow|block --for 1h`, `{"allow_for": SECS}` / `{"block_for": SECS}`, 1 min to 30
 days), then asked again (block: an expiring rule, the app not remembered). "Allow once" is no longer remembered or reported as a new app
-(A-22, d06165a, unit test).
+(A-22, d06165a, unit test). The prompt is a card that names the hosts the app is trying to reach and
+can be put off with "Later" (03d775b, b4a0014); an app one of the user's rules already blocks isn't
+asked about but stays held (b4a0014, `apps_a_rule_blocks_are_not_asked_about`).
 
 **B-12.3 System services exempt** · P0 · Evidence: A-16 · Status: done: ask mode doesn't hold
 programs run by root or system accounts (uid < 1000), or on Windows programs in the Windows folder,
@@ -442,21 +444,35 @@ carries `monitoring_error` (CLI, dashboard pill) · Verified: unit.
 ## 21–23. UI, accessibility, localization
 
 **B-21.1 Navigation and overview** · P2 · Status: partial: overview, apps, connections, rules,
-usage/history, events exist; freshness/coverage indicators, budget summary not done.
+usage/history, events exist; enforcement and monitoring problems, a pause and rules with gaps are
+shown above the tabs with an action (03d775b); usable from 380 px wide (UI test
+`everything_fits_the_window`); not: budget summary.
 **B-21.2 Apps view** · P2 · Status: partial: names, icons, live speed, sparklines, limit/block
-status, quick actions, stable rows; not: groups, multi-select bulk actions, inline limit editing.
+status, quick actions, stable rows, sorting, search, data cap from the row (03d775b); not: groups,
+multi-select bulk actions.
 **B-21.3 App detail with "why"** · P2 · Depends on: B-11.2 · Status: partial: "Test a
-connection…" in the app's details opens the simulator for that program.
+connection…" in the app's details opens the simulator for that program; the details sit beside the
+list with the app's rules, cap, hosts and connections, each linking to the rule that decides
+(03d775b); not: a written explanation per connection.
 **B-21.4 Rule editor** · P2 · Status: partial: builder, reorder, enable/disable, import/export,
-undo of deletes, per-rule "not enforced" notes (3ccfc74); not: simulation, duplicates, conflict
-warnings.
+undo of deletes, per-rule "not enforced" notes (3ccfc74), preview (B-5.7), duplicating, search, the
+rule in words, a warning when a rule blocks every app, typed input kept on a stray click (03d775b);
+not: conflict warnings.
 **B-21.5 Tray** · P2 · Status: partial (Linux tray with quick actions); emergency entry, profiles,
 quota not done.
-**B-21.6 Onboarding** · P2 · Status: not started.
-**B-22.1 Design system and themes** · P2 · Status: partial (several themes, light/dark).
+**B-21.6 Onboarding** · P2 · Status: partial: a getting-started card on the first run (what to
+click, asking about new apps, presets; 03d775b); not: a guided setup.
+**B-22.1 Design system and themes** · P2 · Status: done for the current views: shared dialogs,
+buttons, badges, tables and empty states; seven themes; text, weak text and text on the accent at
+4.5:1 or better, four text sizes (03d775b) · Verified: unit (theme contrast), screenshots in the
+light and dark themes.
 **B-22.2 Accessibility** · P2 · Evidence: G-08 · Acceptance: keyboard, focus, labels, scaling,
-non-color status; screen-reader workflow tested · Status: not started; the canvas dashboard has
-no screen-reader access (egui AccessKit on desktop is untested).
+non-color status; screen-reader workflow tested · Status: partial (03d775b, b4a0014): every control
+has a name and a role, Tab reaches each one with a visible outline, single-key shortcuts, status
+shown by symbols and words as well as color · Verified: UI tests through the accessibility tree
+(`every_control_has_a_name`, `tab_moves_through_controls_with_an_outline`) · Limits: not tried with
+a real screen reader; the web dashboard has no screen-reader access, because eframe doesn't pass the
+tree on in the browser; Shift+Tab still stops at graph axes.
 **B-23.1 Localization** · P2 · Evidence: G-09 · Acceptance: message ids, locale formatting, EN
 first, ms/zh-Hans/id/ta candidates, completeness checks; no claimed native review · Status: not
 started.

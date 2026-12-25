@@ -30,14 +30,17 @@ on your computer is changed.
   metered), and the total download and upload speed. **Pause rules** turns off all blocking and
   limiting until you resume.
 * **The graph** shows the last two minutes of traffic: blue is download, pink is upload.
-* **Applications** lists every app using the network, busiest first. Click an app to see which
-  servers it talks to.
+* **Applications** lists every app using the network, busiest first (click a column to sort by it).
+  Click an app to see its rules, which servers it talks to and its open connections.
 * **Connections** lists every connection, with the website or server it goes to, its country and
   owner (once you add a free location database, see below).
 * **Rules** holds what you've blocked, limited or capped.
 * **History** shows traffic over the last hour up to the last 90 days, for everything or one app.
 * **Usage** shows data used per app per day.
-* **Events** lists what happened: new apps, quotas reached, rule changes.
+* **Events** lists what happened: new apps, quotas reached, rule changes. The number on the tab
+  counts what's new since you last looked.
+
+If something needs you, such as a rule that can't be applied, it's shown above the tabs.
 
 ## Everyday things
 
@@ -45,9 +48,11 @@ on your computer is changed.
 
 **Slow an app down:** click **Limit…**, enter a speed like `1MB/s` for download and/or upload.
 
-**Cap how much data an app uses:** Rules → **New rule** → Action **Data quota**, e.g. `5GB` per
-month. When it's used up, the app is blocked until the next month. Each app's row shows how much
-of its quota is used.
+**Cap how much data an app uses:** click **⋯** next to it, then **Cap data…**, and enter an amount
+like `5GB` per month. When it's used up, the app is blocked or slowed down (you choose) until the
+next month. Each app's row shows how much of its cap is used.
+
+**Find something:** every list has a search box; press **/** to jump to it.
 
 **Block a website or server:** on the Connections tab, click **⋯** on a connection and choose
 **Block … for this app** or **for all apps**. To block a whole domain (like `doubleclick.net`),
@@ -84,19 +89,24 @@ header and choose **Metered** or **Not metered**; the app remembers this per net
 
 ## Be asked about new apps
 
-Rules → tick **Ask before new apps use the network**. From then on, when a program goes online for
-the first time, it's held until you choose **Allow**, **Allow this time** or **Block**.
+**⚙** → tick **Ask before new apps use the network**. From then on, when a program goes online for
+the first time, it's held until you choose **Allow**, **Allow this time**, **Block**, or one of
+these **for a while…**. **Later** puts the question away: the app stays on hold, and a line above
+the tabs reminds you. An app that one of your rules already blocks isn't asked about.
 
 ![A new app asks to go online](images/new-app.png)
 
 It is noticed within a second, so its very first bit of traffic can get through before you're
 asked.
 
-## Notifications, start with login, themes
+## Settings, themes, keyboard
 
-* **⚙** (desktop app): which notifications you get (new apps, unusual traffic spikes, quotas, a
-  changed program…), and starting the app when you log in.
+* **⚙**: asking about new apps, what other accounts may do, and the text size. In the desktop app
+  also which notifications you get (new apps, unusual traffic spikes, quotas, a changed program…),
+  and starting the app when you log in.
 * **🎨**: seven color themes, or follow your system's light/dark setting.
+* **Keyboard:** **1**–**6** open the tabs, **/** searches, **N** makes a rule, **Tab** and **Enter**
+  move to a control and use it, **Esc** closes what's open. **?** shows this list.
 
 ![Themes](images/themes.png)
 
@@ -116,8 +126,8 @@ database:
 
 ## Keeping your rules
 
-Rules → **Export** saves your rules (and which networks you marked metered) to a file in Downloads.
-**Import…** restores it: drop the file on the window, then choose to replace your rules or add the
+Rules → **Backup** → **Export to a file** saves your rules (and which networks you marked metered) to a file in Downloads.
+**Import from a file…** restores it: drop the file on the window, then choose to replace your rules or add the
 ones you don't have.
 
 ## If something isn't right

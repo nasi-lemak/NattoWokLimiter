@@ -31,14 +31,16 @@ $ nwl quota spotify 2GB --per month
 There are three front ends over the same daemon:
 
 * **`nattowok-limiter`**, the native desktop app (Rust, egui): live traffic graph, per-app sparklines,
-  one-click block and limit, a connection inspector with host names and RTT, a rules editor with
-  schedules and network conditions (e.g. only on a phone hotspot), traffic history graphs from the
-  last hour to the last 90 days with CSV export, data usage per day and an event log. It can start
+  one-click block, limit and data cap, each app's rules, hosts and connections beside the list, a
+  connection inspector with host names and RTT, a rules editor that says in words what a rule will do,
+  with schedules and network conditions (e.g. only on a phone hotspot), traffic history graphs from
+  the last hour to the last 90 days with CSV export, data usage per day and an event log. It can start
   with your login, in the tray. Seven color themes (dark, light, Midnight, Forest, Sakura, Paper and
-  high contrast), or match the system's light/dark setting.
+  high contrast), or match the system's light/dark setting; four text sizes; and it can be used with
+  the keyboard alone (press **?** for the shortcuts).
 * **The web dashboard**, served by the daemon at <http://127.0.0.1:7657>: the same app compiled to
-  WebAssembly, so it has the same views, with nothing to install. (No tray, notifications or
-  start-at-login there; those are the desktop app's.)
+  WebAssembly, so it has the same views, with nothing to install. (No tray, notifications,
+  start-at-login or screen reader support there; those are the desktop app's.)
 * **`nwl`**, the CLI, for scripts and terminals.
 
 ## What it does today
@@ -76,6 +78,7 @@ There are three front ends over the same daemon:
 | Start with login, in the tray (opt-in, per user, no admin rights) | ✅ XDG autostart | ✅ (macOS: LaunchAgent) |
 | Desktop app, web dashboard, REST API, live stream, CLI | ✅ | ✅ |
 | Color themes (7, all checked for contrast), or follow the system's light/dark setting | ✅ | ✅ |
+| Keyboard use with a visible focus outline, four text sizes, names on every control for screen readers (desktop app; not yet tried with a real screen reader) | ✅ | ✅ (untested) |
 
 Rules are evaluated predictably (see [rules](#rules)), and when a backend can't express a rule exactly
 it **reports a warning in the UI** instead of silently doing something else.

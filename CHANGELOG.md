@@ -27,7 +27,8 @@ on Linux and Windows, from a desktop app, a web dashboard, a CLI or a REST API.
   limits and quotas always apply.
 - Rules that apply on a schedule, only on metered networks (phone hotspots, mobile data) or on named
   networks; mark any network metered.
-- Ask before new apps use the network: held until you choose Allow, Allow this time or Block.
+- Ask before new apps use the network: held until you choose Allow, Allow this time or Block (or
+  either for a while). "Later" keeps them on hold without the question in the way.
 - Close a connection, or block its host or domain, from the connection list.
 - Presets: Hotspot saver, Calm background downloads, Focus hours.
 - Pause all rules; edit rules in place; undo deletes; backup and restore of rules.
@@ -36,6 +37,9 @@ on Linux and Windows, from a desktop app, a web dashboard, a CLI or a REST API.
 
 - Desktop app (Linux and Windows) with tray icon and speed meter, tray quick actions, start with
   login, seven color themes (all contrast-checked) or the system's light/dark setting.
+- An app's rules, data cap, hosts and connections open beside the list; every list can be searched.
+- Works with the keyboard alone, in windows from 380 pixels wide, and in four text sizes. Controls
+  carry names for screen readers in the desktop app (not yet tried with a real one).
 - The same app as a web dashboard in the browser, served by the daemon.
 - `nwl` command line tool for everything, with JSON output.
 

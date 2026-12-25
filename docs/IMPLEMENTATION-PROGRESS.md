@@ -310,6 +310,30 @@ about as a new app; programs whose only connections are to the API no longer are
 * dashboard on the demo daemon (ask on, one app known): the menu lists the six answers; "Block for
   1 hour" added the expiring rule, showed "Blocked firefox for 1 hour" and moved to the next app.
 
+### Flow and interface (03d775b, b4a0014): B-21.1 to B-21.4, B-21.6, B-22.1, B-22.2
+
+Found by looking at screenshots at 1180, 900 and 420 px: clicking an app seemed to do nothing (its
+details opened below the list, off screen), the graph's axis said only "0", and at 420 px the header
+overlapped and the table was cut off. Now:
+
+* app details open beside the list (from 860 px) or in its place, with rules, cap, hosts and
+  connections;
+* the rule form, speed limit, data cap and settings are dialogs that keep what was typed and say
+  what is wrong; the form says the rule in words and warns when it blocks every app;
+* problems are shown above the tabs with a way to act; hideable only when they are warnings;
+* sorting and search in the lists, separate layouts for narrow windows, a getting-started card;
+* keyboard use throughout, names and roles for screen readers, four text sizes, 4.5:1 text contrast.
+
+Bugs found on the way: a dialog that had grown was cut off at its old height, so clicking its lower
+buttons closed it; the History tab and app details repeated their request every frame until the
+answer came, which kept restarting it (with the opened view also fetched first, 1.9 s became 0.8 s on
+the debug build with software rendering); events were fetched again every second when there were
+none; egui announces its links as plain text; an app blocked by a rule was still asked about.
+
+The UI tests (`crates/nwl-gui/src/app/ui_tests.rs`) drive the real window through its accessibility
+tree with `egui_kittest`: clicks by name, keys, and the API calls that result. Not done: a real
+screen reader, the desktop build on a real desktop (screenshots are of the web build in Chromium).
+
 ## Verification status
 
 | Check | Result |
@@ -323,8 +347,9 @@ about as a new app; programs whose only connections are to the API no longer are
 | Exec-time placement (kernel harness, CI) | green at b61f2ca, all four jobs |
 | Member role, A-39 bounds, malformed-input tests, preview | green at e3bd094 on linux, packages and windows; the macOS job got no runner (cancelled after 15 min queued, no steps ran); last macOS pass b61f2ca |
 | Slow down after a quota (B-14.2) | green at e969e40 on all four jobs (macOS included); kernel and daemon checks run locally (below) |
-| Dashboard follows the signed-in role | green at 1546fb5 on linux, packages and windows (macOS was still queued when this was written); screenshots as admin, member and viewer |
-| Timed answers (B-12.2) | local: engine and JSON tests, the daemon end to end, dashboard screenshots; CI pending at bc0f814 |
+| Dashboard follows the signed-in role | green at 1546fb5 on linux, packages and windows, and at 8ec4b7b on all four jobs; screenshots as admin, member and viewer |
+| Timed answers (B-12.2) | green at 8ec4b7b on all four jobs; engine and JSON tests, the daemon end to end, dashboard screenshots |
+| Flow and interface | local: 220 tests, clippy for Linux, Windows and wasm, screenshots in light and dark; CI pending at b4a0014 |
 | Windows real desktop (TESTING-WINDOWS.md) | not run: needs a real machine |
 
 ## Next
