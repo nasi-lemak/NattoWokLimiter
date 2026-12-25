@@ -100,15 +100,21 @@ No input ever becomes code or a shell command:
   stripped of quotes, backslashes and control characters; cgroup paths are checked against an
   allow-list (with systemd's `\xNN` escapes) and a process in a cgroup that fails it is left alone
   and reported. `nft` gets the script on stdin, never through a shell.
-* **Windows**: firewall rules and QoS policies are installed by one fixed ASCII PowerShell script
+* **Windows**: filters are installed through the Windows Filtering Platform's own functions, as
+  typed values. QoS policies are installed by one fixed ASCII PowerShell script
   (`-EncodedCommand`). Rule data travels separately, as base64 UTF-8 JSON on stdin, and is only ever
   passed as parameter values. Program paths with any quote mark or `$(…)` are data (tested in CI).
 * `.desktop` files and icons from users' homes are read with limits (regular files only, no
   FIFOs, size caps, `O_NOFOLLOW`), only for that user's own apps, and icons must live in a real icon
   directory.
 * Only NattoWok Limiter's own objects are touched: the nftables table `inet nattowok`, `nwl-*`
-  cgroups it created, firewall rules in the group `NattoWokLimiter`, QoS policies named
-  `NattoWokLimiter …`.
+  cgroups it created, filters of our own WFP provider, QoS policies named `NattoWokLimiter …` (and
+  firewall rules in the group `NattoWokLimiter`, from versions before the filters).
+* **The packet driver** (Windows, optional): `WinDivert.dll` is loaded into the LocalSystem service,
+  so only from nwld's own folder, by full path, and only if that folder is one that only
+  administrators can write to (the Windows or Program Files folders, links resolved). No setting or
+  environment variable points it elsewhere. Windows checks the driver's signature itself. While limits
+  exist, nwld sees whole packets; it reads the addresses and ports in their headers and nothing else.
 
 ## Privilege separation (Linux)
 
@@ -117,7 +123,7 @@ imported backups, saved state) runs in a worker process under the `nwld` system 
 capabilities (checked in CI on the installed package). The root process opens the traffic
 monitor, the enforcer and the DNS watcher, hands the state and sign-in directories to `nwld`,
 starts the worker, and from then on only answers five commands on a private socket pair:
-`snapshot`, `apply` (a rule set), `close` (one connection), `clear`, `dns` (answers seen).
+`snapshot`, `apply` (a rule set), `close` (one connection), `clear`, `dns` (names seen).
 
 * Requests are length-prefixed JSON of at most 16 MiB, parsed into typed values; an unknown
   command or field, or a malformed message, ends the session and the worker is stopped.
@@ -149,7 +155,7 @@ account is reported as a startup warning in the dashboard and `nwl status`. **Wi
 
 A firewall tool must never leave someone stranded:
 
-* **Essential traffic is always allowed** (Linux): DHCP, DHCPv6, IPv6 neighbour/router discovery
+* **Essential traffic is always allowed**: DHCP, DHCPv6, IPv6 neighbour/router discovery
   and MLD, path-MTU messages; and the API port over loopback.
 * **Pause**: `nwl pause` (or the button) lifts every rule at once; traffic is still counted. A
   pause doesn't survive a restart, so it can't be forgotten.
@@ -158,8 +164,8 @@ A firewall tool must never leave someone stranded:
   (`ExecStopPost`); package removal runs it; the Windows uninstaller removes the service and
   everything it installed.
 * **Failed updates keep the previous policy**: nftables applies a script as one transaction;
-  Windows installs a new generation of rules beside the old one and removes the old one only after
-  checking the new one, otherwise it removes the new one.
+  so do the Windows filters; QoS policies are installed beside the old ones, which go only once the
+  new ones were checked.
 * **The status never claims more than is true**: `nwl status`, the API and the app show the last
   successful application, since when it has been failing, and every rule (or part) the platform
   doesn't enforce.
@@ -179,13 +185,19 @@ Stated plainly, so nobody relies on what isn't there:
   milliseconds), so connections it makes after starting up are covered; one made in the instant
   between `exec` and placement is not. Where process events are unavailable (another network
   namespace, such as most containers) placement waits for the next sample (1 s). Ask mode notices
-  new apps at the next sample. Address, port and protocol rules apply from the first packet.
+  new apps at the next sample. On Windows both hold from the first packet. Address, port and protocol rules apply from the first packet.
 * **Domain rules match addresses**, learned from DNS answers seen on the machine. An answer is
   believed only if it matches a query this machine sent (server, client port, transaction id,
   question), and the kernel says the query was sent, not received. Someone who can *see* the
   query on the network can still race a forged answer, as with any unencrypted DNS. Names are
   checked to be host names; at most 32 names are kept per address. DNS over HTTPS/TLS is
   invisible.
+* **Some names are only claimed.** A program on this computer can make up the site it names in a TLS
+  handshake (Linux: nwld also reads the first message of TLS connections to port 443, nothing after
+  it), and the lookups Windows' DNS client reports come from inside the program itself. Such names are
+  shown and count for blocks and limits, not for `allow` rules, and can't push out confirmed ones.
+  nwld looks up names that `allow` rules mention itself, and only what the name servers say counts. A
+  program could still get an address blocked that a block rule by domain doesn't mean.
 * **What the unprivileged worker can't read** (Linux, privilege separation): app names and icons
   from users' own `~/.local/share` are found only where home directories are readable by other
   accounts, and programs only their owner can read get no fingerprint. Traffic, sockets and

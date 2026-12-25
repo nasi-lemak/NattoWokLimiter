@@ -91,6 +91,10 @@ Rules → **Ready-made…**
   cloud sync are blocked, so they don't eat your data plan. At home nothing changes.
 * **Calm background downloads:** game launchers and system updates are limited to 1 MB/s each.
 * **Focus hours:** games and Discord are blocked on weekdays 9:00–17:00.
+* **No encrypted DNS:** the well-known encrypted DNS services are blocked, so browsers use your
+  system's DNS again and rules for websites work in them. Your network can then see the names of the
+  sites you visit. Skip it if your computer or browser is set to use *only* encrypted DNS: nothing
+  would load.
 
 You can change or delete their rules afterwards, or remove a whole preset again.
 
@@ -153,8 +157,11 @@ ones you don't have.
 * **"Watching only" in the header:** the service can see traffic but not apply rules, usually because
   it doesn't run with administrator/root rights. The installer and packages set this up; if you run
   `nwld` yourself, use `sudo` (Linux) or an Administrator prompt (Windows).
-* **Download limits don't work on Windows:** Windows only lets programs limit uploads without a
-  special driver. Blocking and data quotas work.
+* **Download limits don't work on Windows:** they need a packet driver. Run the installer again and
+  tick **Limit downloads too**. Some antivirus and anti-cheat programs object to that driver
+  (WinDivert); without it, blocking, data quotas and upload limits still work.
+* **A website rule doesn't work in a browser:** the browser may use encrypted DNS. Add the ready-made
+  set **No encrypted DNS**, or turn off "secure DNS" in the browser's settings.
 * **An app shows as a program name with a letter instead of its icon:** it has no installed
   description the service can find (common for command-line tools).
 * Anything else: open an issue with what happened and the output of `nwl status`; see

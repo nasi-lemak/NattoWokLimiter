@@ -346,6 +346,32 @@ watching-only service was reported as blocking. Its answer now has `in_force`. V
 `checking_a_name_finds_the_rules_about_it`, `a_blocked_resolver_is_named_as_a_cause`,
 `a_check_says_what_happens_now` and the other UI tests, and with `nwl simulate` on the demo daemon.
 
+### Windows: filters, traces, packet driver (3225c0c, eee02c4, ece9a4a and after): B-7.2 to B-7.5, B-12.1, B-15.2, B-15.4
+
+* **Blocking** moved from Windows Firewall rules to filters of the Windows Filtering Platform: the
+  first matching rule wins, as on Linux; open connections are cut; removed filters come back.
+* **Ask** holds a program nobody decided about before its first packet.
+* **Counting** adds the kernel's network trace to EStats, so short TCP connections are counted.
+* **Names** come from the DNS client's trace. On Linux, also from TLS handshakes. Names only a program
+  on this computer claims never make an allow rule apply (`Answer::claimed`).
+* **Limits** in both directions through WinDivert (LGPL, signed by its author), which the installer
+  offers unticked. Without it: uploads only, with QoS policies, and the app says so.
+* Preset "No encrypted DNS".
+
+Found by running on Windows in CI, not by compiling: a filter session that ends with the process may
+not switch on the events that report held programs; a fast connection moved megabytes before its
+program was looked up (892 KB/s instead of 500 KB/s; now looked up at the first packet).
+
+An independent review of the code then found 14 more, fixed in a3be7ff. The serious ones: bytes
+counted twice when a connection closed while the trace was behind EStats
+(`a_trace_behind_estats_counts_nothing_twice`); block filters that no longer matched after a drive was
+plugged in again; filters no longer repaired after one failed update; programs on network shares held
+without a question; a trace that somebody stopped, or wrote made-up traffic into; `allow` rules by
+domain that ignored subdomains on Windows.
+
+Not done: a real desktop; closing one IPv6 connection by hand; holding before the first packet on
+Linux; QUIC and ECH names.
+
 ## Verification status
 
 | Check | Result |

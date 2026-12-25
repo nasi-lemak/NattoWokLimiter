@@ -9,10 +9,10 @@ on Linux and Windows, from a desktop app, a web dashboard, a CLI or a REST API.
 
 - Live download and upload per app and per connection, with a two-minute graph and sparklines.
   Linux counts every protocol exactly per socket with eBPF (TCP-only without root); Windows counts
-  TCP per connection.
+  TCP and UDP per connection, short ones included.
 - Apps shown with their own name and icon (Linux `.desktop` entries; Windows version info and icon),
   grouped per program, with a SHA-256 fingerprint of the program and an alert when it changes.
-- Connections show the domain the app looked up (from DNS answers on Linux), reverse DNS, and, with a
+- Connections show the domain the app looked up (or, on Linux, asks for in its TLS handshake), reverse DNS, and, with a
   free GeoLite2 or DB-IP Lite database, the country and network owner.
 - "Who does this app talk to": remote hosts per app with bytes, ports and protocols.
 - Usage from the last hour to the last year, per app or overall, with CSV export. A curve up to seven
@@ -22,15 +22,15 @@ on Linux and Windows, from a desktop app, a web dashboard, a CLI or a REST API.
 
 ### Controlling it
 
-- Block, allow, limit (download and upload on Linux, upload on Windows) and data quotas per day, week
+- Block, allow, limit (download and upload; on Windows downloads need the optional packet driver) and data quotas per day, week
   or month, for apps, remote networks, domains, ports and protocols; first matching access rule wins,
   limits and quotas always apply.
 - Rules that apply on a schedule, only on metered networks (phone hotspots, mobile data) or on named
   networks; mark any network metered.
 - Ask before new apps use the network: held until you choose Allow, Allow this time or Block (or
-  either for a while). "Later" keeps them on hold without the question in the way.
+  either for a while), on Windows before the first packet. "Later" keeps them on hold without the question in the way.
 - Close a connection, or block its host or domain, from the connection list.
-- Presets: Hotspot saver, Calm background downloads, Focus hours.
+- Presets: Hotspot saver, Calm background downloads, Focus hours, No encrypted DNS.
 - Every app has a status in words: what restricts it, until when and by which rule. It never claims
   more than is in force: paused, not enforced on this computer, still being applied or refused by the
   firewall is said in the status, in the message after a change and in the header.
@@ -66,7 +66,8 @@ on Linux and Windows, from a desktop app, a web dashboard, a CLI or a REST API.
 ### Known limitations
 
 - macOS: not supported yet (the demo runs).
-- Windows: download limits need a kernel driver (not yet); per-app UDP traffic isn't counted;
-  domain names come from direct lookups of rule domains only.
-- New apps are noticed within a second, so their first packets can pass before "ask" holds them.
-- Encrypted DNS (DNS over HTTPS) hides domain names.
+- Windows: download limits need the packet driver (WinDivert), which the installer offers; tested
+  on Windows Server in CI, not yet on a desktop.
+- Linux: new apps are noticed within a second, so their first packets can pass before "ask" holds
+  them.
+- Encrypted DNS (DNS over HTTPS) hides domain names, except from Linux for most TLS connections.

@@ -26,39 +26,39 @@ pill). A rule is never translated into a broader or narrower one without saying 
 | | Linux (root) | Linux (no root / `--no-ebpf`) | Windows | macOS |
 |---|---|---|---|---|
 | Sockets and owning process | ✔ verified (sock_diag + `/proc`) | ✔ verified | ✔ implemented (IP Helper, TCP + UDP tables, IPv4 + IPv6) | ✘ |
-| Per-app TCP bytes | ✔ verified (eBPF per-socket counters) | ✔ verified (`tcp_info`, payload bytes) | ◐ TCP EStats (needs Administrator; connections seen after start) | ✘ |
+| Per-app TCP bytes | ✔ verified (eBPF per-socket counters) | ✔ verified (`tcp_info`, payload bytes) | ✔ verified (the larger of TCP EStats and the ETW kernel network trace per connection, Administrator; Windows CI: exact counts, also of 3.8 GB sent in 2 s with no events lost). Connections open before the start count from then on. If Windows drops trace events, that is shown as a warning | ✘ |
 | Per-app UDP / QUIC bytes | ✔ verified (eBPF) | ✘ | ✔ verified (ETW kernel network trace, Administrator; Windows CI: exact loopback counts per port): UDP payload bytes per process and port, no headers | ✘ |
-| Short-lived sockets (open and close between samples) | ✔ verified (`short_lived_sockets_are_attributed`) | ✘ | ◐ UDP verified (ETW; Windows CI: a socket closed before any sample is counted; the program is noted at its first datagram); TCP only if open at a sample | ✘ |
+| Short-lived sockets (open and close between samples) | ✔ verified (`short_lived_sockets_are_attributed`) | ✘ | ✔ verified (ETW; Windows CI: TCP connections, IPv4 and IPv6, and UDP sockets closed before any sample are counted exactly; the program is noted at the first data) | ✘ |
 | Machine totals per interface | ✔ verified (`/proc/net/dev`) | ✔ | ✔ implemented (`GetIfTable2`) | ✘ |
 | RTT per connection | ✔ (TCP, `tcp_info`) | ✔ | ✘ | ✘ |
-| DNS names for connections | ✔ verified (answers matched to this machine's own queries; kernel test with forged and unsolicited answers) | lookups only | lookups only | ✘ |
+| DNS names for connections | ✔ verified (answers matched to this machine's own queries; kernel test with forged and unsolicited answers). ◐ encrypted DNS: the site named in the TLS handshake on port 443 (kernel test); not with ECH or QUIC | lookups only | ✔ verified (lookups through Windows' DNS client, from its ETW events; Windows CI: a subdomain is seen). ✘ lookups programs make themselves (encrypted DNS in a browser, `nslookup`) | ✘ |
 | App names and icons | ✔ implemented (`.desktop` entries) | ✔ | ✔ implemented (version info, embedded icon) | ✘ |
 | Network / metered detection | ✔ implemented (NetworkManager over D-Bus) | ✔ | ✔ implemented (connection cost) | ✘ |
 
 Counted bytes differ by source: eBPF counts IP packet sizes (headers and retransmissions included,
-what an ISP meters); `tcp_info` and EStats count TCP payload.
+what an ISP meters); `tcp_info` and Windows count payload.
 
 ## Enforcement
 
 | Rule | Linux | Windows | macOS |
 |---|---|---|---|
-| Block an app | ✔ verified (nftables `socket cgroupv2`, kernel harness) | ◐ Windows Firewall program rule; installation verified in CI, blocking traffic not yet measured; only for programs seen running or given as a full path | ✘ |
-| Block by remote address / port / protocol | ✔ implemented (rendering tested; table loads in the kernel harness) | ✔ implemented (firewall rule) | ✘ |
+| Block an app | ✔ verified (nftables `socket cgroupv2`, kernel harness) | ✔ verified (Windows Filtering Platform; Windows CI: TCP and UDP, IPv4 and IPv6, and a connection to the internet); by program file, so for programs seen running or given as a full path | ✘ |
+| Block by remote address / port / protocol | ✔ implemented (rendering tested; table loads in the kernel harness) | ✔ verified (network and port range out, local port in; Windows CI) | ✘ |
 | Block by user (`uid`) | ✔ implemented (`meta skuid`) | ✘ | ✘ |
-| `allow` before a later `block` (first match wins) | ✔ implemented (rule order kept in the table) | ✘ Windows Firewall applies blocks first; the block is **not installed** and reported | ✘ |
-| Download limit per app | ✔ verified (policing, 1 MB/s within ±15 % in the kernel harness) | ✘ (needs a packet driver) | ✘ |
-| Upload limit per app | ✔ verified (queued with tc HTB; TCP and UDP 1 MB/s within ±15 %, no send errors, in the kernel harness; policing on interfaces with their own queueing) | ◐ QoS throttle; installation verified in CI, rate not yet measured; applies per program, so a rule matching N programs allows N × the rate (A-35) | ✘ |
-| Global limit (no app) | ✔ implemented | ✘ upload reported; download ✘ | ✘ |
+| `allow` before a later `block` (first match wins) | ✔ implemented (rule order kept in the table) | ✔ verified (filter weights follow the rule order; Windows CI). The filters are also compared with the rule engine for generated rules and connections. An allow doesn't open what Windows Firewall itself blocks | ✘ |
+| Download limit per app | ✔ verified (policing, 1 MB/s within ±15 % in the kernel harness) | ✔ verified with the packet driver (Windows CI: a real HTTPS download with a 500 KB/s limit ran at 481–484 KB/s, two downloads of one app together at 479 KB/s; other apps not slowed). ✘ without it (reported) | ✘ |
+| Upload limit per app | ✔ verified (queued with tc HTB; TCP and UDP 1 MB/s within ±15 %, no send errors, in the kernel harness; policing on interfaces with their own queueing) | ◐ With the packet driver: kept, but TCP doesn't use all of it (Windows CI: 231–241 KB/s of 300 KB/s; datagrams 291–296 KB/s). Without the driver a QoS throttle: installation verified in CI, rate not measured; per program, so a rule matching N programs allows N × the rate (A-35) | ✘ |
+| Global limit (no app) | ✔ implemented | ✔ verified with the packet driver (Windows CI: 1990–2019 KB/s of 2000 KB/s). ✘ without the driver (reported) | ✘ |
 | Quota (block when used up) | ✔ implemented (engine tested; enforcement = block) | ✔ implemented (enforcement = block both directions) | ✘ |
-| Quota (slow down when used up) | ✔ verified: becomes a limit rule; end to end with the daemon in a private network namespace, a 500 kB/s `then` measured 567 kB/s, full speed again once removed. Only sockets opened after the app was placed slow down (see the limit row below) | ◐ becomes a QoS throttle: uploads only, per program (A-35); a download `then` is reported as not enforced | ✘ |
-| Domain rule | ◐ addresses from DNS answers and lookups (see limits) | ◐ addresses from lookups only | ✘ |
+| Quota (slow down when used up) | ✔ verified: becomes a limit rule; end to end with the daemon in a private network namespace, a 500 kB/s `then` measured 567 kB/s, full speed again once removed. Only sockets opened after the app was placed slow down (see the limit row below) | ✔ implemented with the packet driver (becomes a limit). ◐ Without it a QoS throttle: uploads only, per program (A-35); a download `then` is reported as not enforced | ✘ |
+| Domain rule | ◐ addresses from DNS answers, TLS handshakes and lookups (see limits) | ◐ addresses from the DNS client's events and lookups (see limits) | ✘ |
 | Schedules, metered / named networks | ✔ implemented (engine; platform-independent) | ✔ implemented | — |
-| Ask before a new app connects | ◐ held from the next sample (≤ 1 s); the connection that triggered it is closed | ◐ same; only IPv4 TCP connections can be closed | ✘ |
-| Already-open connections when a block applies | ✔ implemented (closed via sock_diag destroy) | ◐ IPv4 TCP closed; IPv6 and UDP flows continue until they end | ✘ |
-| Already-open connections when a limit applies | ✘ sockets created before the process was placed aren't limited | ✘ | ✘ |
-| New process of a limited/blocked app | ◐ placed when it starts (process events): blocked with no sample in between in the kernel test; a connection in the same instant can slip; next sample (≤ 1 s) without process events (containers) | ◐ firewall applies by program path at connect time once the rule is installed | ✘ |
-| Essential traffic never blocked | ✔ verified (DHCP, DHCPv6, ND/RA, MLD, PMTU; API port on loopback) | ✘ (Windows Firewall rules are scoped to programs/addresses the user named) | — |
-| Loopback | excluded unless `--include-loopback` | excluded by Windows Firewall rules' scope | — |
+| Ask before a new app connects | ◐ held from the next sample (≤ 1 s); the connection that triggered it is closed | ✔ verified: a program nobody decided about can't send its first packet, and the attempt is reported (Windows CI). Programs that come with Windows and services aren't held unless asked to | ✘ |
+| Already-open connections when a block applies | ✔ implemented (closed via sock_diag destroy) | ✔ verified (Windows checks open connections again; Windows CI: TCP and UDP, IPv4 and IPv6 cut) | ✘ |
+| Already-open connections when a limit applies | ✘ sockets created before the process was placed aren't limited | ✔ implemented with the packet driver | ✘ |
+| New process of a limited/blocked app | ◐ placed when it starts (process events): blocked with no sample in between in the kernel test; a connection in the same instant can slip; next sample (≤ 1 s) without process events (containers) | ✔ filters match the program file, so every process of it from its first packet; limits from the first packets (the socket's owner is looked up as it appears) | ✘ |
+| Essential traffic never blocked | ✔ verified (DHCP, DHCPv6, ND/RA, MLD, PMTU; API port on loopback) | ✔ implemented (the same, as filters above all others) | — |
+| Loopback | excluded unless `--include-loopback` | excluded unless `--include-loopback` (verified) | — |
 | Containers / other network namespaces | ✘ not covered (A-32) | — | — |
 | Forwarded (router) traffic | ✘ host traffic only | ✘ | ✘ |
 
@@ -81,14 +81,43 @@ downloads lose packets. They act on packets that have already crossed the link: 
 sender down, they can't prevent the bytes from arriving. Download queueing (IFB) is in the
 backlog (B-6.2).
 
+### Limits on Windows: the packet driver
+
+Windows itself can only throttle uploads (QoS policies). Everything else needs a driver, and one
+this project could write would need signing by Microsoft. [WinDivert](https://reqrypt.org/windivert.html)
+is such a driver, already signed, under the LGPL. If `WinDivert.dll` and `WinDivert64.sys` (2.2) are in
+nwld's own folder, and only administrators can write there, limits work in both directions:
+
+* While there is at least one limit, every TCP and UDP packet that isn't loopback goes through nwld,
+  which holds back those of limited apps until their limits have room. Without limits nothing is
+  diverted, and if nwld ends, Windows ends the diversion.
+* One rule is one rate, whatever it matches; several limits on the same traffic all hold.
+* A queue holds up to 0.2 s of traffic (at least 24 KB), then drops, which makes TCP senders slow
+  down. Downloads are held back after they crossed the link, as on Linux.
+* Traffic inside the computer (`--include-loopback`) moves in packets of up to 64 KB, too few a
+  second under a limit below about 1 MB/s: TCP then stays well under the limit.
+* Not limited: IP fragments after the first, and protocols other than TCP and UDP.
+* Some antivirus programs flag WinDivert, because malware has used it too, and some games' anti-cheat
+  refuses to run beside it. That is why the installer offers it unticked.
+
+### What domain rules can't do
+
+Domain rules match addresses. Different sites can share one (large hosting companies), so blocking
+one can block another. A name is learned when it is looked up, so the first connection can be over
+before a rule covers its address, except for names a rule spells out, which are looked up ahead. An
+`allow` rule waits until nwld has looked a name up itself, so the first connection to it may still
+be blocked. Encrypted DNS hides names. On Linux the TLS handshake usually still gives the site away;
+with ECH, QUIC, and on Windows, it doesn't. The preset "No encrypted DNS" blocks the well-known
+services so that browsers use the system's DNS; it can't know them all.
+
 ## Safety and recovery
 
 | | Linux | Windows |
 |---|---|---|
-| Atomic policy update | ✔ verified (nftables transaction) | ✔ verified in CI (staged generations: new installed and checked before old removed) |
+| Atomic policy update | ✔ verified (nftables transaction) | ✔ filters: one transaction; QoS policies: staged generations, verified in CI |
 | Previous policy kept when an update fails | ✔ (transaction) | ✔ implemented (new generation removed, old kept) |
-| Detects and repairs external changes | ✔ verified (table checked every 10 s, reinstalled, reported) | ✘ |
-| Cleanup after a crash | ✔ (`ExecStopPost=nwld --clear`) | ◐ service restarts and reinstalls; `nwld --clear` by hand |
+| Detects and repairs external changes | ✔ verified (table checked every 10 s, reinstalled, reported) | ✔ verified (filters checked every 10 s, put back, reported) |
+| Cleanup after a crash | ✔ (`ExecStopPost=nwld --clear`) | ◐ block rules stay in force and the service restarts; what "ask" held and the packet diversion end with the process; `nwld --clear` by hand |
 | Cleanup on uninstall | ✔ (prerm / rpm script) | ✔ verified in CI |
 | Emergency off switch | `nwl pause`, `nwld --clear` | `nwl pause`, `nwld --clear` |
 | Single daemon per state directory | ✔ verified | ✔ implemented |
@@ -105,4 +134,4 @@ claimed as supported.
 * **Linux**: cgroup v2; nftables with `socket cgroupv2` (Linux 5.13+) for app rules (probed at
   start; without it app rules are reported as not enforced); root for enforcement and eBPF
   counters.
-* **Windows**: Windows 10 or 11, run as the service (LocalSystem) for enforcement and EStats.
+* **Windows**: Windows 10 or 11, run as the service (LocalSystem) for enforcement and per-app counts; limits on downloads need the packet driver (above).

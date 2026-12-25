@@ -49,11 +49,11 @@ There are three front ends over the same daemon:
 
 | Feature | Linux | Windows |
 |---|---|---|
-| Live per-app download/upload rates, session totals | ✅ every protocol incl. UDP/QUIC, exact per socket (eBPF; TCP-only fallback without root) | ✅ TCP (EStats) and UDP/QUIC (ETW, payload bytes), run as Administrator |
-| Traffic of short-lived sockets and processes (a 30 ms `getent`) still credited | ✅ eBPF | ❌ |
+| Live per-app download/upload rates, session totals | ✅ every protocol incl. UDP/QUIC, exact per socket (eBPF; TCP-only fallback without root) | ✅ TCP and UDP/QUIC, payload bytes (EStats and ETW), run as Administrator |
+| Traffic of short-lived sockets and processes (a 30 ms `getent`) still credited | ✅ eBPF | ✅ ETW |
 | Connection list: owner, state, rates, RTT, which rule applies | ✅ | ✅ (no RTT yet) |
-| Block an app / network / port (in, out or both) | ✅ nftables | ✅ Windows Firewall |
-| Bandwidth limits per app or network, download **and** upload | ✅ uploads queued (tc), downloads policed (nftables) | ⚠️ upload only (QoS policy) |
+| Block an app / network / port (in, out or both), first matching rule wins | ✅ nftables | ✅ Windows Filtering Platform |
+| Bandwidth limits per app or network, download **and** upload | ✅ uploads queued (tc), downloads policed (nftables) | ✅ both queued, with the optional packet driver (WinDivert); without it uploads only (QoS policy) |
 | Data quotas per day/week/month, warning at 80%, block or slow down when reached | ✅ | ✅ |
 | Schedules: rules active on chosen days and times (overnight windows too) | ✅ | ✅ |
 | Network rules: apply only on metered networks (phone hotspots, mobile data) or on named networks; mark any network metered | ✅ via NetworkManager | ✅ connection cost (untested) |
@@ -62,7 +62,7 @@ There are three front ends over the same daemon:
 | Usage history per app per day (400 days) | ✅ | ✅ |
 | Traffic history graphs, whole machine or one app: last hour to last year, CSV export | ✅ | ✅ |
 | "New app used the network" events | ✅ | ✅ |
-| Ask before new apps go online: held (blocked) until you answer Allow / Allow this time / Block, in the app or from notification buttons. Noticed within a second, so the first packets can get through | ✅ | ✅ |
+| Ask before new apps go online: held (blocked) until you answer Allow / Allow this time / Block, in the app or from notification buttons | ✅ noticed within a second, so the first packets can get through | ✅ held before the first packet |
 | Traffic spike detection ("Dropbox is uploading at 8 MB/s, usually 12 kB/s") | ✅ | ✅ |
 | Desktop notifications for new apps, spikes, quotas and enforcement problems, each switchable | ✅ | ✅ |
 | Tray icon: live speed meter, pause/resume all rules, close to tray | ✅ StatusNotifierItem (no GTK) | ✅ native |
@@ -71,11 +71,11 @@ There are three front ends over the same daemon:
 | Pause all rules with one click (traffic still counted; a restart resumes) | ✅ | ✅ |
 | Edit rules in place, undo any change (quota usage included after a delete), quota progress on each app and in the tray | ✅ | ✅ |
 | Backup and restore of rules and network choices (replace or merge; drop the file on the window) | ✅ | ✅ |
-| Presets: "Hotspot saver", "Calm background downloads", "Focus hours" (one click, removable) | ✅ | ✅ |
+| Presets: "Hotspot saver", "Calm background downloads", "Focus hours", "No encrypted DNS" (one click, removable) | ✅ | ✅ |
 | Program fingerprints (SHA-256): an event and notification when an app's program changes, updated or replaced | ✅ | ✅ |
-| Domain names from DNS answers on connections; rules by domain (`doubleclick.net`, `*.ads.example`) | ✅ watches DNS answers (root) | ⚠️ exact domains only (looked up directly) |
+| Domain names from DNS answers on connections; rules by domain (`doubleclick.net`, `*.ads.example`) | ✅ watches DNS answers, and the site TLS connections ask for (root) | ✅ watches lookups through Windows' DNS client (Administrator); not those a browser makes over encrypted DNS |
 | Country and network owner of remote hosts, from a free GeoLite2 or DB-IP Lite database you install | ✅ | ✅ |
-| Per-connection actions: close it, block its host for the app or for everyone | ✅ (sock_diag destroy) | ⚠️ close: IPv4 TCP only |
+| Per-connection actions: close it, block its host for the app or for everyone | ✅ (sock_diag destroy) | ⚠️ close: IPv4 TCP only (a block also cuts IPv6 and UDP) |
 | Apps shown with their own name and icon ("Firefox Web Browser") | ✅ from `.desktop` entries | ✅ from the program's version info and icon |
 | Start with login, in the tray (opt-in, per user, no admin rights) | ✅ XDG autostart | ✅ (macOS: LaunchAgent) |
 | Desktop app, web dashboard, REST API, live stream, CLI | ✅ | ✅ |
@@ -87,8 +87,8 @@ it **reports a warning in the UI** instead of silently doing something else.
 
 Status: early (v0.1). The Linux backend is tested end-to-end against a real kernel (see
 `crates/nwl-platform/tests/linux_enforce.rs`: a 1 MB/s limit measures 1.00 MB/s steady state, block
-and cleanup verified). The Windows backend compiles and its rule translation is unit tested, but it
-hasn't been run on a Windows machine yet.
+and cleanup verified). The Windows backend is tested the same way on Windows Server in CI
+(`tests/windows_enforce.rs`), but nobody has used it on a real Windows desktop yet.
 
 ## Quick start
 
@@ -177,7 +177,7 @@ nwl events
 nwl ask [on|off]                 ask before new apps use the network; shows waiting apps
 nwl answer APP allow|once|block [--for 1h]
                                  answer for a waiting app; with --for, ask again after that long
-nwl preset [add|remove NAME]     ready-made rule sets (hotspot-saver, calm-downloads, focus-hours)
+nwl preset [add|remove NAME]     ready-made rule sets (hotspot-saver, calm-downloads, focus-hours, no-encrypted-dns)
 nwl export > backup.json          back up all rules and network choices
 nwl import backup.json [--merge]  restore them (replace, or add what's missing)
 ```
@@ -243,10 +243,15 @@ Off the matching networks a rule behaves as if disabled, like outside its schedu
 
 Rules can name **domains**: `"match": {"domains": ["doubleclick.net"]}` covers `doubleclick.net` and
 its subdomains, `*` makes a glob. A domain stands for the addresses DNS answers gave for it: on Linux
-nwld watches DNS responses (a kernel filter passes only UDP from port 53, so nothing else is read),
-and on every platform it looks up exact domains named in rules once a minute. Connections show the
-domain the app looked up. Encrypted DNS (DNS over HTTPS, used by some browsers) can't be seen, so
-those lookups stay unnamed; a domain rule with no known address yet applies to nothing. A rule
+nwld watches DNS responses, on Windows the lookups Windows' DNS client reports, and on every platform
+it looks up exact domains named in rules once a minute. Connections show the domain the app looked
+up. Encrypted DNS (DNS over HTTPS, used by some browsers) can't be seen. On Linux such a connection is
+still named by the site it asks for in its TLS handshake, unless the browser encrypts that too (ECH)
+or uses QUIC; the first connection to a new address gets through before a rule covers it. The preset
+**No encrypted DNS** makes browsers go back to the system's DNS. What a program merely claims (a TLS
+handshake, a lookup it reports itself) can name and block, but an `allow` rule only applies once nwld
+has looked that name up itself, moments later. A domain rule with no known address yet applies to
+nothing. A rule
 with both `domains` and `remote` needs both: an address the domain resolved to, inside those networks.
 
 **Countries and network owners** come from MaxMind-format databases: GeoLite2 (free account at
@@ -290,8 +295,10 @@ never reaches your ISP, and throttling it breaks local apps.
     limits are queued instead: the table tags each limit's packets with its class of a tc HTB tree
     that nwld puts on every interface still on the kernel's default queueing (others keep policing).
   * **Windows**: sockets come from `GetExtendedTcpTable`/`GetExtendedUdpTable`, bytes from TCP
-    extended statistics, and totals from `GetIfTable2`. Rules become Windows Firewall rules and QoS
-    policies, installed by one PowerShell script and grouped under `NattoWokLimiter`.
+    extended statistics and a trace of the kernel's network events (ETW), and totals from
+    `GetIfTable2`. Rules become filters of the Windows Filtering Platform, which Windows Firewall is
+    built on too, in a sublayer of their own. Limits go through the WinDivert packet driver if it is
+    installed; otherwise upload limits become QoS policies.
   * **Simulated**: demo apps and traffic that obey the installed rules, for trying things out and
     developing the UI.
 * **`nwld`**: the daemon. It runs the sampling loop, persists state, resolves host names in the
@@ -369,10 +376,11 @@ exactly are reported per rule (`nwl status`, `nwl rules`, and in the app), never
   through, and where process events are unavailable (most containers) rules apply from the next
   sample (1 s). Connections opened before a block are closed when it applies. Ask mode notices new
   apps at the next sample.
-* **Windows**: no download limits yet (they need a packet driver). Windows Firewall applies block
-  rules before allow rules, so a `block` that an earlier `allow` overlaps isn't installed (it's
-  reported). Byte counters cover TCP only. Real-desktop testing is still to do
-  ([docs/TESTING-WINDOWS.md](docs/TESTING-WINDOWS.md)).
+* **Windows**: download limits, and limits for everything together, need the packet driver, which
+  the installer offers (unticked: some antivirus and anti-cheat programs object to WinDivert). While
+  there are limits, all TCP and UDP traffic passes through `nwld`. Counted bytes are payload,
+  without headers. An `allow` rule here doesn't open what Windows Firewall itself blocks.
+  Real-desktop testing is still to do ([docs/TESTING-WINDOWS.md](docs/TESTING-WINDOWS.md)).
 * **Recovery**: `nwl pause` lifts every rule; `sudo nwld --clear` (with the service stopped)
   removes everything NattoWok Limiter installed.
 * **macOS**: not supported yet (`--demo` works).
@@ -380,14 +388,15 @@ exactly are reported per rule (`nwl status`, `nwl rules`, and in the app), never
 ## Roadmap
 
 See [docs/ROADMAP.md](docs/ROADMAP.md). The big ones: enforcement in eBPF (instant classification,
-true shaping and priorities), a Windows packet driver for download limits,
-per-network rule profiles, and fingerprint-pinned rules.
+true shaping and priorities), asking before the first packet on Linux too, per-network rule
+profiles, and fingerprint-pinned rules.
 
 ## Development
 
 ```sh
 cargo test                       # unit + API tests, no privileges needed
 sudo -E NWL_E2E=1 cargo test -p nwl-platform --test linux_enforce      # real-kernel enforcement test
+NWL_E2E=1 cargo test -p nwl-platform --test windows_enforce            # the same on Windows, as Administrator
 cargo clippy --all-targets
 cargo clippy --all-targets --target x86_64-pc-windows-msvc            # check the Windows backend from Linux
 cargo run -p nwld -- --demo      # daemon with simulated traffic

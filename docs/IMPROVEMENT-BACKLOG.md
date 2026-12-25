@@ -135,8 +135,7 @@ on a *failed* install is unit-reasoned, not yet forced in CI.
 
 **B-5.3 Reconciliation and drift repair** · P0 · Evidence: A-13 ·
 Acceptance: external removal or change of installed policy detected and repaired, and reported ·
-Status: done for Linux (fe90f83); not started for Windows · Verified: kernel ·
-Limits: Windows: a rule deleted by hand returns only after the next rule change.
+Status: done (fe90f83; Windows filters 3225c0c, not its QoS policies) · Verified: kernel, CI-Win.
 
 **B-5.4 Crash recovery and cleanup** · P0 · Evidence: A-33, A-34, A-43 ·
 Acceptance: crash, SIGKILL, package removal, uninstall leave nothing behind (or the service
@@ -233,28 +232,29 @@ clear); packages CI checks the tree appears under the hardened unit and goes wit
 **B-7.1 Safe rule installation** · P0 · Evidence: A-01, A-08, A-36 · Status: done (3ccfc74) ·
 Verified: unit, CI-Win.
 
-**B-7.2 Precedence (allow before block)** · P0 · Evidence: A-09 · Acceptance: never broader or
-narrower than written · Status: partial: overlapping blocks not installed and reported; true
-first-match needs WFP (B-7.4) · Verified: unit.
+**B-7.2 Precedence (allow before block)** · P0 · Evidence: A-09 · Status: done (3225c0c): WFP
+filters weighted in rule order · Verified: unit (compared with the rule engine), CI-Win.
 
-**B-7.3 Unseen programs, per-program QoS rate** · P1 · Evidence: A-18, A-35 · Status: partial:
-reported per rule; known programs persist across restarts (a773b73); per-rule shared rate
-not possible with QoS policies · Verified: unit.
+**B-7.3 Unseen programs, per-program QoS rate** · P1 · Evidence: A-18, A-35 · Status: done with the
+packet driver (one rate per rule); without it reported per rule. Block rules by name still need the
+program to have been seen once, or a full path · Verified: unit, CI-Win.
 
-**B-7.4 Native APIs (WFP, ETW, Firewall COM, QoS)** · P1 · Acceptance: evaluation written;
-UDP/QUIC accounting via ETW; WFP for first-connection authorization and precedence; download limits
-(WinDivert or a signed WFP callout, only if justified) · Status: partial: UDP accounting via a
-real-time ETW session on Microsoft-Windows-Kernel-Network (events 42/43/58/59, filtered by event
-id): payload bytes per process and local port, short-lived sockets reported once after they close,
-the program noted at the first datagram so an exited process is still named, a pid reused by
-another program left unattributed; sessions named per process, stale ones from a crashed daemon
-stopped at start. WFP and download limits not started · Verified: unit (event parsing, counter
-hand-out, gone sockets); Windows CI test `udp_bytes_are_counted_per_process` (loopback, exact
-byte counts per port, a socket closed before any sample), green at 6d7906f after it caught
-receives being read by the wrong port · Limits: a driver
-needs EV signing and Microsoft attestation, which the project can't do without the owner.
+**B-7.4 Native APIs (WFP, ETW, packet driver)** · P1 · Status: done:
 
-**B-7.5 Close connections over IPv6** · P2 · Status: not started (`SetTcpEntry` is IPv4 only).
+* blocking, first match wins, ask before the first packet, repair: WFP from user mode (3225c0c);
+* UDP and TCP counts: a real-time ETW session on Microsoft-Windows-Kernel-Network, payload bytes per
+  connection, short ones reported once after they close, the program noted at the first data, a pid
+  reused by another program left unattributed (029ef9c, eee02c4);
+* names: the DNS client's ETW events (eee02c4);
+* limits in both directions: WinDivert, optional (ece9a4a and after).
+
+Verified: unit; CI-Win `windows_enforce`, `udp_bytes_are_counted_per_process`,
+`short_tcp_connections_are_counted`, `counting_keeps_up_with_fast_transfers`, `lookups_are_seen` ·
+Limits: a driver of our own needs EV signing and Microsoft attestation, which the project can't do
+without the owner.
+
+**B-7.5 Close connections over IPv6** · P2 · Status: partial: a block cuts them (CI-Win); closing one
+by hand is still IPv4 TCP only (`SetTcpEntry`).
 
 **B-7.6 RTT** · P2 · Status: not started (EStats path exists).
 
@@ -332,7 +332,8 @@ enforcement · Verified: unit.
 ## 12. Ask before connecting
 
 **B-12.1 Hold new connections until answered** · P1 · Depends on: B-6.1, B-7.4 · Status: partial:
-sample-based; the triggering connection is now closed (fe90f83). Documented as not first-packet.
+done on Windows, before the first packet (3225c0c; CI-Win). Linux is sample-based; the triggering
+connection is closed (fe90f83). Documented.
 
 **B-12.2 More answers and context** · P2 · Acceptance: once / session / always / this network /
 for a period / block once / block always / advanced; publisher, destination, port, network,
@@ -358,7 +359,7 @@ Status: not started; the service shows them by file name (595d6d1).
 
 **B-13.1 Priorities and fair sharing** · P1 · Depends on: B-6.2 · Status: not started.
 **B-13.2 Global, group, per-connection limits; bursts; guarantees** · P1 · Status: partial
-(global and per-app limits on Linux).
+(global and per-app limits on Linux, and on Windows with the packet driver).
 **B-13.3 Adaptive capacity and presets** · P2 · Status: partial: rule presets exist (static);
 capacity estimation and automatic modes not started.
 
@@ -394,9 +395,14 @@ address and CNAME chains capped · Verified: unit, kernel (forged and unsolicite
 Limits: on-path attackers can still race answers (plain DNS); answers to containers' queries
 aren't believed (they aren't sent by this host).
 **B-15.2 TCP DNS, CNAME chains, TTL, IDN** · P2 · Status: partial (UDP answers with TTL and CNAMEs;
-TCP DNS and IDN display not done).
+on Windows the DNS client's events; TCP DNS and IDN display not done).
+
+**B-15.4 Encrypted DNS** · P1 · Status: partial (ece9a4a): Linux names TLS connections by the site in
+their handshake (kernel test); preset "No encrypted DNS"; names a program only claims never widen an
+allow rule · Not: QUIC, ECH (hidden by design), handshakes on Windows.
+
 **B-15.3 Limits documented** · P1 · Status: partial: README and capability matrix say domain rules
-match addresses; DoH/DoT, CDN and shared-IP limits need their own section.
+match addresses; the matrix has a section on shared addresses, first connections and encrypted DNS.
 
 ## 16–17. Connections and communication map
 

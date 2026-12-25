@@ -11,7 +11,7 @@ see [PLATFORM-CAPABILITIES.md](PLATFORM-CAPABILITIES.md); for who may do what,
                  │                                                                             │
   kernel ──────▶ │  Monitor ──▶ Snapshot ──▶ Engine ──▶ Policy ──▶ Enforcer ──────────────────│──▶ kernel
   (sockets,      │  (sock_diag,             accounting, quotas,     (nftables + cgroups,       │   (firewall,
-   counters)     │   eBPF, IP Helper)       rules, events, store     Windows Firewall + QoS)   │    QoS)
+   counters)     │   eBPF, IP Helper)       rules, events, store     WFP + packet driver/QoS)  │    limits)
                  │                              │                                              │
                  │   sign-in channel ───────────┤ sessions                                     │
                  │   (Unix socket / pipe)       │                                              │
@@ -83,10 +83,16 @@ rule, which the API, CLI and app show (see the capability matrix).
   essential traffic, limits, exhausted quotas, access rules. The table is re-checked every 10 s
   and reinstalled if someone removed or changed it. `clear` deletes the table and returns
   processes to their original cgroups.
-* **Windows**: `winplan` turns rules into firewall rules and QoS policies (data). A fixed script
-  installs them as a new generation (`NattoWokLimiter g<time> …`), checks them, then removes older
-  generations; on failure it removes the new generation and the old one stays. Retries back off
-  up to 60 s.
+* **Windows**: `winplan` turns rules into filters of the Windows Filtering Platform (WFP) and QoS
+  policies (data). `windows/wfp.rs` installs the filters in one transaction, in a sublayer of our
+  own, with weights that follow the rule order; they are persistent, so rules hold while the service
+  restarts. Filters that hold unknown programs for "ask" belong to a session that ends with the
+  process. Filters are re-checked every 10 s. With the packet driver, limits go through
+  `windows/divert.rs`, which queues packets in `shaper` (pure token buckets); without it a fixed
+  script installs QoS policies as a new generation (`NattoWokLimiter g<time> …`), checks them, then
+  removes older ones. Retries back off up to 60 s.
+* **Windows traces** (`windows/etw.rs`): one session on the kernel's network events feeds the byte
+  counts (`tcpetw`, `udpetw`), one on the DNS client names addresses (`dnsetw`).
 * Status tracks the last successful application, since when it has been failing, and gaps.
 
 ## Sign-in and sessions

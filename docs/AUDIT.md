@@ -30,14 +30,14 @@ keeps the evidence.
 | A-07 | fixed (tested) | dff17a3 | FIFO and oversized entries in `untrusted_entries_are_contained` |
 | A-06 | fixed (CI, green at 9595bf0) | a26e5c4 | the service refuses a state folder that is a link or owned by another account, then sets a protected ACL (SYSTEM, Administrators); Windows CI reads the ACL back |
 | A-08 | fixed (CI, green at 9595bf0) | 3ccfc74, 53ff081 | staged generations; Windows CI checks that deleting one rule removes only its objects |
-| A-09 | mitigated | 3ccfc74 | a block an earlier allow may overlap is not installed and reported per rule (no lockout, no silent broadening). Allow-then-block still can't be expressed with Windows Firewall alone |
+| A-09 | fixed (tested) | 3225c0c, eee02c4 | rules are filters of the Windows Filtering Platform with weights in rule order; `filters_decide_what_the_rules_say` compares them with the rule engine, Windows CI connects through an allow above a block (`windows_enforce`) |
 | A-10 | fixed (tested) | 87b1fba, 1b1cf00 | the enforcer runs outside the engine lock on an owned policy copy; re-apply requests coalesced (unit test); periodic saves are serialized under the lock and written after it (`saves_are_prepared_then_written`). Rule changes still save the small rules file under the lock |
 | A-11 | fixed (tested) | fe90f83 | shared runner with deadline and kill |
 | A-12 | fixed (tested) | dff17a3 | `damaged_file_falls_back_to_backup`, `unreadable_without_backup_starts_empty` |
 | A-13 | fixed (tested) | fe90f83 | real-kernel harness deletes the table and checks it is reinstalled and reported |
 | A-14 | fixed (tested) | fe90f83 | real-kernel harness blocks a client in a `\x2d`-escaped cgroup; unusable names become per-rule gaps |
 | A-15 | fixed (tested) | dff17a3 | `second_instance_is_refused`; manual run |
-| A-16 | fixed (tested) | fe90f83, 3ccfc74, acb5c7c | essential-traffic safelist (harness checks it loads); `nwld --clear`; ask mode skips system services unless asked to (`system_services_are_not_held_unless_asked`). Windows has no essential-traffic safelist (its rules only cover what they name) |
+| A-16 | fixed (tested) | fe90f83, 3ccfc74, acb5c7c, 3225c0c | essential-traffic safelist on Linux (harness checks it loads) and Windows (`a_computer_stays_on_the_network`, unit); `nwld --clear`; ask mode skips system services unless asked to (`system_services_are_not_held_unless_asked`) |
 | A-18 | fixed (tested) | 3ccfc74, a773b73 | the engine's persisted known programs go to the Windows plan, so rules cover programs seen before a restart; a program never seen is still reported per rule (an exact path in the rule is installed as is) |
 | A-17 | fixed (tested) | 8cf85cf | answers believed only for this host's own queries; `believes_only_answers_to_our_queries` (real kernel) ignores forged and unsolicited answers; names validated and capped |
 | A-19 | fixed (tested) | 029ef9c, 6d7906f | a real-time ETW session on the kernel network provider counts UDP payload bytes per process and port, including sockets closed between samples; Windows CI sends real loopback UDP and checks exact counts. Needs Administrator (the service has it); headers aren't counted |
@@ -47,7 +47,7 @@ keeps the evidence.
 | A-23 | fixed (tested) | d06165a | quick block and "Block" answer at index 0; `usage_rates_and_app_rules` checks an earlier allow shows the app unblocked |
 | A-24 | fixed (tested) | ec2750e | `schedules_run_while_traffic_cant_be_read` |
 | A-25 | mitigated | e7c67f9 | unchanged files aren't rewritten (`unchanged_state_is_not_rewritten`); quota usage saved every 10 s, history every 5 min and at shutdown. A crash still loses up to 10 s of usage and 5 min of history |
-| A-26 | fixed (tested) | fa97f71 | each direction is decided by the first allow/block rule covering it, used-up quotas first, as nftables does (`each_direction_is_decided_like_the_firewall_does`, simulator test). Windows Firewall blocks win over allows regardless of order; that remains reported per rule |
+| A-26 | fixed (tested) | fa97f71 | each direction is decided by the first allow/block rule covering it, used-up quotas first, as nftables does (`each_direction_is_decided_like_the_firewall_does`, simulator test). On Windows too since 3225c0c |
 | A-27 | fixed (tested) | 7055795 | usage is dropped when the rule under its id matches other traffic, has another period or isn't a quota; a new cap or name keeps it (`usage_stays_with_the_traffic_it_counted`) |
 | A-28 | fixed (tested) | 9b4ac41 | `domains` + `remote` now both must hold: only answers inside the networks are used (`domain_rules_become_addresses`) |
 | A-30 | mitigated | 7ddb6e2 | uploads are queued (tc HTB class per limit, tagged by nftables `meta priority`) on interfaces still on default queueing: kernel harness in its own network namespace measures TCP 1.00–1.04 MB/s and UDP 0.97 MB/s for 1 MB/s with no send errors, leaves a foreign qdisc alone and leaves nothing after clear. Downloads are still policed (no IFB); interfaces with their own queueing keep upload policing, reported in status |
@@ -56,14 +56,14 @@ keeps the evidence.
 | A-29 | mitigated | 964edec | domain rules are resolved again only when the DNS cache gains or loses a name (`cache_and_patterns` checks the generation); answers last at least 5 minutes, so address changes (and nft rebuilds, which reset limit buckets) are rate-bounded. Rebuilds aren't incremental |
 | A-32 | mitigated | f94051a | a rule whose app runs only in another network namespace reports it as not controlled (`apps_only_in_a_container_are_reported`). Containers and forwarded traffic still aren't filtered |
 | A-34 | fixed (CI, green at 9595bf0) | 3ccfc74, 53ff081 | failure actions; uninstall leaves no rules (Windows CI); rules kept over shutdown (needs a real machine to observe) |
-| A-35 | mitigated | 3ccfc74, 352a9d2 | a limit matching several programs is reported per rule ("applies to each of its N programs separately"; `a_limit_on_several_programs_says_each_gets_the_rate`). Splitting the rate isn't done |
+| A-35 | mitigated | 3ccfc74, 352a9d2, ece9a4a | with the packet driver a rule is one rate, whatever it matches (Windows CI: two downloads of one app together). Without it a limit matching several programs is reported per rule ("applies to each of its N programs separately"; `a_limit_on_several_programs_says_each_gets_the_rate`) |
 | A-36 | fixed (CI, green at 9595bf0) | 3ccfc74, 53ff081 | non-ASCII quote marks in the Windows CI path |
 | A-38 | fixed (CI) | ec2750e | `systemd-analyze security` 9.0 → 5.6; the packages CI job checks eBPF and nftables work under the unit (green at ec2750e) |
 | A-39 | fixed | d06165a, ed668e4, e7673ef | `ids_and_sizes_are_bounded`: 2000 rules, 256-byte texts, 256-entry lists; fingerprints only for regular files up to 2 GiB, pipes refused without blocking (`hashes_and_rehashes_on_change`). Per-app state bounded (`per_app_state_is_bounded`, `programs_past_the_limit_are_added_up`): 50,000 known programs and fingerprints (programs whose file is gone are forgotten first, hourly at most), 500 apps waiting for an answer, 1000 programs per history bucket and usage day (the rest added up as "(other programs)", nothing lost), caches pruned to active apps; each limit reached is reported once in the status. Past a limit newer programs aren't remembered, asked about or reported as new: the bound wins over completeness |
 | A-37 | fixed (CI) | dff17a3 | files `0600`; `.deb` CI checks the state directory is `700` |
 | A-40 | fixed (tested) | dff17a3 | entries are scoped to their owner's home |
 | A-41 | mitigated | d06165a | `period_keys` (small step back keeps the period), `a_clock_briefly_far_ahead_keeps_the_history`; DST/time zone untested |
-| A-42 | mitigated | 0880c71 | closed sockets keep their owner's start time; a reused pid leaves the bytes unattributed (`a_reused_pid_is_not_the_old_owner`). Not changed: the microsecond window in cgroup sync between reading a process and moving it, and Windows, which samples only open connections |
+| A-42 | mitigated | 0880c71 | closed sockets keep their owner's start time; a reused pid leaves the bytes unattributed (`a_reused_pid_is_not_the_old_owner`). Not changed: the microsecond window in cgroup sync between reading a process and moving it |
 | A-43 | fixed | 3ccfc74 | `panic = "abort"` in release builds |
 | A-44 | fixed (tested) | d06165a | ids at or above 2^48 are reassigned (`ids_and_sizes_are_bounded`) |
 | A-45 | fixed (tested) | dff17a3 | `control_characters_are_removed` |
@@ -206,8 +206,8 @@ Every other finding is **open**. "(CI)" results are confirmed once the commit's 
   `nattowok.desktop` launcher and a `nattowok` icon (Scanner: `Cargo.toml` `name = "nattowok"`,
   `packaging/linux/nattowok.desktop`). Ports differ (Scanner 7878, Limiter 7657).
 * **G-05** Persistence is whole-file JSON; no migrations framework, no retention controls.
-* **G-06** Windows: download limits, per-app UDP/QUIC, RTT, first-connection authorization need WFP
-  or ETW (see PLATFORM-CAPABILITIES.md).
+* **G-06** Windows: download limits, per-app UDP/QUIC and first-connection authorization needed WFP
+  or ETW, and have them now; RTT is still missing (see PLATFORM-CAPABILITIES.md).
 * **G-07** macOS: only the demo backend; nothing enforced.
 * **G-08** Web dashboard is a canvas (egui): no screen-reader access (still so: eframe doesn't support it in the browser; the desktop app does, untested with a real reader).
 * **G-09** No localization.

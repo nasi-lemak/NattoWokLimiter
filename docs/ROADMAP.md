@@ -14,19 +14,20 @@ trade-offs stay visible.
   device (or EDT pacing from eBPF) would queue them as well.
 - **Priorities (NetBalancer-style).** Low, normal, high, or "only use idle bandwidth" per app. Needs
   shaping, and an estimate of link capacity measured from interface counters.
-- **Windows packet path.** WinDivert or a WFP callout driver for download limits, per-connection
-  limits and allow-exceptions (UDP accounting is done with ETW). Today Windows Firewall applies block rules before allow
-  rules.
+- **Windows packet path.** Done: blocking with the Windows Filtering Platform, all protocols counted
+  with ETW, limits in both directions with the optional WinDivert driver. Next: a driver of our own,
+  if antivirus trouble with WinDivert justifies the signing it needs.
 - **macOS backend.** A Network Extension (content filter) for monitoring and blocking, and `pf` with
   `dummynet` for limits.
 
 ## Firewall experience
 
-- **Ask mode.** Done: new apps are held until answered. Next: hold them from their very first packet
-  (today they are noticed at the next one-second sample), with an eBPF `connect` hook on Linux.
-- **Domain names.** Done: DNS answers name connections and drive domain rules (Linux; exact domains
-  are also looked up directly on every platform). Next: watching DNS on Windows (ETW) and DNS over
-  TCP.
+- **Ask mode.** Done: new apps are held until answered. On Windows they are held from their
+  very first packet. Next: the same on Linux (today they are noticed at the next one-second sample),
+  with an eBPF `connect` hook.
+- **Domain names.** Done: DNS answers name connections and drive domain rules on Linux and Windows,
+  TLS handshakes too on Linux, and a preset blocks encrypted DNS. Next: TLS handshakes on Windows, QUIC,
+  and DNS over TCP.
 - **GeoIP and ASN.** Done for connection details (country and network owner). Next: rules by country
   or network ("block this app outside my country"), turning a country into its address ranges.
 - **Profiles.** Schedules and network conditions are done (rules for metered networks or named

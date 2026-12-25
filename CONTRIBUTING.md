@@ -62,7 +62,7 @@ See "How it works" in the README. In short:
 * `crates/nwl-core`: the platform-independent model and logic (rules, accounting, quotas, history,
   DNS, network conditions, presets, API types). No I/O; most tests live here.
 * `crates/nwl-platform`: what talks to the OS (Linux: sock_diag, eBPF, cgroups, nftables, DNS
-  watching, NetworkManager; Windows: IP Helper, Windows Firewall, QoS, connection profiles).
+  watching, NetworkManager; Windows: IP Helper, ETW, WFP, WinDivert, QoS, connection profiles).
 * `crates/nwld`: the daemon (engine, HTTP API, storage).
 * `crates/nwl`: the CLI. `crates/nwl-gui`: the desktop app and web dashboard; `src/app/` has one module
   per tab.
