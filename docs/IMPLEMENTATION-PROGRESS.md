@@ -349,7 +349,7 @@ screen reader, the desktop build on a real desktop (screenshots are of the web b
 | Slow down after a quota (B-14.2) | green at e969e40 on all four jobs (macOS included); kernel and daemon checks run locally (below) |
 | Dashboard follows the signed-in role | green at 1546fb5 on linux, packages and windows, and at 8ec4b7b on all four jobs; screenshots as admin, member and viewer |
 | Timed answers (B-12.2) | green at 8ec4b7b on all four jobs; engine and JSON tests, the daemon end to end, dashboard screenshots |
-| Flow and interface | local: 220 tests, clippy for Linux, Windows and wasm, screenshots in light and dark; CI pending at b4a0014 |
+| Flow and interface | local: 220 tests, clippy for Linux, Windows and wasm, screenshots in light and dark; CI green at f5e2d72 on all four jobs |
 | Windows real desktop (TESTING-WINDOWS.md) | not run: needs a real machine |
 
 ## Next
