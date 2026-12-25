@@ -10,7 +10,7 @@
 //! | Platform | Monitor | Enforcer |
 //! |----------|---------|----------|
 //! | Linux    | `NETLINK_SOCK_DIAG` + `/proc`, eBPF byte counters | cgroup v2 + nftables |
-//! | Windows  | IP Helper (`GetExtendedTcpTable`, TCP EStats) | Windows Firewall + QoS policies |
+//! | Windows  | IP Helper (`GetExtendedTcpTable`, TCP EStats), ETW | Windows Filtering Platform; WinDivert or QoS policies for limits |
 //! | any      | [`sim::SimulatedMonitor`] (demo data) | [`NullEnforcer`] (monitor only) |
 //!
 //! [`network`] detects which network the machine is on and whether it is

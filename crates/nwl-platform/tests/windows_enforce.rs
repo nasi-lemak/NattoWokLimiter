@@ -417,6 +417,36 @@ mod e2e {
         check(got > least, format!("{what}: {} KB/s", got / 1000));
     }
 
+    /// Loopback with packets of the size real networks have, until dropped.
+    /// Its own are 64 KiB: too few a second under a slow limit for TCP to
+    /// keep to any speed.
+    struct NetworkSizedLoopback;
+
+    impl NetworkSizedLoopback {
+        fn new() -> Self {
+            Self::mtu("1500");
+            NetworkSizedLoopback
+        }
+
+        fn mtu(mtu: &str) {
+            for ip in ["ipv4", "ipv6"] {
+                let args =
+                    ["interface", ip, "set", "subinterface", "1", &format!("mtu={mtu}"), "store=active"];
+                let out = Command::new("netsh").args(args).output().unwrap();
+                println!(
+                    "windows_enforce:   {ip} mtu {mtu}: {}",
+                    String::from_utf8_lossy(&out.stdout).trim()
+                );
+            }
+        }
+    }
+
+    impl Drop for NetworkSizedLoopback {
+        fn drop(&mut self) {
+            Self::mtu("4294967295");
+        }
+    }
+
     fn limits(b: &mut Bench, client: &Path, other: &Path, folder: PathBuf) {
         let app = json(client);
         let options = |include_loopback| EnforcerOptions {
@@ -428,6 +458,7 @@ mod e2e {
         b.enforcer = WindowsEnforcer::new(options(true)).unwrap();
         assert!(b.enforcer.name().contains("packet driver"), "{}", b.enforcer.name());
         let speed = |exe: &Path, to| ask(exe, "download", to).parse::<u64>().unwrap();
+        let sized = NetworkSizedLoopback::new();
         for at in [TCP4, TCP6] {
             step(&format!("limits at {at}"));
             let (bulk, uploads) = bulk_server(at);
@@ -463,6 +494,8 @@ mod e2e {
             b.apply("[]");
             free("after the limits", speed(client, bulk), 20_000_000);
         }
+
+        drop(sized);
 
         step("a real download is limited");
         b.enforcer.clear().unwrap();

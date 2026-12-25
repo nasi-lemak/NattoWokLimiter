@@ -21,15 +21,12 @@ const SECOND: u64 = 1_000_000_000;
 const BURST: f64 = 0.05;
 /// ... but at least a few full packets.
 const MIN_BURST: f64 = 4.0 * 1500.0;
-/// How long a queue may get, as time at the slowest of its limits.
+/// How long a queue may get, as time at the slowest of its limits. Longer,
+/// and TCP takes waiting packets for lost ones and sends them again.
 const MAX_WAIT: f64 = 0.3;
 /// ... but at least this many bytes, so that slow limits don't lose nearly
 /// everything.
 const MIN_QUEUE: usize = 16 * 1500;
-/// ... and at least this many packets, whatever their size: Windows hands
-/// over up to 64 KiB at once, and TCP stalls until a timeout if fewer than
-/// three packets follow a lost one.
-const MIN_PACKETS: usize = 8;
 /// All queues together.
 const MAX_QUEUED: usize = 32 << 20;
 
@@ -136,7 +133,8 @@ impl<P> Shaper<P> {
             }
         };
         let room = ((slowest * MAX_WAIT) as usize).max(MIN_QUEUE);
-        let full = self.queues[i].bytes + size > room && self.queues[i].packets.len() >= MIN_PACKETS;
+        // One packet always fits: some are larger than a slow queue.
+        let full = self.queues[i].bytes + size > room && !self.queues[i].packets.is_empty();
         if full || self.queued + size > MAX_QUEUED {
             self.dropped += 1;
             return None;
@@ -384,13 +382,6 @@ mod tests {
         assert!(order.is_sorted());
         assert!((200 * MS..400 * MS).contains(&now), "the last one waited {} ms", now / MS);
         assert_eq!((s.queued, s.queues.len()), (0, 0));
-
-        // Large packets at a low rate: enough of them for TCP to keep going.
-        s.set_classes(&HashMap::from([(A, 300_000)]), now);
-        for i in 0..100 {
-            s.push(&[A], 65_535, i);
-        }
-        assert_eq!(s.queued, MIN_PACKETS * 65_535);
     }
 
     #[test]
