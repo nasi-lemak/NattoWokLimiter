@@ -456,8 +456,7 @@ mod e2e {
     }
 
     /// Loopback with packets of the size real networks have, until dropped.
-    /// Its own are 64 KiB: too few a second under a slow limit for TCP to
-    /// keep to any speed.
+    /// Its own are 64 KiB.
     struct NetworkSizedLoopback;
 
     impl NetworkSizedLoopback {
@@ -496,7 +495,7 @@ mod e2e {
         b.enforcer = WindowsEnforcer::new(options(true)).unwrap();
         assert!(b.enforcer.name().contains("packet driver"), "{}", b.enforcer.name());
         let speed = |exe: &Path, to| ask(exe, "download", to).parse::<u64>().unwrap();
-        let sized = NetworkSizedLoopback::new();
+        let mut sized = Some(NetworkSizedLoopback::new());
         for at in [TCP4, TCP6] {
             step(&format!("limits at {at}"));
             let (bulk, uploads) = bulk_server(at);
@@ -533,9 +532,9 @@ mod e2e {
             near("everything together", speed(other, bulk), 2_000_000);
             b.apply("[]");
             free("after the limits", speed(client, bulk), 20_000_000);
+            // The second round with loopback's own size.
+            sized.take();
         }
-
-        drop(sized);
 
         step("a real download is limited");
         b.enforcer.clear().unwrap();

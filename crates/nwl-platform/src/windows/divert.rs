@@ -12,7 +12,7 @@
 //! LocalSystem.
 
 use super::{image_path, query_table, rows};
-use crate::shaper::{classes, classes_in, headers, packet_len, Class, Headers, Shaper};
+use crate::shaper::{classes, classes_in, headers, packet_len, split, Class, Headers, Shaper};
 use crate::{Error, Result};
 use nwl_core::model::{ConnKey, Connection, Direction, ProcessInfo, Protocol, TcpState};
 use nwl_core::rules::{Action, MatchCtx, RuleSet};
@@ -57,6 +57,12 @@ impl Address {
 
     fn outbound(&self) -> bool {
         self.bits & 1 << 17 != 0
+    }
+
+    /// For a packet whose IP and TCP checksums are filled in.
+    fn with_checksums(mut self) -> Self {
+        self.bits |= 1 << 21 | 1 << 22;
+        self
     }
 
     fn loopback(&self) -> bool {
@@ -439,14 +445,25 @@ fn receive_loop(handle: &Handle, shared: &Shared) {
                 pass_addresses.push(*address);
                 continue;
             }
-            let p = Packet { data: packet.into(), address: *address };
-            let back = locked(&shared.shaper).push(&classes, len, p);
-            match back {
-                Some(p) => {
-                    pass.extend_from_slice(&p.data);
-                    pass_addresses.push(p.address);
+            let mut shaper = locked(&shared.shaper);
+            // The limits are just being lifted: on with it, whole.
+            if !shaper.limits(&classes) {
+                pass.extend_from_slice(packet);
+                pass_addresses.push(*address);
+                continue;
+            }
+            waiting = true;
+            match split(packet) {
+                Some(parts) => {
+                    let address = address.with_checksums();
+                    for part in parts {
+                        let size = part.len();
+                        shaper.push(&classes, size, Packet { data: part.into(), address });
+                    }
                 }
-                None => waiting = true,
+                None => {
+                    shaper.push(&classes, len, Packet { data: packet.into(), address: *address });
+                }
             }
         }
         handle.send(&pass, &pass_addresses);

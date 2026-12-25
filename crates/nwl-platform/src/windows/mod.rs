@@ -1206,11 +1206,17 @@ mod tests {
         // The session needs a moment to reach every process.
         std::thread::sleep(Duration::from_secs(1));
         let name = "api.github.com";
-        let ips: Vec<IpAddr> = (name, 443).to_socket_addrs().unwrap().map(|a| a.ip()).collect();
+        let look_up = || -> Vec<IpAddr> { (name, 443).to_socket_addrs().unwrap().map(|a| a.ip()).collect() };
+        let mut ips = look_up();
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut seen = Vec::new();
         while Instant::now() < deadline {
-            let Some(answers) = watcher.next_within(Duration::from_secs(1)) else { continue };
+            let Some(answers) = watcher.next_within(Duration::from_secs(1)) else {
+                // Again: another test stops a trace of its own, during which
+                // an event can go missing.
+                ips.extend(look_up());
+                continue;
+            };
             if answers.iter().any(|a| a.names[0] == name && ips.contains(&a.ip)) {
                 return;
             }
