@@ -197,12 +197,14 @@ mod e2e {
                         while s.write_all(&buf).is_ok() {}
                         return;
                     }
-                    let (start, mut bytes) = (Instant::now(), 0);
+                    let (start, mut bytes, mut each) = (Instant::now(), 0, [0u64; 9]);
                     while let Ok(n @ 1..) = s.read(&mut buf) {
                         if start.elapsed() < super::client::MEASURE {
                             bytes += n as u64;
+                            each[(start.elapsed().as_millis() / 500) as usize] += n as u64 / 1000;
                         }
                     }
+                    println!("windows_enforce:   KB per half second: {each:?}");
                     let _ = tx.send(bytes / super::client::MEASURE.as_secs());
                 });
             }
@@ -510,7 +512,9 @@ mod e2e {
             free("another app", speed(other, bulk), 20_000_000);
 
             b.apply(&limit(r#""upload":"300KB/s","download":"1MB/s""#, &one));
+            println!("windows_enforce:   {:?}", b.enforcer.describe_limits());
             ask(client, "upload", bulk);
+            println!("windows_enforce:   {:?}", b.enforcer.describe_limits());
             near("upload", uploads.recv_timeout(Duration::from_secs(20)).unwrap(), 300_000);
             near("download beside it", speed(client, bulk), 1_000_000);
 

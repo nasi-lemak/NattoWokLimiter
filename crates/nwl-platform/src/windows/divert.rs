@@ -292,6 +292,13 @@ impl Divert {
         Ok(true)
     }
 
+    /// What the limits did since they began, for tests.
+    pub fn describe(&self) -> String {
+        let Some(r) = &self.running else { return "no limits".into() };
+        let s = locked(&r.shared.shaper);
+        format!("{} packets queued, {} dropped, largest {} bytes", s.passed, s.dropped, s.largest)
+    }
+
     fn start(&self) -> Result<Running> {
         let filter: &[u8] = if self.include_loopback {
             b"(tcp or udp) and !impostor\0"

@@ -57,6 +57,7 @@ jobs:
           NWL_E2E: "1"
           RUST_BACKTRACE: "1"
       - name: Monitoring
+        if: ${{ !cancelled() }}
         run: "cargo test -p nwl-platform --lib -- --nocapture windows::"
         env:
           NWL_E2E: "1"

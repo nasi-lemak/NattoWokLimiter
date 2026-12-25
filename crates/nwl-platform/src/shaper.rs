@@ -94,11 +94,22 @@ pub struct Shaper<P> {
     turn: usize,
     queued: usize,
     pub dropped: u64,
+    /// Packets that had to queue, and the largest of them.
+    pub passed: u64,
+    pub largest: usize,
 }
 
 impl<P> Default for Shaper<P> {
     fn default() -> Self {
-        Self { buckets: HashMap::new(), queues: Vec::new(), turn: 0, queued: 0, dropped: 0 }
+        Self {
+            buckets: HashMap::new(),
+            queues: Vec::new(),
+            turn: 0,
+            queued: 0,
+            dropped: 0,
+            passed: 0,
+            largest: 0,
+        }
     }
 }
 
@@ -144,6 +155,8 @@ impl<P> Shaper<P> {
         q.packets.push_back((size, packet));
         q.bytes += size;
         self.queued += size;
+        self.passed += 1;
+        self.largest = self.largest.max(size);
         None
     }
 

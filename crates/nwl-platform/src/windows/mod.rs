@@ -762,6 +762,12 @@ impl WindowsEnforcer {
         Ok((true, tampered))
     }
 
+    /// What the packet driver did, for tests.
+    #[doc(hidden)]
+    pub fn describe_limits(&self) -> Option<String> {
+        self.divert.as_ref().map(divert::Divert::describe)
+    }
+
     /// Limits by the packet driver. Without it, or while it fails, uploads
     /// are limited by QoS policies and downloads aren't (the plan says so).
     fn update_divert(&mut self, rules: &RuleSet, report: &mut EnforceReport) {
