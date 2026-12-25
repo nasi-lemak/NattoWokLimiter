@@ -15,8 +15,10 @@ mod client;
 mod data;
 mod notify;
 mod prefs;
+mod status;
 mod theme;
 mod tray;
+mod words;
 
 use std::sync::{Arc, Mutex};
 

@@ -5,14 +5,19 @@
 //! Each tab and dialog lives in its own module; they add `impl NwlApp`
 //! blocks, so they share the app's state directly:
 //! * `header`: what surrounds the tabs: status, graph, notices, shortcuts;
-//! * `apps`: Applications, with the limit and data-cap dialogs;
+//! * `apps`: Applications, with the limit and quota dialogs;
 //! * `detail`: one app's details;
 //! * `connections`: connections, remote hosts and connection actions;
-//! * `rules`: rules, the rule form, presets, backup and restore;
-//! * `history`: History and Usage;
+//! * `rules`: the rule list, ready-made rules, backup and restore;
+//! * `form`: the rule form;
+//! * `usage`: how much each app used, over time;
 //! * `events`: the event log;
 //! * `dialogs`: settings, About, the new-app question;
+//! * `input`: speeds, amounts, times and choosing an app;
 //! * `widgets`: small shared pieces (colors, dialogs, app cells, menus).
+//!
+//! What an app's status is, and how rules read, is shared with the tray:
+//! [`crate::status`] and [`crate::words`].
 
 use crate::client::Client;
 use crate::data::{lock, Call, Request, Shared, HISTORY, SPARK};
@@ -36,27 +41,38 @@ mod connections;
 mod detail;
 mod dialogs;
 mod events;
+mod form;
 mod header;
-mod history;
+mod input;
 mod rules;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod ui_tests;
+mod usage;
 mod widgets;
 
 use apps::*;
 use connections::*;
 use events::*;
+use form::*;
+use input::*;
 use rules::*;
+use usage::*;
 use widgets::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Apps,
     Connections,
     Rules,
-    History,
     Usage,
     Events,
+}
+
+impl Tab {
+    /// The live graph is about what these show; elsewhere the speeds do.
+    fn has_graph(self) -> bool {
+        matches!(self, Tab::Apps | Tab::Connections)
+    }
 }
 
 pub struct NwlApp {
@@ -65,18 +81,25 @@ pub struct NwlApp {
     poller: Sender<Request>,
     tab: Tab,
     app_filter: String,
+    app_kind: AppFilter,
     conn_filter: String,
     show_listening: bool,
     expanded: Option<AppId>,
     limit: Option<LimitDialog>,
-    cap: Option<CapDialog>,
+    quota: Option<QuotaDialog>,
     /// The rule form, while it is open.
     form: Option<RuleForm>,
+    /// One closed with something typed in it: can be reopened for a while.
+    closed_form: Option<(Instant, RuleForm)>,
     rule_filter: String,
     /// The rule another view pointed to: scrolled to and outlined for a
     /// moment.
     shown_rule: Option<(u64, Instant)>,
-    usage_days: usize,
+    /// The Usage tab: the time and app looked at, search and sorting.
+    span: Span,
+    usage_app: Option<AppId>,
+    usage_filter: String,
+    usage_sort: Sort<UsageCol>,
     show_settings: bool,
     show_about: bool,
     show_shortcuts: bool,
@@ -89,6 +112,7 @@ pub struct NwlApp {
     /// screen, not with what has arrived: that would ask again every frame
     /// until the answer is there.
     asked_history: Option<(Range, Option<AppId>)>,
+    asked_days: usize,
     asked_remotes: Option<AppId>,
     /// "Later" on the new-app card: apps first seen up to then (unix ms)
     /// are only counted in a notice.
@@ -113,9 +137,6 @@ pub struct NwlApp {
     show_capabilities: bool,
     /// Image URIs of app icons registered with egui.
     icon_uris: std::collections::HashMap<AppId, String>,
-    history_range: Range,
-    /// App the History tab is filtered to; `None` for all traffic.
-    history_app: Option<AppId>,
     /// The tray icon, where the desktop has a tray.
     tray: Option<crate::tray::Tray>,
     /// The window is hidden to the tray.
@@ -162,22 +183,26 @@ impl NwlApp {
         tray: Option<crate::tray::Tray>,
         start_hidden: bool,
     ) -> Self {
-        let _ = poller.send(Request::Usage(30));
         Self {
             client,
             data,
             poller,
             tab: Tab::Apps,
             app_filter: String::new(),
+            app_kind: AppFilter::All,
             conn_filter: String::new(),
             show_listening: false,
             expanded: None,
             limit: None,
-            cap: None,
+            quota: None,
             form: None,
+            closed_form: None,
             rule_filter: String::new(),
             shown_rule: None,
-            usage_days: 30,
+            span: Span::Day,
+            usage_app: None,
+            usage_filter: String::new(),
+            usage_sort: None,
             show_settings: false,
             show_about: false,
             show_shortcuts: false,
@@ -186,6 +211,7 @@ impl NwlApp {
             hidden_notices: Default::default(),
             ask_later: 0,
             asked_history: None,
+            asked_days: 0,
             asked_remotes: None,
             event_filter: EventFilter::All,
             event_search: String::new(),
@@ -203,8 +229,6 @@ impl NwlApp {
             show_presets: false,
             tester: None,
             show_capabilities: false,
-            history_range: Range::Day,
-            history_app: None,
             tray,
             hidden: start_hidden,
             startup_check: start_hidden.then(Instant::now),
@@ -233,32 +257,27 @@ impl NwlApp {
         self.shown_rule = Some((id, Instant::now()));
     }
 
-    /// Runs one API call in the background; the outcome shows as a toast and
-    /// the views refresh.
-    /// Deleting a rule can be undone: the toast offers to put it back, with
-    /// its id, at its place in the list.
+    /// Runs one API call in the background; the outcome shows as a toast,
+    /// with "Undo" where the poller knows what reverses it, and the views
+    /// refresh.
     fn act(&self, method: &'static str, path: &str, body: Option<Value>, done: &str) {
-        let mut call = Call::new(method, path, body, done);
-        if method == "DELETE" {
-            call.undo = self.undo_delete(path).map(Box::new);
-        }
-        let _ = self.poller.send(Request::Call(call));
+        let _ = self.poller.send(Request::Call(Call::new(method, path, body, done)));
     }
 
-    fn undo_delete(&self, path: &str) -> Option<Call> {
-        let id: u64 = path.strip_prefix("/api/rules/")?.parse().ok()?;
-        let d = lock(&self.data);
-        let index = d.rules.iter().position(|r| r.id == id)?;
-        let rule = serde_json::to_value(&d.rules[index]).ok()?;
-        let name =
-            if d.rules[index].name.is_empty() { format!("rule #{id}") } else { d.rules[index].name.clone() };
-        Some(Call::new("POST", format!("/api/rules?index={index}"), Some(rule), format!("Restored {name}")))
+    /// Like [`act`](Self::act) for a POST that changes many rules: "Undo"
+    /// puts all of them back.
+    fn act_bulk(&self, path: &str, body: Option<Value>, done: &str) {
+        let call = Call { bulk: true, ..Call::new("POST", path, body, done) };
+        let _ = self.poller.send(Request::Call(call));
     }
 
     /// Pauses or resumes all rules in the daemon.
     pub fn set_paused(&self, paused: bool) {
         let done = if paused { "All rules paused" } else { "Rules resumed" };
-        self.act("POST", "/api/pause", Some(json!({ "paused": paused })), done);
+        let mut call = Call::new("POST", "/api/pause", Some(json!({ "paused": paused })), done);
+        let back = Call::new("POST", "/api/pause", Some(json!({ "paused": !paused })), "As it was");
+        call.undo = Some(Box::new(back));
+        let _ = self.poller.send(Request::Call(call));
     }
 
     /// The open tab's content, or help when the daemon isn't answering.
@@ -277,12 +296,6 @@ impl NwlApp {
             Tab::Apps => self.apps_tab(ui),
             Tab::Connections => self.connections_tab(ui),
             Tab::Rules => self.rules_tab(ui),
-            Tab::History => {
-                egui::ScrollArea::vertical()
-                    .id_salt("history-scroll")
-                    .show(ui, |ui| self.history_tab(ui))
-                    .inner
-            }
             Tab::Usage => {
                 egui::ScrollArea::vertical().id_salt("usage-scroll").show(ui, |ui| self.usage_tab(ui)).inner
             }
@@ -324,13 +337,13 @@ impl NwlApp {
         ui.add_space(36.0);
         ui.vertical_centered(|ui| {
             ui.set_max_width(560.0);
-            ui.heading("Can't reach the NattoWok service");
+            ui.heading("The NattoWok service isn't answering");
             ui.add_space(6.0);
-            ui.label(format!(
-                "This app shows what the nwld service sees and asks it to apply your rules, but nothing \
-                 answers at {}.",
-                self.client.base()
-            ));
+            ui.label(
+                "The service (nwld) is what watches the network and enforces your rules; this window only \
+                 shows it. When it stops normally it lifts all blocks and limits, so assume nothing is \
+                 blocked or limited until it is back. Your rules are saved.",
+            );
             ui.add_space(10.0);
             if cfg!(target_arch = "wasm32") {
                 ui.label("nwld stopped after serving this page. Start it again and this page reconnects by itself.");
@@ -360,34 +373,33 @@ impl NwlApp {
             });
             ui.add_space(8.0);
             egui::CollapsingHeader::new("Details").id_salt("disconnected-details").show(ui, |ui| {
+                ui.weak(format!("Nothing answers at {}.", self.client.base()));
                 ui.weak(error);
+                ui.weak("If the service was killed, its rules may still be in place: “sudo nwld --clear” removes them.");
             });
         });
     }
 }
 
-/// The apps offered in the tray: every app with a one-click block or limit
-/// (so it can be undone there), then the busiest by session traffic; sorted
-/// by name so the menu does not reshuffle while it is open.
+/// The apps offered in the tray: the restricted ones (so that can be undone
+/// there), then the busiest by session traffic; sorted by name so the menu
+/// does not reshuffle while it is open.
 fn tray_apps(d: &crate::data::Data) -> Vec<crate::tray::TrayApp> {
-    let mut apps: Vec<&AppView> = d.apps().iter().collect();
-    let quotas = d.overview.as_ref().map(|o| o.quotas.as_slice()).unwrap_or_default();
-    apps.sort_by_key(|a| {
-        let ruled = a.block_rule.is_some() || a.limit_rule.is_some() || app_quota(&a.rules, quotas).is_some();
-        (!ruled, std::cmp::Reverse(a.total_up + a.total_down))
+    let mut apps: Vec<AppRow> = d.apps().iter().map(|a| AppRow::new(d, a)).collect();
+    apps.sort_by_key(|r| {
+        let ruled = crate::status::restricted(&r.status);
+        (!ruled, std::cmp::Reverse(r.view.total_up + r.view.total_down))
     });
     let mut picked: Vec<crate::tray::TrayApp> = apps
         .into_iter()
         .take(crate::tray::MENU_APPS)
-        .map(|a| {
-            let limit = match d.rule(a.limit_rule).map(|r| &r.action) {
-                Some(nwl_core::rules::Action::Limit { download, upload }) => {
-                    download.or(*upload).map(|r| r.0)
-                }
-                _ => None,
-            };
-            let quota = app_quota(&a.rules, quotas).map(quota_text);
-            crate::tray::TrayApp { target: a.into(), down: a.rate_down, up: a.rate_up, limit, quota }
+        .map(|r| crate::tray::TrayApp {
+            down: r.view.rate_down,
+            up: r.view.rate_up,
+            blocked: r.view.blocked,
+            quota: r.status.quota.as_ref().map(crate::status::quota_text),
+            status: r.status,
+            target: r.target,
         })
         .collect();
     picked.sort_by_key(|a| a.target.name.to_lowercase());
@@ -398,8 +410,7 @@ impl NwlApp {
     /// Runs a one-click action (block, limit, ...) on an app.
     fn quick_action(&self, target: &crate::actions::Target, action: &crate::actions::QuickAction) {
         if !lock(&self.data).is_admin() {
-            let note = "Only an administrator can do this; your own rules are in the Rules tab";
-            self.report(Err(note.into()));
+            self.report(Err(NOT_ADMIN.into()));
             return;
         }
         if let Some(r) = crate::actions::request(target, action) {
@@ -540,18 +551,23 @@ impl NwlApp {
                 .inner_margin(egui::Margin::symmetric(side + 2, y))
         };
         egui::Panel::top("header").frame(bar(9)).show(ui, |ui| self.header(ui));
-        egui::Panel::bottom("footer").frame(bar(4)).show(ui, |ui| self.footer(ui));
+        if self.credit_due() {
+            egui::Panel::bottom("footer").frame(bar(4)).show(ui, |ui| self.footer(ui));
+        }
         let page = egui::Frame::new().fill(palette.bg).inner_margin(egui::Margin::same(side));
         egui::CentralPanel::default().frame(page).show(ui, |ui| {
             if lock(&self.data).connected {
                 self.notices(ui);
+            }
+            // Above the graph, so that they stay in place from tab to tab.
+            self.tabs(ui);
+            ui.add_space(8.0);
+            if self.tab.has_graph() && lock(&self.data).connected {
                 crate::theme::card()
                     .inner_margin(egui::Margin { left: 8, right: 10, top: 8, bottom: 6 })
                     .show(ui, |ui| self.traffic(ui));
-                ui.add_space(10.0);
+                ui.add_space(8.0);
             }
-            self.tabs(ui);
-            ui.add_space(8.0);
             self.sync_history_query();
             crate::theme::card().inner_margin(egui::Margin::same(if narrow { 8 } else { 12 })).show(
                 ui,
@@ -563,7 +579,7 @@ impl NwlApp {
         });
         self.rule_form_window(&ctx);
         self.limit_window(&ctx);
-        self.cap_window(&ctx);
+        self.quota_window(&ctx);
         self.settings_window(&ctx);
         self.about_window(&ctx);
         self.shortcuts_window(&ctx);

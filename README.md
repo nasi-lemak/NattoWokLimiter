@@ -1,7 +1,7 @@
 # NattoWok Limiter
 
 **See which apps use your network, then control them.** NattoWok Limiter is a per-application network
-monitor, firewall, bandwidth limiter and data-cap manager in the spirit of NetLimiter, NetBalancer
+monitor, firewall, bandwidth limiter and data quota manager in the spirit of NetLimiter, NetBalancer
 and GlassWire. The goal is to beat all three: it's open, scriptable, cross-platform, and honest
 about what the OS can and can't do. Everything, from the kernel backends to the desktop app, is
 written in Rust.
@@ -30,11 +30,13 @@ $ nwl quota spotify 2GB --per month
 
 There are three front ends over the same daemon:
 
-* **`nattowok-limiter`**, the native desktop app (Rust, egui): live traffic graph, per-app sparklines,
-  one-click block, limit and data cap, each app's rules, hosts and connections beside the list, a
-  connection inspector with host names and RTT, a rules editor that says in words what a rule will do,
-  with schedules and network conditions (e.g. only on a phone hotspot), traffic history graphs from
-  the last hour to the last 90 days with CSV export, data usage per day and an event log. It can start
+* **`nattowok-limiter`**, the native desktop app (Rust, egui): every app with its speed, its status
+  (blocked, limited, quota used up, and by which rule) and buttons to block, limit or give it a quota,
+  for good or for a while; its rules, hosts and connections beside the list; a live graph; a
+  connection inspector with host names and RTT; a rule form that says in words what a rule will do and
+  which other rule gets in its way, with schedules and network conditions (e.g. only on a phone
+  hotspot); usage per app from the last hour to the last year with CSV export; and an event log. Every
+  change can be undone, and nothing is shown as blocked or limited while it isn't. It can start
   with your login, in the tray. Seven color themes (dark, light, Midnight, Forest, Sakura, Paper and
   high contrast), or match the system's light/dark setting; four text sizes; and it can be used with
   the keyboard alone (press **?** for the shortcuts).
@@ -58,7 +60,7 @@ There are three front ends over the same daemon:
 | Host names of remote addresses (reverse DNS, cached, in the background) | ✅ | ✅ |
 | "Who is this app talking to?": remote hosts per app with bytes, ports, protocols | ✅ | ✅ |
 | Usage history per app per day (400 days) | ✅ | ✅ |
-| Traffic history graphs, whole machine or one app: last hour to last 90 days, CSV export | ✅ | ✅ |
+| Traffic history graphs, whole machine or one app: last hour to last year, CSV export | ✅ | ✅ |
 | "New app used the network" events | ✅ | ✅ |
 | Ask before new apps go online: held (blocked) until you answer Allow / Allow this time / Block, in the app or from notification buttons. Noticed within a second, so the first packets can get through | ✅ | ✅ |
 | Traffic spike detection ("Dropbox is uploading at 8 MB/s, usually 12 kB/s") | ✅ | ✅ |
@@ -67,7 +69,7 @@ There are three front ends over the same daemon:
 | Tray quick actions: block, unblock and limit the busiest apps from the menu | ✅ | ✅ |
 | Buttons on notifications: "Block" a new app, "Block" or "Limit to 1 MB/s" on a spike | ✅ | ❌ (plain notifications) |
 | Pause all rules with one click (traffic still counted; a restart resumes) | ✅ | ✅ |
-| Edit rules in place, undo deletes (quota usage included), quota progress on each app and in the tray | ✅ | ✅ |
+| Edit rules in place, undo any change (quota usage included after a delete), quota progress on each app and in the tray | ✅ | ✅ |
 | Backup and restore of rules and network choices (replace or merge; drop the file on the window) | ✅ | ✅ |
 | Presets: "Hotspot saver", "Calm background downloads", "Focus hours" (one click, removable) | ✅ | ✅ |
 | Program fingerprints (SHA-256): an event and notification when an app's program changes, updated or replaced | ✅ | ✅ |
@@ -221,7 +223,7 @@ Every `match` field is optional, and an empty match covers all traffic. Actions:
   whatever access rule matched. Each limit is one shared budget for everything it matches, so several
   limits can stack (per app plus a global cap).
 * `{"type": "quota", "limit": SIZE, "period": "day" | "week" | "month", "direction": ...}` counts the
-  traffic it matches in local calendar periods. Once the cap is reached, that traffic is blocked until
+  traffic it matches in local calendar periods. Once it is used up, that traffic is blocked until
   the next period, or, with `"then_limit": RATE`, slowed to that rate instead (in the quota's direction).
 
 A `schedule` makes a rule apply only inside a weekly window, in local time. Without `days` it applies
@@ -342,7 +344,7 @@ installs rules and reads traffic counters keeps root. Details:
 | GET/PUT | `/api/network` | the current network; `{"metered": true \| false \| null}` overrides detection for it |
 | GET | `/api/quotas` | quota usage in the current period |
 | GET | `/api/usage?days=N` | per-app bytes per day |
-| GET | `/api/usage.csv?days=N` | the same as a CSV download |
+| GET | `/api/usage.csv?days=N&app=PATH` | the same as a CSV download, for all apps or one |
 | GET | `/api/history?range=R&app=PATH` | traffic per point over `hour`, `day`, `week`, `month` or `quarter`, plus top apps |
 | GET | `/api/history.csv?range=R&app=PATH` | the same as a CSV download (one row per point and app) |
 | GET | `/api/remotes?app=PATH&limit=N` | remote hosts by traffic this session, for one app or all |

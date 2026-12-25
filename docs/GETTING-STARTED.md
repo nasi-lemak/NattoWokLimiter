@@ -26,17 +26,19 @@ on your computer is changed.
 
 ![The app](screenshot.png)
 
-* **The header** shows whether rules are being applied, the network you're on (click it to mark it
-  metered), and the total download and upload speed. **Pause rules** turns off all blocking and
-  limiting until you resume.
-* **The graph** shows the last two minutes of traffic: blue is download, pink is upload.
-* **Applications** lists every app using the network, busiest first (click a column to sort by it).
-  Click an app to see its rules, which servers it talks to and its open connections.
+* **The header** says whether your rules are in force (**Rules active**, **Rules paused**, **Watching
+  only**…; click it to see what works on this computer) and which network you're on (click it to mark
+  it metered). **Pause rules** turns off all blocking and limiting until you press **Resume rules**.
+* **Applications** is where you do most things. It lists every app using the network, busiest first
+  (click a column to sort by it), with its **status**: no limits, limited, blocked, quota used up,
+  outside its hours. The buttons beside it change that. Click an app to see why it is restricted and
+  by which rule, which servers it talks to and its open connections. The graph above shows the last
+  two minutes: the filled line is download, the plain one upload.
 * **Connections** lists every connection, with the website or server it goes to, its country and
   owner (once you add a free location database, see below).
-* **Rules** holds what you've blocked, limited or capped.
-* **History** shows traffic over the last hour up to the last 90 days, for everything or one app.
-* **Usage** shows data used per app per day.
+* **Rules** holds everything you've blocked, limited or given a quota, in plain words.
+* **Usage** shows how much was used over the last hour up to the last year, and by which app. Click
+  an app to see only that one.
 * **Events** lists what happened: new apps, quotas reached, rule changes. The number on the tab
   counts what's new since you last looked.
 
@@ -44,32 +46,44 @@ If something needs you, such as a rule that can't be applied, it's shown above t
 
 ## Everyday things
 
-**Block an app:** on the Applications tab, click **Block** next to it. Click **Blocked** to unblock.
+**Block an app:** on the Applications tab, click **Block** next to it; **Unblock** lets it back.
+**▾** beside it blocks for 15 minutes to a day, or on a schedule.
 
-**Slow an app down:** click **Limit…**, enter a speed like `1MB/s` for download and/or upload.
+**Slow an app down:** click **Limit…**, tick downloads, uploads or both, and type a number or pick one
+(256 kB/s, 1 MB/s, 5 MB/s). Mind the unit: internet plans are sold in **Mbit/s**, and 8 Mbit/s is
+1 MB/s; both units are in the list, and the dialog shows one in the other. **How long** ends the limit
+by itself. The same button changes or removes it later.
 
-**Cap how much data an app uses:** click **⋯** next to it, then **Cap data…**, and enter an amount
-like `5GB` per month. When it's used up, the app is blocked or slowed down (you choose) until the
-next month. Each app's row shows how much of its cap is used.
+**Give an app a data quota:** click the app, then **Quota…**, and pick an amount per day, week or
+month. When it's used up, the app is blocked or slowed down (you choose) until the next one starts. The
+app's row shows how much is used.
+
+**Find out why an app can't connect:** its status says if something here stops it, and **Why?** leads
+to the rule, with buttons to edit it, turn it off or remove it. If the status says nothing, click the
+app, then **Check whether a rule is why**: it also covers single websites and ports.
+
+**Block or limit at certain hours:** **▾** → **On a schedule…**, or **On a schedule** in any rule.
 
 **Find something:** every list has a search box; press **/** to jump to it.
 
 **Block a website or server:** on the Connections tab, click **⋯** on a connection and choose
 **Block … for this app** or **for all apps**. To block a whole domain (like `doubleclick.net`),
-make a rule with it in the **Domains** field.
+make a rule and open **Only for some websites, ports or networks**.
 
 ![Connection menu](images/connection-menu.png)
 
 **Close a connection:** **⋯** → **Close this connection**. The app usually reconnects; block it to
 keep it out.
 
-**Undo:** deleting or unblocking shows an **Undo** button for a few seconds.
+**Undo:** every change to your rules or settings shows an **Undo** button for a few seconds.
 
-**Edit a rule:** Rules → **Edit** on the rule.
+**Edit a rule:** Rules → **Edit** on the rule. The bottom of the form says in words what the rule will
+do, and warns when another rule gets in its way. If you close it by mistake, **Go back to it** brings
+it back.
 
 ## Ready-made rule sets
 
-Rules → **Presets…**
+Rules → **Ready-made…**
 
 ![Presets](images/presets.png)
 
@@ -82,8 +96,8 @@ You can change or delete their rules afterwards, or remove a whole preset again.
 
 ## On a phone hotspot or mobile data
 
-Rules can apply **only on metered networks**: when making a rule, set **Network** to **Metered
-only**. Linux usually recognizes phone hotspots as metered by itself; on Windows, turn on "Set as
+Rules can apply **only on metered networks**: when making a rule, open **Only for some
+websites, ports or networks** and choose **Metered networks**. Linux usually recognizes phone hotspots as metered by itself; on Windows, turn on "Set as
 metered connection" in the network's settings. If it's detected wrong, click the network name in the
 header and choose **Metered** or **Not metered**; the app remembers this per network.
 
@@ -101,12 +115,12 @@ asked.
 
 ## Settings, themes, keyboard
 
-* **⚙**: asking about new apps, what other accounts may do, and the text size. In the desktop app
-  also which notifications you get (new apps, unusual traffic spikes, quotas, a changed program…),
+* **⚙**: asking about new apps, what other accounts may do, seven color themes (or your system's
+  light/dark setting) and the text size. In the desktop app also which notifications you get (new apps, unusual traffic spikes, quotas, a changed program…),
   and starting the app when you log in.
-* **🎨**: seven color themes, or follow your system's light/dark setting.
-* **Keyboard:** **1**–**6** open the tabs, **/** searches, **N** makes a rule, **Tab** and **Enter**
-  move to a control and use it, **Esc** closes what's open. **?** shows this list.
+* **?**: this guide, what works on this computer, the keyboard shortcuts and the version.
+* **Keyboard:** **1**–**5** open the tabs, **/** searches, **N** makes a rule, **Tab** and **Enter**
+  move to a control and use it, **Esc** closes what's open. The **?** key lists them.
 
 ![Themes](images/themes.png)
 
@@ -132,10 +146,11 @@ ones you don't have.
 
 ## If something isn't right
 
-* **"Can't reach the NattoWok service":** the service isn't running. On Linux click **Start the
+* **"The NattoWok service isn't answering":** the service isn't running, and nothing is blocked or
+  limited until it is. On Linux click **Start the
   service** (it asks for your password) or run `sudo systemctl start nwld`. On Windows, start
   "NattoWok Limiter" in Services, or reinstall.
-* **"Monitor only" in the header:** the service can see traffic but not apply rules, usually because
+* **"Watching only" in the header:** the service can see traffic but not apply rules, usually because
   it doesn't run with administrator/root rights. The installer and packages set this up; if you run
   `nwld` yourself, use `sudo` (Linux) or an Administrator prompt (Windows).
 * **Download limits don't work on Windows:** Windows only lets programs limit uploads without a

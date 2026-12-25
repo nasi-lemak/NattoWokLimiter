@@ -15,6 +15,8 @@ use web_time::Instant;
 
 pub const HISTORY: usize = 120;
 pub const SPARK: usize = 60;
+/// Polls in a row without an answer before the service counts as gone.
+const MISSES: u32 = 3;
 
 #[derive(Default)]
 pub struct Data {
@@ -25,8 +27,12 @@ pub struct Data {
     notify_after: Option<u64>,
     /// The last error from the notification service, if any.
     pub notify_error: Option<String>,
+    /// The service answers. One or two missed answers don't end it: see
+    /// `misses`.
     pub connected: bool,
     pub error: Option<String>,
+    /// Polls without an answer since the last good one.
+    pub misses: u32,
     pub status: Option<Status>,
     pub overview: Option<Overview>,
     /// System-wide `(up, down)` samples, oldest first.
@@ -38,6 +44,8 @@ pub struct Data {
     pub events: Vec<Event>,
     pub usage: Vec<UsageDay>,
     pub usage_days: usize,
+    /// How many days `usage` covers: 0 until it is there.
+    pub usage_got: usize,
     /// Remote hosts of the app whose details are open.
     pub remotes: Vec<RemoteView>,
     pub remotes_app: Option<AppId>,
@@ -46,6 +54,9 @@ pub struct Data {
     pub history_query: Option<(Range, Option<AppId>)>,
     /// Result of the last action, shown as a toast.
     pub toast: Option<(String, bool, Instant)>,
+    /// The rule that action added or changed: if it turns out not to be in
+    /// force, the toast says so.
+    pub toast_rule: Option<u64>,
     /// Outcome of the last rule-form submission, for the form to pick up.
     pub rule_form_result: Option<Result<(), String>>,
     /// The daemon's settings (ask about new apps).
@@ -108,6 +119,20 @@ impl Data {
         self.overview.as_ref().map_or(&[], |o| &o.apps)
     }
 
+    /// Shows a short message that something was done.
+    pub fn say(&mut self, text: &str) {
+        self.toast = Some((text.into(), true, Instant::now()));
+        self.toast_rule = None;
+    }
+
+    /// Why this computer can't (fully) do something, by capability id;
+    /// `None` when it can, or isn't known yet.
+    pub fn cannot(&self, capability: &str) -> Option<String> {
+        let Some(Ok(c)) = &self.capabilities else { return None };
+        let cap = c.enforcement.iter().find(|c| c.id == capability)?;
+        (cap.support == nwl_core::api::Support::No).then(|| cap.detail.clone())
+    }
+
     pub fn rule(&self, id: Option<u64>) -> Option<&Rule> {
         id.and_then(|id| self.rules.iter().find(|r| r.id == id))
     }
@@ -135,6 +160,8 @@ pub enum Request {
     Capabilities,
     /// What a rule change (`RuleChange` JSON) would do, without making it.
     Preview(Value),
+    /// Remove several rules at once, with what to say when it worked.
+    RemoveRules(Vec<u64>, String),
 }
 
 /// An API call made for the user, with what to say when it worked.
@@ -148,6 +175,8 @@ pub struct Call {
     pub rule_form: bool,
     /// What reverses this call, offered as "Undo" once it worked.
     pub undo: Option<Box<Call>>,
+    /// Changes many rules: "Undo" puts all of them back as they were.
+    pub bulk: bool,
 }
 
 impl Call {
@@ -157,7 +186,7 @@ impl Call {
         body: Option<Value>,
         done: impl Into<String>,
     ) -> Self {
-        Self { method, path: path.into(), body, done: done.into(), rule_form: false, undo: None }
+        Self { method, path: path.into(), body, done: done.into(), rule_form: false, undo: None, bulk: false }
     }
 }
 
@@ -167,6 +196,15 @@ pub type Shared = Arc<Mutex<Data>>;
 pub type Icon = (String, Arc<[u8]>);
 
 pub fn lock(data: &Shared) -> std::sync::MutexGuard<'_, Data> {
+    // Locking twice would hang the window: in tests, say so instead.
+    #[cfg(test)]
+    for tries in 0.. {
+        if !matches!(data.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+            break;
+        }
+        assert!(tries < 500, "the data is already locked");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     data.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -174,31 +212,106 @@ pub fn lock(data: &Shared) -> std::sync::MutexGuard<'_, Data> {
 /// decide the request, so a second click never stacks a duplicate rule.
 #[cfg(not(target_arch = "wasm32"))]
 fn run_action(client: &Client, data: &Shared, app: AppId, name: String, action: crate::actions::QuickAction) {
-    let target = lock(data)
-        .apps()
-        .iter()
-        .find(|a| a.app == app)
-        .map(crate::actions::Target::from)
-        .unwrap_or(crate::actions::Target { app, name, block_rule: None, limit_rule: None });
+    let target = {
+        let d = lock(data);
+        let listed = d.apps().iter().find(|a| a.app == app).map(|a| crate::status::target(&d, a));
+        listed.unwrap_or(crate::actions::Target { app, name, block: None, limit: None })
+    };
     let Some(r) = crate::actions::request(&target, &action) else { return };
     pollster::block_on(run_call(client, data, Call::new(r.method, r.path, r.body, r.done)));
 }
 
+/// The rule a call is about, by its path.
+fn rule_of(path: &str) -> Option<u64> {
+    path.strip_prefix("/api/rules/")?.split(['/', '?']).next()?.parse().ok()
+}
+
+/// What reverses `call`, as things are before it runs. (Added rules get
+/// their id with the answer: see `run_call`.)
+fn undo_of(d: &Data, call: &Call) -> Option<Call> {
+    let named = |r: &Rule| if r.name.is_empty() { format!("rule #{}", r.id) } else { r.name.clone() };
+    if let Some(id) = rule_of(&call.path) {
+        let index = d.rules.iter().position(|r| r.id == id)?;
+        let rule = &d.rules[index];
+        let body = serde_json::to_value(rule).ok();
+        let back = format!("Restored {}", named(rule));
+        return match call.method {
+            "DELETE" => Some(Call::new("POST", format!("/api/rules?index={index}"), body, back)),
+            "PUT" => Some(Call::new("PUT", format!("/api/rules/{id}"), body, back)),
+            "POST" if call.path.ends_with("/move") => {
+                let at = Some(serde_json::json!({ "index": index }));
+                Some(Call::new("POST", call.path.clone(), at, format!("Moved {} back", named(rule))))
+            }
+            _ => None,
+        };
+    }
+    match (call.method, call.path.as_str()) {
+        ("PUT", "/api/settings") => {
+            let before = serde_json::to_value(d.settings.as_ref()?).ok();
+            Some(Call::new("PUT", "/api/settings", before, "Settings are as they were"))
+        }
+        ("PUT", "/api/network") => {
+            let before = d.overview.as_ref()?.network.overridden;
+            let body = Some(serde_json::json!({ "metered": before }));
+            Some(Call::new("PUT", "/api/network", body, "The network is treated as it was"))
+        }
+        _ => None,
+    }
+}
+
 async fn run_call(client: &Client, data: &Shared, call: Call) {
+    let mut undo = call.undo.map(|u| *u).or_else(|| {
+        let call = Call { undo: None, body: None, ..Call::new(call.method, call.path.clone(), None, "") };
+        undo_of(&lock(data), &call)
+    });
+    if call.bulk {
+        // All rules as they are, to go back to.
+        let before = client.get::<Value>("/api/export").await.ok();
+        undo = before.map(|b| Call {
+            bulk: true,
+            ..Call::new("POST", "/api/import?mode=replace", Some(b), "Your rules are as they were")
+        });
+    }
     let result = client.call(call.method, &call.path, call.body).await;
     let mut d = lock(data);
     let now = Instant::now();
     match &result {
-        Ok(_) => {
+        Ok(answer) => {
+            let adds = call.method == "POST" && call.path.split('?').next() == Some("/api/rules");
+            let id = if adds { answer.get("id").and_then(Value::as_u64) } else { rule_of(&call.path) };
+            if let (true, Some(id)) = (adds, id) {
+                let done = "Undone: the rule is gone again";
+                undo = Some(Call::new("DELETE", format!("/api/rules/{id}"), None, done));
+            }
             d.toast = Some((call.done, true, now));
-            d.toast_undo = call.undo.map(|undo| (now, *undo));
+            d.toast_rule = id.filter(|_| call.method != "DELETE");
+            d.toast_undo = undo.map(|undo| (now, undo));
         }
-        Err(e) if !call.rule_form => d.toast = Some((e.clone(), false, now)),
+        Err(e) if !call.rule_form => {
+            d.toast = Some((e.clone(), false, now));
+            d.toast_rule = None;
+        }
         Err(_) => {}
     }
     if call.rule_form {
         d.rule_form_result = Some(result.map(|_| ()));
     }
+}
+
+/// Removes rules as one change, with one "Undo" for all of them.
+async fn remove_rules(client: &Client, data: &Shared, ids: &[u64], done: String) {
+    let before = match client.get::<nwl_core::api::Backup>("/api/export").await {
+        Ok(b) => b,
+        Err(e) => {
+            lock(data).toast = Some((e, false, Instant::now()));
+            return;
+        }
+    };
+    let mut after = before;
+    after.rules.retain(|r| !ids.contains(&r.id));
+    let body = serde_json::to_value(after).ok();
+    let call = Call { bulk: true, ..Call::new("POST", "/api/import?mode=replace", body, done) };
+    run_call(client, data, call).await;
 }
 
 /// Applies a request; whether to poll right away is up to the caller.
@@ -240,6 +353,7 @@ async fn handle(client: &Client, data: &Shared, request: Request, timers: &mut T
             });
             lock(data).preview = Some(result);
         }
+        Request::RemoveRules(ids, done) => remove_rules(client, data, &ids, done).await,
         Request::Capabilities => {
             let result = client.get("/api/capabilities").await;
             lock(data).capabilities = Some(result);
@@ -343,11 +457,13 @@ async fn fetch_view(client: &Client, data: &Shared, timers: &mut Timers) {
             }
         }
     }
-    if Instant::now() >= timers.usage_due {
+    if lock(data).usage_days > 0 && Instant::now() >= timers.usage_due {
         let days = lock(data).usage_days.max(7);
         if let Ok(u) = client.get::<Vec<UsageDay>>(&format!("/api/usage?days={days}")).await {
             timers.usage_due = Instant::now() + Duration::from_secs(10);
-            lock(data).usage = u;
+            let mut d = lock(data);
+            d.usage = u;
+            d.usage_got = days;
         }
     }
 }
@@ -357,7 +473,12 @@ async fn poll(client: &Client, data: &Shared, timers: &mut Timers) {
         Ok(o) => o,
         Err(e) => {
             let mut d = lock(data);
-            d.connected = false;
+            d.misses += 1;
+            // One missed answer (a busy moment, a restart) isn't worth
+            // replacing the whole window over.
+            if d.misses >= MISSES || crate::client::needs_sign_in(&e) {
+                d.connected = false;
+            }
             d.error = Some(e);
             return;
         }
@@ -375,6 +496,11 @@ async fn poll(client: &Client, data: &Shared, timers: &mut Timers) {
     let session: Option<nwl_core::api::SessionInfo> =
         if !primed || lock(data).session.is_none() { client.get("/api/session").await.ok() } else { None };
     let status: Option<Status> = client.get("/api/status").await.ok();
+    // What works on this computer, to warn before a rule that can't: once.
+    if lock(data).capabilities.is_none() {
+        let result = client.get("/api/capabilities").await;
+        lock(data).capabilities = Some(result);
+    }
     let settings: Option<nwl_core::api::DaemonSettings> = client.get("/api/settings").await.ok();
     let rules: Option<Vec<Rule>> = client.get("/api/rules").await.ok();
     let connections: Option<Vec<ConnView>> = client.get("/api/connections").await.ok();
@@ -389,6 +515,7 @@ async fn poll(client: &Client, data: &Shared, timers: &mut Timers) {
     let (notifications, missing) = {
         let mut d = lock(data);
         d.connected = true;
+        d.misses = 0;
         d.error = None;
         if session.is_some() {
             d.session = session;
@@ -508,5 +635,22 @@ mod tests {
 
         d.session = Some(SessionInfo { role: Role::Admin, user: "root".into(), uid: Some(0) });
         assert!(d.may_change(&mine) && d.may_change(&someone_elses) && d.may_change(&admins));
+    }
+
+    #[test]
+    fn changes_can_be_undone() {
+        let rules = serde_json::json!([{"id": 1, "action": {"type": "allow"}},
+            {"id": 2, "name": "Limit steam", "action": {"type": "limit", "download": 5}, "expires_at": 9}]);
+        let d = Data { rules: serde_json::from_value(rules).unwrap(), ..Data::default() };
+        let undo = |method, path: &str| undo_of(&d, &Call::new(method, path, None, ""));
+        let u = undo("DELETE", "/api/rules/2").unwrap();
+        assert_eq!((u.method, u.path.as_str()), ("POST", "/api/rules?index=1"), "back at its place");
+        let u = undo("PUT", "/api/rules/2").unwrap();
+        assert_eq!((u.method, u.path.as_str()), ("PUT", "/api/rules/2"));
+        assert_eq!(u.body.unwrap()["expires_at"], 9, "as it was, with its end");
+        let u = undo("POST", "/api/rules/2/move").unwrap();
+        assert_eq!(u.body.unwrap()["index"], 1);
+        assert!(undo("POST", "/api/connections/close").is_none(), "a closed connection stays closed");
+        assert!(undo("DELETE", "/api/rules/7").is_none());
     }
 }

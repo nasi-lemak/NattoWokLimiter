@@ -238,6 +238,32 @@ pub struct AppView {
     /// The app-wide limit rule, if any.
     pub limit_rule: Option<RuleId>,
     pub blocked: bool,
+    /// The user's rule that blocks all its traffic now, both ways: a block
+    /// rule, or a quota that is used up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<RuleId>,
+    /// Rules scoped to this app that are switched off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off_rules: Vec<RuleId>,
+}
+
+/// A rule that is on but not in effect right now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleRule {
+    pub rule: RuleId,
+    pub reason: IdleReason,
+}
+
+/// Why a rule that is on isn't in effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdleReason {
+    /// Outside its days or hours.
+    Schedule,
+    /// The current network isn't one it is for.
+    Network,
+    /// No address is known for its domains yet.
+    NoAddress,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,6 +300,9 @@ pub struct Overview {
     /// New apps waiting for the user's answer, oldest first.
     #[serde(default)]
     pub prompts: Vec<Prompt>,
+    /// Rules that are on but not in effect right now, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idle: Vec<IdleRule>,
 }
 
 /// A new app held until the user decides (`GET /api/prompts`).

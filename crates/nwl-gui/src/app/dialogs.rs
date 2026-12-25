@@ -13,7 +13,7 @@ impl NwlApp {
             return;
         }
         let mut open = true;
-        open &= dialog(ctx, "settings", "Settings", 560.0, false, |ui| {
+        open &= dialog(ctx, "settings", "Settings", 560.0, |ui| {
             self.daemon_settings(ui);
             // Notifications and startup are the desktop app's; a browser tab
             // has neither.
@@ -21,26 +21,10 @@ impl NwlApp {
                 self.desktop_settings(ui);
             }
             heading(ui, "Appearance");
-            ui.horizontal(|ui| {
-                ui.label("Theme");
-                let mut theme = self.theme.clone();
-                let name = crate::theme::THEMES
-                    .iter()
-                    .find(|p| p.id == theme)
-                    .map_or("Match the system", |p| p.name);
-                egui::ComboBox::from_id_salt("settings-theme").width(180.0).selected_text(name).show_ui(
-                    ui,
-                    |ui| {
-                        ui.selectable_value(&mut theme, crate::theme::SYSTEM.to_string(), "Match the system");
-                        for p in crate::theme::THEMES {
-                            ui.selectable_value(&mut theme, p.id.to_string(), p.name);
-                        }
-                    },
-                );
-                if theme != self.theme {
-                    self.set_theme(theme);
-                }
-            });
+            if let Some(theme) = theme_choices(ui, &self.theme) {
+                self.set_theme(theme);
+            }
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 // As tall as the choices, so the words line up.
                 ui.set_min_height(34.0);
@@ -88,14 +72,13 @@ impl NwlApp {
             });
         }
         heading(ui, "Other accounts on this computer");
-        checkbox(ui, &mut s.local_viewers, "May watch").on_hover_text(
-            "See apps, connections, traffic and rules, without changing anything. \
-             What apps connect to is private: off unless you turn it on.",
+        checkbox(ui, &mut s.local_viewers, "Can see apps, traffic and rules").on_hover_text(
+            "They see what every app connects to, which is private. They can't change anything.",
         );
         // Per-account rules need accounts the firewall can tell apart (Unix:
         // the session has a uid).
         if unix_accounts {
-            checkbox(ui, &mut s.local_members, "May manage their own traffic").on_hover_text(
+            checkbox(ui, &mut s.local_members, "Can also block and limit their own traffic").on_hover_text(
                 "Watch, and add or change blocks, limits and quotas that cover only their own account's \
                  traffic (at most 20 rules each). They can't allow anything or change your rules.",
             );
@@ -175,9 +158,13 @@ impl NwlApp {
         if !self.show_about {
             return;
         }
-        self.show_about = dialog(ctx, "about", "About NattoWok Limiter", 480.0, false, |ui| {
+        let service = {
+            let d = lock(&self.data);
+            d.status.as_ref().filter(|_| d.connected).map(|s| (s.version.clone(), s.enforcement.clone()))
+        };
+        self.show_about = dialog(ctx, "about", "About NattoWok Limiter", 480.0, |ui| {
             ui.strong(format!("Version {}", env!("CARGO_PKG_VERSION")));
-            ui.label("See which apps use your network, then block, limit or cap them.");
+            ui.label("See which apps use your network, then block or limit them.");
             ui.add_space(6.0);
             for line in nwl_core::NOTICE.lines() {
                 ui.label(line);
@@ -187,6 +174,19 @@ impl NwlApp {
                 web_link(ui, "Source code", nwl_core::SOURCE);
                 ui.label("·");
                 web_link(ui, "License text", "https://www.gnu.org/licenses/gpl-3.0.html");
+            });
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new("The service").id_salt("about-service").show(ui, |ui| {
+                ui.weak(format!("At {}", self.client.base()));
+                match service {
+                    Some((version, e)) => {
+                        ui.weak(format!(
+                            "nwld {version}, watching by {}, enforcing by {}",
+                            e.monitor, e.enforcer
+                        ));
+                    }
+                    None => drop(ui.weak("Not answering")),
+                }
             });
         });
     }
@@ -234,7 +234,7 @@ impl NwlApp {
                 ui.set_width(width);
                 ui.label(RichText::new("A new app wants to go online").strong().size(16.0));
                 ui.add_space(4.0);
-                app_cell(ui, &p.name, &p.app.0, &p.app.0, false, None, &icons, false);
+                app_cell(ui, &p.name, &p.app.0, Some(&p.app.0), &icons, false);
                 ui.add_space(4.0);
                 let mut hosts: Vec<String> = conns
                     .iter()
@@ -310,12 +310,8 @@ impl NwlApp {
             self.ask_later = prompts.map(|p| p.since).max().unwrap_or(p.since);
         }
         if let Some(answer) = answer {
-            let target = crate::actions::Target {
-                app: p.app.clone(),
-                name: p.name.clone(),
-                block_rule: None,
-                limit_rule: None,
-            };
+            let target =
+                crate::actions::Target { app: p.app.clone(), name: p.name.clone(), block: None, limit: None };
             self.quick_action(&target, &crate::actions::QuickAction::Answer(answer));
         }
     }

@@ -8,7 +8,8 @@ use crate::store::{KnownApps, Store, UsageDb};
 use chrono::{DateTime, Datelike, Local, Timelike};
 use nwl_core::accounting::Accountant;
 use nwl_core::api::{
-    Answer, Backup, DaemonSettings, ImportResult, NetworkView, Prompt, BACKUP_FORMAT, BACKUP_VERSION,
+    Answer, Backup, DaemonSettings, IdleReason, IdleRule, ImportResult, NetworkView, Prompt, BACKUP_FORMAT,
+    BACKUP_VERSION,
 };
 use nwl_core::api::{
     AppView, ConnView, EnforcementStatus, Event, EventKind, Overview, RemoteView, UsageDay, UsageEntry,
@@ -225,9 +226,13 @@ fn period_name(p: Period) -> &'static str {
 
 /// A matcher that only selects an application (the UI's one-click rules).
 fn app_only(rule: &Rule) -> bool {
+    rule.matcher.app.is_some() && app_wide(rule)
+}
+
+/// About all the traffic of an app, or of every app.
+fn app_wide(rule: &Rule) -> bool {
     let m = &rule.matcher;
-    m.app.is_some()
-        && m.protocol.is_none()
+    m.protocol.is_none()
         && m.remote.is_empty()
         && m.remote_ports.is_empty()
         && m.local_ports.is_empty()
@@ -698,31 +703,51 @@ impl Engine {
     /// New apps to ask about. One that the user's rules block already isn't
     /// asked about, but stays held: once no rule blocks it, it is.
     pub fn prompts(&self) -> Vec<Prompt> {
-        let undecided = |p: &&Prompt| !self.blocked_by_rule(&p.app, self.app_samples.get(&p.app));
+        let undecided = |p: &&Prompt| self.blocking_rule(&p.app, self.app_samples.get(&p.app)).is_none();
         self.pending.iter().filter(undecided).cloned().collect()
     }
 
-    /// Whether the user's rules about the whole app block it both ways now:
-    /// in each direction the first allow or block rule for it wins.
-    fn blocked_by_rule(&self, app: &AppId, process: Option<&ProcessInfo>) -> bool {
+    /// The user's rule that blocks all the app's traffic, both ways, now: in
+    /// each direction the first allow or block rule for it (or for every
+    /// app) wins. The one for outgoing traffic when two rules do it together.
+    fn blocking_rule(&self, app: &AppId, process: Option<&ProcessInfo>) -> Option<RuleId> {
         let about_it: Vec<&Rule> = self
             .effective
             .enabled()
-            .filter(|r| r.id < nwl_core::rules::RESERVED_RULE_IDS && app_only(r))
+            .filter(|r| r.id < nwl_core::rules::RESERVED_RULE_IDS && app_wide(r))
             .filter(|r| match (&r.matcher.app, process) {
                 (Some(p), Some(process)) => p.matches_process(process),
                 (Some(p), None) => p.matches_app(app),
-                (None, _) => false,
+                (None, _) => true,
             })
             .collect();
         let blocks = |dir: Direction| {
             about_it.iter().find_map(|r| match r.action {
-                Action::Allow => Some(false),
-                Action::Block { direction } if direction == dir || direction == Direction::Both => Some(true),
+                Action::Allow => Some(None),
+                Action::Block { direction } if direction == dir || direction == Direction::Both => {
+                    Some(Some(r.id))
+                }
                 _ => None,
             })
         };
-        blocks(Direction::In) == Some(true) && blocks(Direction::Out) == Some(true)
+        blocks(Direction::In).flatten().and(blocks(Direction::Out).flatten())
+    }
+
+    /// Rules that are on but not in effect now, and why.
+    fn idle_rules(&self) -> Vec<IdleRule> {
+        let on = |id: RuleId| self.effective.get(id).is_some_and(|r| r.enabled);
+        let reason = |r: &Rule| {
+            let outside = |(day, minute)| r.schedule.as_ref().is_some_and(|s| !s.active(day, minute));
+            if self.clock.is_some_and(outside) {
+                Some(IdleReason::Schedule)
+            } else if r.network.as_ref().is_some_and(|n| !n.active(&self.network)) {
+                Some(IdleReason::Network)
+            } else {
+                (!r.matcher.domains.is_empty()).then_some(IdleReason::NoAddress)
+            }
+        };
+        let idle = self.rules.enabled().filter(|r| !on(r.id));
+        idle.filter_map(|r| reason(r).map(|reason| IdleRule { rule: r.id, reason })).collect()
     }
 
     /// The user's answer about a new app.
@@ -1043,7 +1068,7 @@ impl Engine {
                     Arc::make_mut(&mut self.known_apps).remove(&app);
                     let since = chrono::Utc::now().timestamp_millis();
                     self.pending.push(Prompt { app: app.clone(), name: name.clone(), since });
-                    if !self.blocked_by_rule(&app, Some(process)) {
+                    if self.blocking_rule(&app, Some(process)).is_none() {
                         self.push_event(EventKind::AskNewApp { app: app.clone(), name });
                     }
                     asked = true;
@@ -1645,44 +1670,47 @@ impl Engine {
             .apps()
             .map(|s| {
                 let sample = self.app_samples.get(&s.app);
-                let scoped: Vec<&Rule> = self
+                let (scoped, off): (Vec<&Rule>, Vec<&Rule>) = self
                     .rules
-                    .enabled()
+                    .rules
+                    .iter()
                     .filter(|r| match (&r.matcher.app, sample) {
                         (Some(p), Some(proc_)) => p.matches_process(proc_),
                         (Some(p), None) => p.matches_app(&s.app),
                         (None, _) => false,
                     })
-                    .collect();
-                // The one-click toggles control unconditional app-wide rules.
-                let one_click = |r: &&&Rule| app_only(r) && r.schedule.is_none() && r.network.is_none();
-                let block_rule = scoped
-                    .iter()
-                    .filter(one_click)
-                    .find(|r| matches!(r.action, Action::Block { direction: Direction::Both }))
-                    .map(|r| r.id);
-                let limit_rule = scoped
-                    .iter()
-                    .filter(one_click)
-                    .find(|r| matches!(r.action, Action::Limit { .. }))
-                    .map(|r| r.id);
+                    .partition(|r| r.enabled);
+                // The one-click toggles control unconditional app-wide rules:
+                // the app's own before one for several apps.
+                let own = nwl_core::rules::glob_escape(&s.app.0);
+                let one_click = |wanted: fn(&Action) -> bool| {
+                    let mut rules: Vec<&&Rule> = scoped
+                        .iter()
+                        .filter(|r| app_only(r) && r.schedule.is_none() && r.network.is_none())
+                        .filter(|r| wanted(&r.action))
+                        .collect();
+                    rules.sort_by_key(|r| r.matcher.app.as_ref().is_none_or(|p| p.0 != own));
+                    rules.first().map(|r| r.id)
+                };
+                let block_rule = one_click(|a| matches!(a, Action::Block { direction: Direction::Both }));
+                let limit_rule = one_click(|a| matches!(a, Action::Limit { .. }));
                 // Decided like enforcement decides: an exhausted quota blocks,
                 // otherwise in each direction the first allow or block rule
                 // for it wins. Blocked means blocked both ways.
-                let by_rule = self.blocked_by_rule(&s.app, sample);
-                let blocked = by_rule
-                    || self
-                        .effective
-                        .enabled()
-                        .filter(|r| app_only(r) && scoped.iter().any(|s| s.id == r.id))
-                        .any(|r| self.exhausted.contains(&r.id));
+                let used_up = self
+                    .effective
+                    .enabled()
+                    .filter(|r| app_only(r) && scoped.iter().any(|s| s.id == r.id))
+                    .find(|r| self.exhausted.contains(&r.id));
+                let by_rule = self.blocking_rule(&s.app, sample);
+                let blocked_by = used_up.map(|r| r.id).or(by_rule);
                 let info = self.app_info.get(&s.app).and_then(Option::as_ref);
                 let held = self.pending.iter().any(|p| p.app == s.app);
                 AppView {
                     app: s.app.clone(),
                     name: info.map_or_else(|| s.name.clone(), |i| i.name.clone()),
                     icon: info.is_some_and(|i| i.icon.is_some()),
-                    waiting: held && !by_rule,
+                    waiting: held && by_rule.is_none(),
                     sha256: self.identities.get(&s.app).map(|f| f.sha256.clone()),
                     program_since: self.identities.get(&s.app).map(|f| f.since),
                     pids: s.pids.iter().copied().collect(),
@@ -1695,7 +1723,9 @@ impl Engine {
                     rules: scoped.iter().map(|r| r.id).collect(),
                     block_rule,
                     limit_rule,
-                    blocked: blocked || held,
+                    blocked: blocked_by.is_some() || held,
+                    blocked_by,
+                    off_rules: off.iter().map(|r| r.id).collect(),
                 }
             })
             .collect();
@@ -1845,10 +1875,11 @@ impl Engine {
     }
 
     /// Daily usage per app as CSV: `day,app,upload_bytes,download_bytes`.
-    pub fn usage_csv(&self, days: usize) -> String {
+    /// Per day and app; only one app's rows when `app` is given.
+    pub fn usage_csv(&self, days: usize, app: Option<&str>) -> String {
         let mut out = String::from("day,app,upload_bytes,download_bytes\n");
         for d in self.usage(days) {
-            for a in d.apps {
+            for a in d.apps.into_iter().filter(|a| app.is_none_or(|app| a.app.0 == app)) {
                 out += &format!("{},{},{},{}\n", d.day, nwl_core::history::csv_field(&a.app.0), a.up, a.down);
             }
         }
@@ -1884,12 +1915,14 @@ impl Engine {
         for app in &mut apps {
             app.history = Vec::new();
         }
+        let status = EnforcementStatus { policy_version: self.policy_version(), ..self.status.clone() };
         Overview {
             mono_ms: self.snapshot.mono_ms,
             system: self.accountant.system().clone(),
             apps,
             quotas: self.quota_status(),
-            status: self.status.clone(),
+            status,
+            idle: self.idle_rules(),
             last_event: self.next_event_id - 1,
             network: self.network_view(),
             prompts: self.prompts(),
@@ -2140,8 +2173,12 @@ mod tests {
         assert!(e.apps()[0].blocked);
         assert_eq!(e.apps()[0].block_rule, None, "scheduled rules are not one-click toggles");
         assert_eq!(e.policy().rules.enabled().count(), 1);
+        assert_eq!(e.apps()[0].blocked_by, Some(1), "but it is said which rule blocks it");
+        assert!(e.overview().idle.is_empty());
         e.ingest(snap(1000, 0, 0), Local.with_ymd_and_hms(2026, 10, 12, 14, 0, 0).unwrap());
         assert!(!e.apps()[0].blocked);
+        assert_eq!(e.apps()[0].blocked_by, None);
+        assert_eq!(e.overview().idle, [IdleRule { rule: 1, reason: IdleReason::Schedule }]);
         assert_eq!(e.policy().rules.enabled().count(), 0);
 
         e.add_rule(
@@ -2190,6 +2227,42 @@ mod tests {
         assert!(app.blocked);
         e.remove_rule(id).unwrap();
         assert!(!e.apps()[0].blocked);
+    }
+
+    /// What an app's row says about its rules: which one blocks it, which
+    /// are off, and its own rule before one shared with other apps.
+    #[test]
+    fn apps_say_which_rules_restrict_them() {
+        let mut e = Engine::new(temp_store("why"), 10).unwrap();
+        e.ingest(snap(0, 0, 0), at(12));
+        let all = e.add_rule(rule(r#"{"name":"everything","action":{"type":"block"}}"#)).unwrap();
+        let app = &e.apps()[0];
+        assert!(app.blocked, "a rule for every app blocks this one too");
+        assert_eq!((app.blocked_by, app.block_rule), (Some(all), None));
+        e.remove_rule(all).unwrap();
+
+        let shared = e.add_rule(rule(r#"{"match":{"app":"*steam*"},"action":{"type":"block"}}"#)).unwrap();
+        assert_eq!(e.apps()[0].block_rule, Some(shared));
+        let own =
+            e.add_rule(rule(r#"{"match":{"app":"/opt/steam/steam"},"action":{"type":"block"}}"#)).unwrap();
+        let app = &e.apps()[0];
+        assert_eq!((app.block_rule, app.blocked_by), (Some(own), Some(shared)));
+
+        let mut off = e.rules.get(own).unwrap().clone();
+        off.enabled = false;
+        e.replace_rule(own, off).unwrap();
+        let app = &e.apps()[0];
+        assert_eq!((app.rules.as_slice(), app.off_rules.as_slice()), (&[shared][..], &[own][..]));
+
+        // A used-up quota blocks too, and is named.
+        e.remove_rule(shared).unwrap();
+        let quota = e
+            .add_rule(rule(
+                r#"{"match":{"app":"steam"},"action":{"type":"quota","limit":1000,"period":"day"}}"#,
+            ))
+            .unwrap();
+        e.ingest(snap(1000, 0, 2000), at(12));
+        assert_eq!(e.apps()[0].blocked_by, Some(quota));
     }
 
     #[test]
@@ -2513,9 +2586,11 @@ mod tests {
         assert_eq!(h.apps[0].name, "steam");
         let csv = e.history_csv(nwl_core::history::Range::Hour, None);
         assert!(csv.lines().any(|l| l.ends_with(",/opt/steam/steam,300,4000")), "{csv}");
-        let usage = e.usage_csv(7);
+        let usage = e.usage_csv(7, None);
         assert!(usage.starts_with("day,app,upload_bytes,download_bytes\n"));
         assert!(usage.contains(",/opt/steam/steam,300,4000\n"), "{usage}");
+        assert_eq!(e.usage_csv(7, Some("/opt/steam/steam")), usage, "only that app has any");
+        assert_eq!(e.usage_csv(7, Some("/usr/bin/curl")).lines().count(), 1, "just the header");
     }
 
     #[test]

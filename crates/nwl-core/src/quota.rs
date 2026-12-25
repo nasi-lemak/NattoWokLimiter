@@ -24,7 +24,7 @@ pub struct QuotaTracker {
 }
 
 /// Status of one quota rule, for display.
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
 pub struct QuotaStatus {
     pub rule: RuleId,
     pub period: Period,

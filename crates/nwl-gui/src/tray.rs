@@ -14,25 +14,28 @@
 
 use crate::actions::{QuickAction, Target, LIMIT_PRESETS};
 use nwl_core::rate::format_bytes;
+use nwl_core::rules::Action;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 /// Apps offered in the tray menu.
 pub const MENU_APPS: usize = 6;
 
 /// An application in the tray menu.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TrayApp {
     pub target: Target,
     pub down: u64,
     pub up: u64,
-    /// The current one-click limit (download and upload), bytes/s.
-    pub limit: Option<u64>,
+    /// What is in force for it, as in the window.
+    pub status: crate::status::AppStatus,
+    /// Blocked by any rule, not only one that can be lifted here.
+    pub blocked: bool,
     /// Its quota, e.g. "1.20 GB of 5.00 GB today".
     pub quota: Option<String>,
 }
 
 /// What the tray shows.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct TrayState {
     pub connected: bool,
     /// `Some(paused)` when rules can be paused (the daemon enforces).
@@ -45,18 +48,18 @@ pub struct TrayState {
 }
 
 /// What the user asked for from the tray.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TrayCommand {
     /// Show the window (or hide it, if it is showing).
     ToggleWindow,
     SetPaused(bool),
     SetNotifications(bool),
-    App(Target, QuickAction),
+    App(Box<Target>, QuickAction),
     Quit,
 }
 
 /// A platform-neutral menu entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
     /// Text that changes every second (rates); not clickable.
     Info(String),
@@ -94,7 +97,7 @@ fn rate(n: u64) -> String {
 impl TrayState {
     pub fn summary(&self) -> String {
         if !self.connected {
-            return "Not connected to nwld".into();
+            return "The NattoWok service isn't running".into();
         }
         let mut s = format!("↓ {}   ↑ {}", rate(self.down), rate(self.up));
         if self.paused == Some(true) {
@@ -137,36 +140,49 @@ impl TrayState {
     }
 }
 
-/// The submenu of one app: its rates, block/unblock and limit presets.
+/// The submenu of one app: its speeds and status, blocking and limits.
 fn app_menu(a: &TrayApp) -> Entry {
     let t = &a.target;
-    let cmd = |action| TrayCommand::App(t.clone(), action);
+    let cmd = |action| TrayCommand::App(Box::new(t.clone()), action);
     let mut label = t.name.clone();
-    if t.block_rule.is_some() {
-        label += " (blocked)";
-    } else if let Some(l) = a.limit {
-        label += &format!(" (limited to {})", rate(l));
+    let plain = !crate::status::restricted(&a.status);
+    if !plain {
+        label += &format!(" ({}", a.status.text.to_lowercase());
+        // The speeds say more than "limited".
+        if a.status.text == "Limited" {
+            label += &format!(" to {}", a.status.detail);
+        }
+        label += ")";
     }
     let mut children = vec![Entry::Info(format!("↓ {}   ↑ {}", rate(a.down), rate(a.up)))];
-    if let Some(quota) = &a.quota {
+    // The quota line below says the same and more.
+    let said = a.quota.as_ref().is_some_and(|q| q.starts_with(&a.status.detail));
+    if !plain && !said {
+        children.push(Entry::Info(format!("{}: {}", a.status.text, a.status.detail)));
+    }
+    if let Some(quota) = a.quota.as_ref() {
         children.push(Entry::Info(format!("Quota: {quota}")));
     }
     children.push(Entry::Separator);
-    children.push(match t.block_rule {
-        Some(_) => Entry::action("Unblock", cmd(QuickAction::Unblock)),
-        None => Entry::action("Block", cmd(QuickAction::Block)),
-    });
+    if t.blocked().is_some() {
+        children.push(Entry::action("Unblock", cmd(QuickAction::Unblock)));
+    } else if !a.blocked {
+        children.push(Entry::action("Block", cmd(QuickAction::Block)));
+        children.push(Entry::action("Block for 1 hour", cmd(QuickAction::BlockFor(3600))));
+    }
     children.push(Entry::Separator);
+    let limit = t.limited().map(|r| &r.action);
     for preset in LIMIT_PRESETS {
+        let both = |a: &Action| matches!(a, Action::Limit { download: Some(d), upload: Some(u) } if d.0 == preset && u.0 == preset);
         children.push(Entry::Check {
             label: format!("Limit to {}", rate(preset)),
-            checked: a.limit == Some(preset),
+            checked: limit.is_some_and(both),
             command: cmd(QuickAction::Limit(preset)),
         });
     }
     children.push(Entry::Action {
         label: "Remove limit".into(),
-        enabled: t.limit_rule.is_some(),
+        enabled: limit.is_some(),
         command: cmd(QuickAction::RemoveLimit),
     });
     Entry::Sub { label, children }
@@ -614,28 +630,52 @@ mod tests {
         };
         assert_eq!(s.summary(), "↓ 2.30 MB/s   ↑ 140.00 kB/s   (rules paused)");
         assert_eq!(s.pause_label(), "Resume all rules");
-        assert_eq!(TrayState::default().summary(), "Not connected to nwld");
+        assert_eq!(TrayState::default().summary(), "The NattoWok service isn't running");
     }
 
     #[test]
     fn menu_offers_actions_per_app() {
+        use crate::status::{AppStatus, Tone};
         use nwl_core::model::AppId;
-        let app = |name: &str, block: Option<u64>, limit: Option<u64>| TrayApp {
+        let rule = |action: &str| -> nwl_core::rules::Rule {
+            serde_json::from_str(&format!(r#"{{"id": 3, "action": {action}}}"#)).unwrap()
+        };
+        let app = |name: &str, block: bool, limit: bool| TrayApp {
             target: Target {
                 app: AppId(format!("/usr/bin/{name}")),
                 name: name.into(),
-                block_rule: block,
-                limit_rule: limit,
+                block: block.then(|| rule(r#"{"type": "block"}"#)),
+                limit: limit.then(|| rule(r#"{"type": "limit", "download": 1000000, "upload": 1000000}"#)),
             },
             down: 1_000_000,
             up: 0,
-            limit: limit.map(|_| 1_000_000),
+            blocked: block,
             quota: None,
+            status: AppStatus {
+                text: if block {
+                    "Blocked"
+                } else if limit {
+                    "Limited"
+                } else {
+                    "No limits"
+                }
+                .into(),
+                detail: if limit { "↓ 1 MB/s  ↑ 1 MB/s".into() } else { String::new() },
+                tone: if block {
+                    Tone::Stop
+                } else if limit {
+                    Tone::Set
+                } else {
+                    Tone::Quiet
+                },
+                rule: None,
+                quota: None,
+            },
         };
         let state = TrayState {
             connected: true,
             paused: Some(false),
-            apps: vec![app("curl", None, None), app("steam", Some(3), None), app("rclone", None, Some(4))],
+            apps: vec![app("curl", false, false), app("steam", true, false), app("rclone", false, true)],
             ..Default::default()
         };
         let menu = state.menu();
@@ -651,7 +691,7 @@ mod tests {
                 _ => "",
             })
             .collect();
-        assert_eq!(labels, ["curl", "steam (blocked)", "rclone (limited to 1.00 MB/s)"]);
+        assert_eq!(labels, ["curl", "steam (blocked)", "rclone (limited to ↓ 1 MB/s  ↑ 1 MB/s)"]);
         let Entry::Sub { children, .. } = &apps[1] else { unreachable!() };
         assert!(children.iter().any(|e| matches!(e, Entry::Action { label, command: TrayCommand::App(_, QuickAction::Unblock), .. } if label == "Unblock")));
         let Entry::Sub { children, .. } = &apps[2] else { unreachable!() };

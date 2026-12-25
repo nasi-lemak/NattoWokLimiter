@@ -70,7 +70,8 @@ impl NwlApp {
                 let what =
                     c.remote_host.clone().or(c.conn.key.remote.map(|r| r.to_string())).unwrap_or_default();
                 let body = serde_json::to_value(&c.conn.key).ok();
-                self.act("POST", "/api/connections/close", body, &format!("Closed the connection to {what}"));
+                let done = format!("Closed the connection to {what}. The app may open it again");
+                self.act("POST", "/api/connections/close", body, &done);
             }
             ConnAction::BlockHost(c, just_app) => {
                 let Some(remote) = c.conn.key.remote else { return };
@@ -87,13 +88,14 @@ impl NwlApp {
                 let app_name = c.name.clone().unwrap_or_else(|| "this app".into());
                 let name = match (&c.app, just_app) {
                     (Some(app), true) => {
-                        matcher["app"] = json!(app.0);
+                        matcher["app"] = json!(nwl_core::rules::glob_escape(&app.0));
                         format!("Block {host} for {app_name}")
                     }
                     _ => format!("Block {host}"),
                 };
                 let rule = json!({"name": name, "match": matcher, "action": {"type": "block"}});
-                self.act("POST", "/api/rules", Some(rule), &name);
+                // First, so that no earlier allow rule lets it through.
+                self.act("POST", "/api/rules?index=0", Some(rule), &format!("Added: {name}"));
             }
         }
     }
@@ -111,7 +113,7 @@ fn policy(ui: &mut Ui, c: &ConnView) -> Option<ConnAction> {
         }
     } else if !c.limits.is_empty() {
         match c.limits.iter().find(|id| shown(id)) {
-            Some(id) => ("limited".to_string(), col_accent(), Some(*id)),
+            Some(id) => ("limited".to_string(), col_down(), Some(*id)),
             None => ("slowed: quota used up".to_string(), col_accent(), None),
         }
     } else {
@@ -120,8 +122,10 @@ fn policy(ui: &mut Ui, c: &ConnView) -> Option<ConnAction> {
     let color = ink(color);
     match rule {
         Some(id) => {
-            let link = link(ui, RichText::new(format!("{text} #{id}")).color(color));
-            link.on_hover_text("Show the rule").clicked().then_some(ConnAction::ShowRule(id))
+            let link = link(ui, RichText::new(text).color(color));
+            link.on_hover_text(format!("By rule #{id}: show it"))
+                .clicked()
+                .then_some(ConnAction::ShowRule(id))
         }
         None => {
             ui.colored_label(color, text);
@@ -295,7 +299,7 @@ fn conn_table(ui: &mut Ui, conns: &[ConnView], admin: bool, sort: &mut Sort<Conn
             h.col(|ui| {
                 sort_header(ui, "APP", ConnCol::App, sort, false);
             });
-            h.col(|ui| column_title(ui, "PROTO"));
+            h.col(|ui| column_title(ui, "TYPE"));
             if wide {
                 h.col(|ui| column_title(ui, "LOCAL"));
             }
@@ -305,12 +309,14 @@ fn conn_table(ui: &mut Ui, conns: &[ConnView], admin: bool, sort: &mut Sort<Conn
             if wide {
                 h.col(|ui| column_title(ui, "STATE"));
             }
-            for (title, col) in [("DOWN", ConnCol::Down), ("UP", ConnCol::Up), ("DELAY", ConnCol::Rtt)] {
+            for (title, col) in
+                [("DOWNLOAD", ConnCol::Down), ("UPLOAD", ConnCol::Up), ("DELAY", ConnCol::Rtt)]
+            {
                 h.col(|ui| {
                     sort_header(ui, title, col, sort, true);
                 });
             }
-            h.col(|ui| column_title(ui, "RULES"));
+            h.col(|ui| column_title(ui, "STATUS"));
             h.col(|_| {});
         })
         .body(|body| {
@@ -356,13 +362,15 @@ fn conn_table(ui: &mut Ui, conns: &[ConnView], admin: bool, sort: &mut Sort<Conn
                     });
                 }
                 row.col(|ui| {
-                    ui.label(RichText::new(rate(c.rate_down)).color(ink(col_down())).monospace());
+                    number(ui, RichText::new(rate(c.rate_down)).color(ink(col_down())));
                 });
                 row.col(|ui| {
-                    ui.label(RichText::new(rate(c.rate_up)).color(ink(col_up())).monospace());
+                    number(ui, RichText::new(rate(c.rate_up)).color(ink(col_up())));
                 });
                 row.col(|ui| {
-                    ui.label(c.conn.rtt_us.map_or("–".into(), |r| format!("{:.1} ms", r as f64 / 1000.0)));
+                    let delay =
+                        c.conn.rtt_us.map_or("–".into(), |r| format!("{:.0} ms", r as f64 / 1000.0));
+                    number(ui, delay);
                 });
                 row.col(|ui| action = policy(ui, c).or(action.take()));
                 row.col(|ui| action = conn_menu(ui, c, admin).or(action.take()));
@@ -378,7 +386,7 @@ impl NwlApp {
             let hint = "Search by app, host, address, port…";
             search(ui, &mut self.conn_filter, hint, w, &mut self.focus_search);
             checkbox(ui, &mut self.show_listening, "Show listening")
-                .on_hover_text("Also show programs waiting for incoming connections");
+                .on_hover_text("Also show programs waiting for others to connect to them");
         });
         ui.add_space(4.0);
         const MOST: usize = 1000;

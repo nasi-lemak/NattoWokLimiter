@@ -259,7 +259,7 @@ enum Cmd {
         #[command(flatten)]
         when: When,
     },
-    /// Cap an application's data per period, e.g. `nwl quota steam 50GB --per month`.
+    /// Give an application a data quota per period, e.g. `nwl quota steam 50GB --per month`.
     Quota {
         app: String,
         limit: ByteSize,
@@ -920,7 +920,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             if rows.is_empty() {
                 println!("no quotas");
             } else {
-                table(&["RULE", "NAME", "USED", "CAP", "PER", "OUTLOOK"], &rows, &[2, 3]);
+                table(&["RULE", "NAME", "USED", "QUOTA", "PER", "OUTLOOK"], &rows, &[2, 3]);
             }
         }
         Cmd::Rules if cli.json => raw("/api/rules")?,

@@ -3,6 +3,7 @@
 //! number and time formatting.
 
 use super::*;
+pub(super) use crate::words::short_bytes;
 
 // Colors of the current theme (see `crate::theme`).
 pub(super) fn col_down() -> Color32 {
@@ -52,6 +53,11 @@ pub(super) fn icon_button(ui: &mut Ui, symbol: &str, name: &str) -> egui::Respon
     named(ui.add(egui::Button::new(symbol).min_size(egui::vec2(26.0, 0.0))), name).on_hover_text(name)
 }
 
+/// One of several choices, looking like something to press.
+pub(super) fn chip(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
+    ui.add(egui::Button::new(label).selected(selected))
+}
+
 /// Gives a widget without words of its own a name for screen readers.
 pub(super) fn named(response: egui::Response, name: &str) -> egui::Response {
     let enabled = response.enabled();
@@ -59,10 +65,22 @@ pub(super) fn named(response: egui::Response, name: &str) -> egui::Response {
     response
 }
 
-/// A dialog over the dimmed app. Returns whether it stays open: Esc and `×`
-/// close it, and so does a click outside, unless `keep` (typed input would be
-/// lost).
+/// A dialog over the dimmed app. Returns whether it stays open: Esc, `×` and
+/// a click outside close it. Its content scrolls when there is no room.
 pub(super) fn dialog(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    width: f32,
+    add: impl FnOnce(&mut Ui),
+) -> bool {
+    dialog_frame(ctx, id, title, width, false, |ui| dialog_body(ui, 0.0, add))
+}
+
+/// Like [`dialog`], for content that lays itself out: a [`dialog_body`] and,
+/// always in view below it, the buttons. `keep`: a click outside doesn't
+/// close it (typed input would be lost).
+pub(super) fn dialog_frame(
     ctx: &egui::Context,
     id: &str,
     title: &str,
@@ -78,15 +96,15 @@ pub(super) fn dialog(
             egui::Frame::new()
                 .fill(p.panel)
                 .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(14)
-                .inner_margin(egui::Margin::same(18))
+                .corner_radius(12)
+                .inner_margin(egui::Margin::same(16))
                 .shadow(ctx.global_style().visuals.window_shadow),
         )
         .show(ctx, |ui| {
-            ui.set_width(width.min(room.x - 60.0));
+            ui.set_width(width.min(room.x - 48.0));
             // Else it stays as tall as last frame, cutting off what was added
             // since (a click there would count as outside).
-            ui.set_max_height(room.y - 60.0);
+            ui.set_max_height(room.y - 40.0);
             let mut close = false;
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -96,16 +114,8 @@ pub(super) fn dialog(
                     });
                 });
             });
-            ui.add_space(8.0);
-            egui::ScrollArea::vertical()
-                .id_salt((id, "scroll"))
-                .max_height((room.y - 130.0).max(120.0))
-                .show(ui, |ui| {
-                    // Room for focus rings and the scroll bar.
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin { left: 2, right: 8, top: 2, bottom: 2 })
-                        .show(ui, add);
-                });
+            ui.add_space(6.0);
+            add(ui);
             close
         });
     if modal.inner {
@@ -116,6 +126,15 @@ pub(super) fn dialog(
         return true;
     }
     !modal.should_close()
+}
+
+/// The scrolling part of a dialog, leaving `below` for what follows it.
+pub(super) fn dialog_body(ui: &mut Ui, below: f32, add: impl FnOnce(&mut Ui)) {
+    let room = ui.ctx().content_rect().height();
+    egui::ScrollArea::vertical().max_height((room - 110.0 - below).max(100.0)).show(ui, |ui| {
+        // Room for focus rings and the scroll bar.
+        egui::Frame::new().inner_margin(egui::Margin { left: 2, right: 8, top: 2, bottom: 2 }).show(ui, add);
+    });
 }
 
 /// A row of choices of which one is on: an accent-colored pill marks it.
@@ -184,7 +203,14 @@ pub(super) fn sort_header<T: Copy + PartialEq>(
     };
     let color = if on.is_some() { ui.visuals().text_color() } else { crate::theme::current().weak };
     let button = egui::Button::new(RichText::new(text).small().strong().color(color)).frame(false);
-    let clicked = ui.add(button).on_hover_text("Sort by this column").clicked();
+    // Numbers are right-aligned, and so are their titles.
+    let layout = if first_desc {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    };
+    let clicked =
+        ui.with_layout(layout, |ui| ui.add(button).on_hover_text("Sort by this column").clicked()).inner;
     if clicked {
         *sort = next_sort(*sort, key, first_desc);
     }
@@ -243,13 +269,14 @@ pub(super) fn end_first<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui:
 
 /// A column of the given width inside a row (a plain `vertical` would take
 /// all that is left).
-pub(super) fn column(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+pub(super) fn column(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) -> egui::Response {
     let size = egui::vec2(width, ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.set_width(width);
         add(ui);
-    });
+    })
+    .response
 }
 
 /// A search box with a button to clear it. `focus` moves the cursor in.
@@ -295,7 +322,26 @@ pub(super) fn graph(id: &str, height: f32) -> Plot<'static> {
         .allow_zoom(false)
         .allow_scroll(false)
         .allow_axis_zoom_drag(false)
+        .grid_color(crate::theme::current().border)
         .include_y(0.0)
+}
+
+/// Download is a filled area and upload a line, so that they are told apart
+/// without their colors.
+pub(super) fn download_line(points: Vec<[f64; 2]>) -> Line<'static> {
+    Line::new("Download", points).color(col_down()).fill(0.0).width(1.5)
+}
+
+pub(super) fn upload_line(points: Vec<[f64; 2]>) -> Line<'static> {
+    Line::new("Upload", points).color(col_up()).width(1.8)
+}
+
+/// Where on the time axis the pointer is.
+pub(super) fn hover_x(at: &egui_plot::HoverPosition<'_>) -> f64 {
+    match at {
+        egui_plot::HoverPosition::NearDataPoint { position, .. }
+        | egui_plot::HoverPosition::Elsewhere { position } => position.x,
+    }
 }
 
 /// Lets Tab pass over what was just added if it can only be dragged (a graph's
@@ -360,22 +406,11 @@ fn nice_step(raw: f64) -> f64 {
         .unwrap_or(base * 10.0)
 }
 
-/// `2 MB` rather than `2.00 MB`, for axes and buttons.
-pub(super) fn short_bytes(n: u64) -> String {
-    let text = format_bytes(n);
-    match text.split_once(' ') {
-        Some((number, unit)) if number.contains('.') => {
-            format!("{} {unit}", number.trim_end_matches('0').trim_end_matches('.'))
-        }
-        _ => text,
-    }
-}
-
 pub(super) fn rate(n: u64) -> String {
     if n == 0 {
         "–".into()
     } else {
-        format!("{}/s", format_bytes(n))
+        format!("{}/s", crate::words::live_bytes(n))
     }
 }
 
@@ -399,20 +434,6 @@ pub(super) fn plural(n: i64, unit: &str) -> String {
         format!("1 {unit}")
     } else {
         format!("{n} {unit}s")
-    }
-}
-
-/// A local-time axis label suited to the point size.
-pub(super) fn local_time_label(unix: i64, step: i64) -> String {
-    let Some(t) = chrono::DateTime::from_timestamp(unix, 0).map(|t| t.with_timezone(&chrono::Local)) else {
-        return String::new();
-    };
-    if step < 3600 {
-        t.format("%H:%M").to_string()
-    } else if step < 86_400 {
-        t.format("%a %H:%M").to_string()
-    } else {
-        t.format("%b %d").to_string()
     }
 }
 
@@ -446,31 +467,6 @@ pub(super) fn total(ui: &mut Ui, label: &str, value: String, color: Color32, com
     });
 }
 
-pub(super) fn direction_combo(ui: &mut Ui, id: &str, dir: &mut Direction) {
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(match dir {
-            Direction::Both => "Both directions",
-            Direction::In => "Incoming",
-            Direction::Out => "Outgoing",
-        })
-        .show_ui(ui, |ui| {
-            ui.selectable_value(dir, Direction::Both, "Both directions");
-            ui.selectable_value(dir, Direction::In, "Incoming");
-            ui.selectable_value(dir, Direction::Out, "Outgoing");
-        });
-}
-
-/// The app's quota closest to its cap, if it has any.
-pub(super) fn app_quota<'a>(
-    rules: &[u64],
-    quotas: &'a [nwl_core::quota::QuotaStatus],
-) -> Option<&'a nwl_core::quota::QuotaStatus> {
-    quotas.iter().filter(|q| rules.contains(&q.rule)).max_by(|a, b| {
-        let frac = |q: &nwl_core::quota::QuotaStatus| q.used as f64 / q.limit.max(1) as f64;
-        frac(a).total_cmp(&frac(b))
-    })
-}
-
 /// Green, amber from 80%, red when used up.
 pub(super) fn quota_color(q: &nwl_core::quota::QuotaStatus) -> Color32 {
     if q.exhausted {
@@ -491,54 +487,44 @@ pub(super) fn quota_bar(ui: &mut Ui, width: f32, frac: f32, color: Color32) {
     ui.painter().rect_filled(fill, 3.0, color);
 }
 
-/// "1.20 GB of 5.00 GB today".
-pub(super) fn quota_text(q: &nwl_core::quota::QuotaStatus) -> String {
-    let when = match q.period {
-        Period::Day => "today",
-        Period::Week => "this week",
-        Period::Month => "this month",
-    };
-    if q.exhausted {
-        match q.then_limit {
-            Some(r) => format!("{} used up {when}, slowed to {r}", format_bytes(q.limit)),
-            None => format!("{} used up {when}", format_bytes(q.limit)),
+/// How full a quota is: a bar, the amounts, and where it is heading.
+pub(super) fn quota_line(ui: &mut Ui, q: &nwl_core::quota::QuotaStatus) {
+    ui.horizontal_wrapped(|ui| {
+        let color = quota_color(q);
+        let width = (ui.available_width() - 260.0).clamp(60.0, 180.0);
+        quota_bar(ui, width, q.used as f32 / q.limit.max(1) as f32, color);
+        ui.label(RichText::new(crate::status::quota_text(q)).small().color(ink(color)));
+        if let Some(f) = quota_forecast(q) {
+            ui.weak(RichText::new(format!("· {f}")).small());
         }
-    } else {
-        format!("{} of {} {when}", format_bytes(q.used), format_bytes(q.limit))
-    }
+    });
 }
 
 /// Where the quota is heading: "on pace for 30 GB", "runs out Tue 14:00".
 pub(super) fn quota_forecast(q: &nwl_core::quota::QuotaStatus) -> Option<String> {
-    let local = |t: i64, fmt: &str| {
-        chrono::DateTime::from_timestamp(t, 0)
-            .map(|t| t.with_timezone(&chrono::Local).format(fmt).to_string())
-    };
+    use crate::words::moment;
     if q.exhausted {
-        return q
-            .forecast
-            .resets_at
-            .and_then(|t| local(t, "%a %d %b %H:%M"))
-            .map(|t| format!("starts over {t}"));
+        let after = match q.then_limit {
+            Some(r) => format!("slowed to {}", crate::words::short_rate(r)),
+            None => "blocked".into(),
+        };
+        return q.forecast.resets_at.map(|t| format!("used up: {after} until {}", moment(t)));
     }
-    if let Some(t) = q.forecast.runs_out_at.and_then(|t| local(t, "%a %d %b %H:%M")) {
-        return Some(format!("at this pace, runs out {t}"));
+    if let Some(t) = q.forecast.runs_out_at {
+        return Some(format!("at this pace, used up {}", moment(t)));
     }
-    q.forecast.projected.map(|p| format!("on pace for {}", format_bytes(p)))
+    let left = crate::words::short_bytes(q.limit.saturating_sub(q.used));
+    q.forecast.resets_at.map(|t| format!("{left} left, starts over {}", moment(t)))
 }
 
-/// An app's icon and name, with `below` (its path, or its speeds where there
-/// is no room for columns) under it; `tag` adds a colored note after the name,
-/// with a small progress bar when it has a fraction (quotas). With `click`
-/// the name is a link (also for the keyboard); returns whether it was used.
-#[allow(clippy::too_many_arguments)]
+/// An app's icon and name; `below` adds a small line under it (its path or
+/// speeds). With `click` the name is a link (also for the keyboard); returns
+/// whether it was used.
 pub(super) fn app_cell(
     ui: &mut Ui,
     name: &str,
     path: &str,
-    below: &str,
-    blocked: bool,
-    tag: Option<(String, Color32, Option<f32>)>,
+    below: Option<&str>,
     icons: &std::collections::HashMap<AppId, String>,
     click: bool,
 ) -> bool {
@@ -547,54 +533,39 @@ pub(super) fn app_cell(
         // The app's own icon when the daemon has one, else a colored letter.
         match icons.get(&AppId(path.to_string())) {
             Some(uri) => {
-                let tint = if blocked { Color32::from_white_alpha(90) } else { Color32::WHITE };
-                ui.add(
-                    egui::Image::from_uri(uri.clone()).fit_to_exact_size(egui::vec2(26.0, 26.0)).tint(tint),
-                );
+                ui.add(egui::Image::from_uri(uri.clone()).fit_to_exact_size(egui::vec2(24.0, 24.0)));
             }
             None => {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
-                let mut color = avatar_color(path);
-                if blocked {
-                    color = color.gamma_multiply(0.4);
-                }
-                ui.painter().rect_filled(rect, 6.0, color);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 6.0, avatar_color(path));
                 let letter = name.chars().next().unwrap_or('?').to_uppercase().to_string();
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     letter,
-                    egui::FontId::proportional(14.0),
+                    egui::FontId::proportional(13.0),
                     Color32::WHITE,
                 );
             }
         }
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.spacing_mut().interact_size.y = 18.0;
-            let mut n = RichText::new(name).strong();
-            if blocked {
-                n = n.strikethrough().weak();
-            }
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.spacing_mut().interact_size.y = if below.is_some() { 17.0 } else { 24.0 };
             ui.horizontal(|ui| {
                 // Not selectable, so a click on the name opens the row.
-                let label = egui::Label::new(n).selectable(false).truncate();
+                let label = egui::Label::new(RichText::new(name).strong()).selectable(false).truncate();
                 if click {
                     let link = ui.add(label.sense(egui::Sense::click()));
                     link.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, name));
-                    clicked = link.clicked();
+                    clicked = link.on_hover_text(path).clicked();
                 } else {
                     ui.add(label);
                 }
-                if let Some((text, color, frac)) = tag {
-                    if let Some(frac) = frac {
-                        quota_bar(ui, 40.0, frac, color);
-                    }
-                    ui.label(RichText::new(text).small().color(ink(color)));
-                }
             });
-            ui.add(egui::Label::new(RichText::new(below).small().weak()).selectable(false).truncate())
-                .on_hover_text(path);
+            if let Some(below) = below {
+                let text = RichText::new(below).small().weak();
+                ui.add(egui::Label::new(text).selectable(false).truncate()).on_hover_text(path);
+            }
         });
     });
     clicked
@@ -650,8 +621,8 @@ pub(super) fn location_text(loc: &nwl_core::api::Location) -> String {
 pub(super) fn metered_label(metered: Option<bool>) -> &'static str {
     match metered {
         None => "Any network",
-        Some(true) => "Metered only",
-        Some(false) => "Unmetered only",
+        Some(true) => "Metered networks",
+        Some(false) => "Networks not metered",
     }
 }
 
@@ -702,38 +673,36 @@ pub(super) fn network_menu(ui: &mut Ui, net: &nwl_core::api::NetworkView) -> Opt
     choice
 }
 
-/// The theme picker in the header. Returns the choice made.
-pub(super) fn theme_menu(ui: &mut Ui, mut current: &str) -> Option<String> {
+/// Every theme with its colors. Returns the choice made.
+pub(super) fn theme_choices(ui: &mut Ui, mut current: &str) -> Option<String> {
     let mut choice = None;
-    let (button, inner) =
-        egui::containers::menu::MenuButton::from_button(egui::Button::new("🎨")).ui(ui, |ui| {
-            ui.label(RichText::new("Theme").strong());
-            ui.add_space(2.0);
-            let system = crate::theme::SYSTEM;
-            if radio(ui, &mut current, system, "Match the system (light or dark)").clicked() {
-                choice = Some(system.to_string());
-                ui.close();
-            }
-            ui.separator();
-            for palette in crate::theme::THEMES {
-                let clicked = ui
-                    .horizontal(|ui| {
-                        let clicked = radio(ui, &mut current, palette.id, palette.name).clicked();
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            crate::theme::swatch(ui, &palette);
-                        });
-                        clicked
-                    })
-                    .inner;
-                if clicked {
+    let system = crate::theme::SYSTEM;
+    if radio(ui, &mut current, system, "Match the system (light or dark)").clicked() {
+        choice = Some(system.to_string());
+    }
+    let columns = if ui.available_width() >= 420.0 { 2 } else { 1 };
+    ui.columns(columns, |c| {
+        for (i, palette) in crate::theme::THEMES.iter().enumerate() {
+            c[i % columns].horizontal(|ui| {
+                if radio(ui, &mut current, palette.id, palette.name).clicked() {
                     choice = Some(palette.id.to_string());
-                    ui.close();
                 }
-            }
-        });
-    drop(inner);
-    named(button, "Theme").on_hover_text("Theme");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(12.0);
+                    crate::theme::swatch(ui, palette);
+                });
+            });
+        }
+    });
     choice
+}
+
+/// A number in a table: right-aligned, so sizes line up.
+pub(super) fn number(ui: &mut Ui, text: impl Into<RichText>) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(text.into().monospace()).selectable(false));
+    });
 }
 
 #[cfg(test)]

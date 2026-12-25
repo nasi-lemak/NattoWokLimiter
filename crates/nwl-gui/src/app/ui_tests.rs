@@ -157,11 +157,11 @@ fn sorting_by_a_column() {
     let order =
         |w: &mut Window| w.state().app_order.iter().map(|a| a.display_name().to_string()).collect::<Vec<_>>();
     assert_eq!(order(&mut w), ["steam", "firefox", "curl"]);
-    w.click("SESSION");
+    w.click("DATA");
     assert_eq!(order(&mut w), ["firefox", "curl", "steam"]);
-    w.click("SESSION ▼");
+    w.click("DATA ▼");
     assert_eq!(order(&mut w), ["steam", "curl", "firefox"]);
-    w.click("SESSION ▲");
+    w.click("DATA ▲");
     assert_eq!(order(&mut w), ["steam", "firefox", "curl"], "the daemon's order again");
 }
 
@@ -169,8 +169,8 @@ fn sorting_by_a_column() {
 fn limiting_an_app_from_its_details() {
     let mut w = window([1180.0, 820.0], sample());
     w.click("steam");
-    w.click("Limit speed…");
-    w.type_text("2MB/s");
+    w.click("Limit…");
+    w.type_text("2");
     w.press(Key::Enter);
     let calls = w.calls();
     assert_eq!(calls.len(), 1);
@@ -184,38 +184,34 @@ fn limiting_an_app_from_its_details() {
 fn a_mistake_in_a_dialog_is_explained_and_keeps_it_open() {
     let mut w = window([1180.0, 820.0], sample());
     w.click("steam");
-    w.click("Cap data…");
-    w.click("Slow it down to");
-    w.click("20GB");
-    w.click("Apply");
-    assert!(w.shows("Enter the speed to slow down to."));
-    assert!(w.calls().is_empty());
-    w.click("500kB/s");
-    w.click("Apply");
+    w.click("Quota…");
+    w.type_text("0");
+    assert!(w.shows("Type an amount above 0."), "zero isn't taken for unlimited");
+    w.click("Set quota");
+    assert!(w.calls().is_empty() && w.state().quota.is_some());
+    w.click("20 GB");
+    assert!(w.shows("steam may use 20 GB a month"), "said in words before it is saved");
+    w.click("Set quota");
     let body = w.calls()[0].body.clone().unwrap();
-    assert_eq!(
-        (body["action"]["limit"].as_u64(), body["action"]["then_limit"].as_u64()),
-        (Some(20_000_000_000), Some(500_000))
-    );
+    assert_eq!(body["action"]["limit"].as_u64(), Some(20_000_000_000));
+    assert_eq!(body["match"]["app"], "/usr/bin/steam");
 }
 
 #[test]
-fn capping_again_edits_the_existing_quota() {
+fn a_second_quota_edits_the_existing_quota() {
     let mut d = sample();
-    d.rules = vec![rule(
-        json!({"id": 4, "name": "Cap steam", "match": {"app": "/usr/bin/steam", "remote_ports": [443]},
-        "action": {"type": "quota", "limit": "5GB", "period": "day"}}),
-    )];
+    d.rules = vec![rule(json!({"id": 4, "name": "Cap steam", "match": {"app": "/usr/bin/steam"},
+        "action": {"type": "quota", "limit": "5GB", "period": "day"}}))];
     d.overview.as_mut().unwrap().apps[0].rules = vec![4];
     let mut w = window([1180.0, 820.0], d);
     w.click("steam");
-    w.click("Cap data…");
-    w.click("20GB");
-    w.click("Apply");
+    w.click("Quota…");
+    w.click("20 GB");
+    w.click("Save");
     let call = w.calls().remove(0);
     assert_eq!((call.method, call.path.as_str()), ("PUT", "/api/rules/4"));
     let body = call.body.unwrap();
-    assert_eq!(body["match"]["remote_ports"][0], "443", "conditions the dialog doesn't show are kept");
+    assert_eq!(body["name"], "Cap steam");
     assert_eq!(body["action"]["period"], "day");
 }
 
@@ -232,8 +228,14 @@ fn an_edited_rule_form_isnt_lost_to_a_stray_click() {
     w.harness.run_steps(2);
     click_outside(&mut w);
     assert!(w.state().form.is_some());
+    // Esc closes it, and it can be opened again as it was.
+    w.press(Key::Escape);
+    assert!(w.state().form.is_none());
+    w.click("Go back to it");
+    assert_eq!(w.state().form.as_ref().unwrap().name, "half done");
     w.click("Cancel");
     assert!(w.state().form.is_none());
+    w.click("Dismiss");
     w.press(Key::N);
     click_outside(&mut w);
     assert!(w.state().form.is_none(), "nothing typed, nothing lost");
@@ -249,13 +251,14 @@ fn problems_are_shown_above_the_tabs_and_lead_to_the_rule() {
             "error": null, "gaps": [{"rule": 7, "reason": "no per-app download limits here"}]}}))
         .expect("the status JSON"),
     );
+    d.overview.as_mut().unwrap().status = d.status.as_ref().unwrap().enforcement.clone();
     let mut w = window([1180.0, 820.0], d);
     assert!(w.shows("1 rule can't be fully applied"));
     w.click("Hide this notice");
     assert!(!w.shows("Something to know"));
     w.click("Show");
     assert!(w.state().tab == Tab::Rules);
-    assert!(w.shows("Not enforced: no per-app download limits here"));
+    assert!(w.shows("no per-app download limits here"));
 }
 
 #[test]
@@ -311,7 +314,7 @@ fn a_new_app_can_be_answered_later() {
 #[test]
 fn views_are_asked_for_once() {
     let mut w = window([1180.0, 820.0], sample());
-    w.click("History");
+    w.click("Usage");
     w.harness.run_steps(20);
     let asked: Vec<_> = w.asked.try_iter().filter(|r| matches!(r, Request::History(Some(_)))).collect();
     assert_eq!(asked.len(), 1);
@@ -342,7 +345,7 @@ fn everything_fits_the_window() {
                     let name =
                         node.accesskit_node().label().or(node.accesskit_node().value()).unwrap_or_default();
                     // The tab strip scrolls sideways.
-                    let strip = ["Applications", "Connections", "Rules", "History", "Usage", "Events"];
+                    let strip = ["Applications", "Connections", "Rules", "Usage", "Events"];
                     if name.is_empty() || strip.iter().any(|t| name.trim_end_matches(char::is_numeric) == *t)
                     {
                         continue;
@@ -382,7 +385,7 @@ fn tab_moves_through_controls_with_an_outline() {
         names.push(name);
     }
     assert!(w.state().keyboard);
-    for expected in ["Settings", "Applications", "steam", "More for curl", "About"] {
+    for expected in ["Settings", "Applications", "steam", "More for curl", "Help"] {
         assert!(names.iter().any(|n| n == expected), "{expected} can't be reached: {names:?}");
     }
     // The table's cells aren't stops.
@@ -399,7 +402,7 @@ fn tab_moves_through_controls_with_an_outline() {
         let at = w.harness.ctx.memory(|m| m.focused()).and_then(|id| w.harness.ctx.read_response(id));
         let at = at.map(|r| (r.rect, r.sense));
         assert!(!name.is_empty(), "a stop without a name at {at:?}, details reached: {reached}");
-        reached |= name.starts_with("Cap data");
+        reached |= name == "Quota…";
     }
     assert!(reached);
     // Enter opens the app the focus is on.
@@ -425,7 +428,6 @@ fn every_control_has_a_name() {
             (Tab::Connections, false),
             (Tab::Rules, false),
             (Tab::Rules, true),
-            (Tab::History, false),
             (Tab::Usage, false),
             (Tab::Events, false),
         ] {
@@ -450,4 +452,234 @@ fn every_control_has_a_name() {
             assert!(unnamed.is_empty(), "{size:?}, tab {}: {unnamed:?}", tab as u8);
         }
     }
+}
+
+/// A rule list and an overview where `apps[0]` (steam) is under them.
+fn under(rules: Value, edit: impl FnOnce(&mut AppView)) -> Data {
+    let mut d = sample();
+    d.rules = serde_json::from_value(rules).unwrap();
+    let ids = d.rules.iter().map(|r| r.id).collect();
+    let steam = &mut d.overview.as_mut().unwrap().apps[0];
+    steam.rules = ids;
+    edit(steam);
+    d
+}
+
+fn status(enforcement: Value) -> nwl_core::api::Status {
+    let mut e = json!({"monitor": "m", "enforcer": "e", "enforcing": true, "warnings": [], "error": null,
+                       "applied_at": 1});
+    e.as_object_mut().unwrap().extend(enforcement.as_object().unwrap().clone());
+    serde_json::from_value(json!({"version": "0", "uptime_secs": 1, "enforcement": e})).unwrap()
+}
+
+/// An app under a rule for several apps can't be freed by deleting that rule
+/// for all of them in passing.
+#[test]
+fn a_rule_shared_with_other_apps_isnt_removed_from_one_of_them() {
+    let shared = json!([{"id": 3, "name": "Everything in bin", "match": {"app": "/usr/bin/*"},
+                         "action": {"type": "block"}}]);
+    let d = under(shared, |a| {
+        a.blocked = true;
+        a.blocked_by = Some(3);
+    });
+    let mut w = window([1180.0, 820.0], d);
+    assert!(!w.harness.query_all_by_label("Unblock").any(|_| true));
+    w.click("Why?");
+    assert!(w.calls().is_empty());
+    assert!(w.shows("Everything in bin") && w.shows("other apps"), "says whose rule it is");
+}
+
+#[test]
+fn blocking_for_a_while_needs_no_right_click() {
+    let mut w = window([1180.0, 820.0], sample());
+    w.click("steam");
+    w.click("Block");
+    let call = w.calls().remove(0);
+    assert_eq!(call.path, "/api/rules?index=0", "before a rule that allows it");
+    assert!(call.body.unwrap().get("expires_at").is_none());
+    let mut w = window([1180.0, 820.0], sample());
+    w.click("Block steam for a while");
+    w.click("For 1 hour");
+    let call = w.calls().remove(0);
+    let ends = call.body.unwrap()["expires_at"].as_i64().unwrap() - chrono::Utc::now().timestamp();
+    assert!((3590..=3600).contains(&ends), "{ends}");
+}
+
+/// Changing the speed of a limit that ends tonight doesn't make it last.
+#[test]
+fn a_temporary_limit_keeps_its_end_when_edited() {
+    let ends = chrono::Utc::now().timestamp() + 7200;
+    let rules = json!([{"id": 5, "name": "Tonight", "match": {"app": "/usr/bin/steam"}, "expires_at": ends,
+                        "action": {"type": "limit", "download": 1_000_000}}]);
+    let mut w = window([1180.0, 820.0], under(rules, |a| a.limit_rule = Some(5)));
+    w.click("steam");
+    w.click("Limit…");
+    w.click("5 MB/s");
+    w.click("Save");
+    let call = w.calls().remove(0);
+    let body = call.body.unwrap();
+    assert_eq!((call.method, call.path.as_str()), ("PUT", "/api/rules/5"));
+    assert_eq!((body["expires_at"].as_i64(), body["name"].as_str()), (Some(ends), Some("Tonight")));
+    assert_eq!(body["action"]["download"], 5_000_000);
+}
+
+/// Nothing may look enforced while it isn't.
+#[test]
+fn what_isnt_in_force_says_so() {
+    let limit = json!([{"id": 5, "match": {"app": "/usr/bin/steam"},
+                        "action": {"type": "limit", "download": 1_000_000}}]);
+    for (enforcement, pill, notice, toast) in [
+        (json!({"paused": true}), "Rules paused", "Rules are paused", "all rules are paused"),
+        (json!({"enforcing": false}), "Watching only", "Watching only: nothing", "aren't enforced"),
+        (
+            json!({"error": "nft: no", "failing_since": 1, "policy_version": "2", "applied_version": "1"}),
+            "Rules not applied",
+            "aren't in force",
+            "refused",
+        ),
+    ] {
+        let mut d = under(limit.clone(), |a| a.limit_rule = Some(5));
+        d.status = Some(status(enforcement.clone()));
+        d.overview.as_mut().unwrap().status = d.status.as_ref().unwrap().enforcement.clone();
+        d.toast = Some(("Limited steam".into(), true, Instant::now()));
+        d.toast_rule = Some(5);
+        let mut w = window([1180.0, 820.0], d);
+        assert!(w.shows(pill), "{enforcement}");
+        assert!(w.shows(notice), "{enforcement}");
+        assert_eq!(w.shows("Resume rules"), pill == "Rules paused");
+        assert!(w.shows(toast), "{enforcement}: the toast");
+        // The list doesn't claim it either.
+        assert!(w.harness.query_all_by_label("Limited").next().is_none(), "{enforcement}: the status");
+        w.press(Key::Num3);
+        assert!(w.shows(pill));
+    }
+    let mut d = under(limit, |a| a.limit_rule = Some(5));
+    d.status = Some(status(json!({"policy_version": "1", "applied_version": "1"})));
+    d.overview.as_mut().unwrap().status = d.status.as_ref().unwrap().enforcement.clone();
+    let w = window([1180.0, 820.0], d);
+    assert!(w.shows("Rules active") && w.harness.query_all_by_label("Limited").next().is_some());
+}
+
+#[test]
+fn the_demo_says_that_nothing_is_real() {
+    let mut d = sample();
+    d.status = Some(status(json!({"monitor": "simulated"})));
+    let mut w = window([1180.0, 820.0], d);
+    assert!(w.shows("made up") && w.shows("Demo · Rules active"));
+    w.click("Hide this notice");
+    assert!(!w.shows("made up") && w.shows("Demo · Rules active"), "the badge stays");
+}
+
+#[test]
+fn filters_show_the_restricted_apps() {
+    let rules = json!([{"id": 5, "match": {"app": "/usr/bin/steam"}, "action": {"type": "block"}}]);
+    let d = under(rules, |a| {
+        a.blocked = true;
+        a.block_rule = Some(5);
+        a.blocked_by = Some(5);
+    });
+    let mut w = window([1180.0, 820.0], d);
+    w.state().app_kind = AppFilter::Restricted;
+    w.harness.run_steps(3);
+    assert!(w.shows("steam") && !w.shows("firefox"));
+    w.state().app_kind = AppFilter::Active;
+    w.harness.run_steps(3);
+    assert!(w.shows("firefox") && !w.shows("curl"));
+}
+
+/// A rule about everything is chosen, never the result of an empty box.
+#[test]
+fn a_new_rule_needs_an_app_or_every_app() {
+    let mut w = window([1180.0, 820.0], sample());
+    w.press(Key::N);
+    assert!(w.shows("Choose an app, or"));
+    w.click("Add rule");
+    assert!(w.calls().is_empty());
+    w.click("Every app");
+    assert!(w.shows("This cuts off every app"));
+    w.click("An app");
+    w.state().form.as_mut().unwrap().app = "/usr/bin/curl".into();
+    w.harness.run_steps(3);
+    assert!(w.shows("curl can't use the network."));
+    w.click("Add rule");
+    assert_eq!(w.calls()[0].body.as_ref().unwrap()["match"]["app"], "/usr/bin/curl");
+}
+
+/// The buttons that save are in reach however low the window is.
+#[test]
+fn dialogs_keep_their_buttons_in_a_low_window() {
+    for (size, action) in [
+        ([800.0, 420.0], FormAction::Quota),
+        ([380.0, 480.0], FormAction::Limit),
+        ([380.0, 480.0], FormAction::Block),
+    ] {
+        let mut w = window(size, busy());
+        let form = RuleForm {
+            more: true,
+            action,
+            when: When::Scheduled,
+            ..RuleForm::for_app(&AppId("/usr/bin/steam".into()))
+        };
+        w.state().open_form(form);
+        w.harness.run_steps(8);
+        let add = w.harness.get_by_label("Add rule").rect();
+        assert!(add.top() >= 0.0 && add.bottom() <= size[1], "{size:?} {action:?}: {add:?}");
+    }
+}
+
+/// The tabs are where they were after switching between them.
+#[test]
+fn the_tabs_stay_in_place() {
+    let mut w = window([1180.0, 820.0], sample());
+    let at = |w: &Window| {
+        let named = w.harness.query_all_by_label("Usage");
+        named.map(|n| n.rect()).find(|r| r.height() > 0.0).unwrap()
+    };
+    let before = at(&w);
+    for key in [Key::Num2, Key::Num3, Key::Num4, Key::Num5] {
+        w.press(key);
+        assert_eq!(at(&w), before);
+    }
+}
+
+#[test]
+fn usage_of_one_app_and_back() {
+    let mut w = window([1180.0, 820.0], sample());
+    w.click("Usage");
+    w.click("30 days");
+    let asked: Vec<_> = w.asked.try_iter().collect();
+    assert!(asked.iter().any(|r| matches!(r, Request::Usage(30))));
+    let today = chrono::Local::now().date_naive().to_string();
+    {
+        let mut d = lock(&w.state().data);
+        d.usage = serde_json::from_value(json!([{"day": today, "apps": [
+            {"app": "/usr/bin/steam", "name": "steam", "up": 0, "down": 5_000_000},
+            {"app": "/usr/bin/curl", "name": "curl", "up": 1_000_000, "down": 0}]}]))
+        .unwrap();
+        d.usage_got = 30;
+    }
+    w.harness.run_steps(3);
+    assert!(w.shows("5.00 MB downloaded") && w.shows("1.00 MB uploaded"));
+    w.click("curl");
+    assert!(w.shows("0 B downloaded") && w.shows("1.00 MB uploaded") && !w.shows("SHARE"));
+    w.click("← All apps");
+    assert!(w.shows("SHARE"));
+}
+
+/// Without the service there are no numbers that look like current ones.
+#[test]
+fn a_lost_service_shows_nothing_stale() {
+    let mut d = busy();
+    d.connected = false;
+    d.error = Some("connection refused".into());
+    let mut w = window([1180.0, 820.0], d);
+    w.press(Key::Num3);
+    assert!(w.shows("isn't answering") && w.shows("assume nothing is"));
+    assert!(!w.shows("3.00 MB/s") && !w.shows("Block ads everywhere"));
+    // One missed answer doesn't take the window away.
+    let mut d = busy();
+    d.misses = 1;
+    d.status = Some(status(json!({})));
+    let w = window([1180.0, 820.0], d);
+    assert!(w.shows("Reconnecting") && w.shows("steam"));
 }

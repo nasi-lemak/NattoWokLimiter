@@ -14,24 +14,32 @@ fn status_text(d: &crate::data::Data) -> (String, Color32) {
         (None, true) => return ("Connecting…".into(), col_accent()),
         (Some(s), true) => s,
     };
+    if d.misses > 0 {
+        return ("Reconnecting…".into(), col_accent());
+    }
     let e = &s.enforcement;
-    let (text, color) = if e.error.is_some() {
-        ("Enforcement error".to_string(), col_bad())
+    let (text, color) = if !e.enforcing {
+        ("Watching only".to_string(), col_accent())
+    } else if e.error.is_some() {
+        ("Rules not applied".into(), col_bad())
     } else if e.paused {
-        ("Paused".into(), col_accent())
-    } else if !e.enforcing {
-        ("Monitor only".into(), col_accent())
+        ("Rules paused".into(), col_accent())
     } else if e.monitoring_error.is_some() {
-        ("Enforcing · can't read traffic".into(), col_accent())
+        ("Can't read traffic".into(), col_accent())
     } else if !e.gaps.is_empty() {
-        (format!("Enforcing · {} not fully applied", rules_with_gaps(e)), col_accent())
+        (format!("Rules active, {} not fully", rules_with_gaps(e)), col_accent())
     } else if e.applied_at.is_none() {
-        ("Starting enforcement…".into(), col_accent())
+        ("Starting…".into(), col_accent())
     } else {
-        ("Enforcing".into(), col_ok())
+        ("Rules active".into(), col_ok())
     };
-    let demo = if e.monitor.starts_with("simulated") { "Demo · " } else { "" };
+    let demo = if demo(e) { "Demo · " } else { "" };
     (format!("{demo}{text}"), color)
+}
+
+/// Made-up apps and traffic (`nwld --simulate`).
+pub(super) fn demo(e: &nwl_core::api::EnforcementStatus) -> bool {
+    e.monitor.starts_with("simulated")
 }
 
 /// "1 rule" or "3 rules": how many aren't (fully) in force.
@@ -42,9 +50,10 @@ fn rules_with_gaps(e: &nwl_core::api::EnforcementStatus) -> String {
 
 /// What a notice's button does.
 enum NoticeAction {
-    Resume,
     ShowRule(u64),
     Answer,
+    /// What works on this computer.
+    Capabilities,
 }
 
 /// Something the user should know, shown above the tabs.
@@ -60,22 +69,50 @@ fn notices(d: &crate::data::Data) -> Vec<Notice> {
     let Some(s) = d.status.as_ref().filter(|_| d.connected) else { return vec![] };
     let e = &s.enforcement;
     let mut out = Vec::new();
-    if let Some(error) = &e.error {
-        let since = e.failing_since.map(|t| format!(" (since {})", local_time(t * 1000))).unwrap_or_default();
-        let text = format!("Your rules could not be applied{since}: {error}");
-        out.push(Notice { color: col_bad(), text, button: None, hide: false });
+    if demo(e) {
+        out.push(Notice {
+            color: col_down(),
+            text:
+                "Demo: these apps and their traffic are made up, and rules change nothing on this computer."
+                    .into(),
+            button: None,
+            hide: true,
+        });
     }
-    if e.paused {
+    if !e.enforcing {
+        let text =
+            "Watching only: nothing is blocked or limited, whatever the rules say. You can still make \
+                    rules; they take effect once this computer can enforce them.";
         out.push(Notice {
             color: col_accent(),
-            text: "Rules are paused: nothing is blocked or limited. Traffic is still counted.".into(),
-            button: d.is_admin().then_some(("Resume rules", NoticeAction::Resume)),
+            text: text.into(),
+            button: Some(("Why?", NoticeAction::Capabilities)),
+            hide: false,
+        });
+    }
+    if let Some(error) = e.error.as_ref().filter(|_| e.enforcing) {
+        let since = e.failing_since.map(|t| format!(" since {}", local_time(t * 1000))).unwrap_or_default();
+        let text = format!(
+            "The firewall has refused changes{since}: your latest ones aren't in force, and what was in force \
+             before should still be. It is tried again by itself. ({error})"
+        );
+        out.push(Notice { color: col_bad(), text, button: None, hide: false });
+    }
+    if e.paused && e.enforcing {
+        out.push(Notice {
+            color: col_accent(),
+            text: "Rules are paused: nothing is blocked or limited until you choose “Resume rules” (or the service \
+                   restarts). Traffic is still counted."
+                .into(),
+            // "Resume rules" is right above, where "Pause rules" was.
+            button: None,
             hide: false,
         });
     }
     if let Some(error) = &e.monitoring_error {
         let text = format!(
-            "Traffic can't be read right now, so usage, quotas and connections aren't updating: {error}"
+            "Traffic can't be read right now: speeds, usage and quotas aren't updating. Blocks and limits \
+             stay as they are. ({error})"
         );
         out.push(Notice { color: col_bad(), text, button: None, hide: false });
     }
@@ -87,7 +124,8 @@ fn notices(d: &crate::data::Data) -> Vec<Notice> {
             hide: false,
         });
     }
-    for w in &e.warnings {
+    // Why it only watches is behind that notice's button.
+    for w in e.warnings.iter().filter(|w| !w.contains("monitor-only")) {
         out.push(Notice { color: col_accent(), text: w.clone(), button: None, hide: true });
     }
     out
@@ -107,7 +145,7 @@ impl NwlApp {
         let two_lines = room < 760.0;
         let mut choice = HeaderChoice::default();
         let mut open_capabilities = false;
-        let mut new_theme: Option<String> = None;
+        let mut help = None;
         let d = lock(&self.data);
         ui.horizontal(|ui| {
             let (logo, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
@@ -130,8 +168,7 @@ impl NwlApp {
                 .stroke(Stroke::new(1.0, crate::theme::mix(fill, color, 0.4)))
                 .corner_radius(13)
                 .truncate();
-            let pill =
-                ui.add(pill).on_hover_text("What blocking, limiting and monitoring can do on this computer");
+            let pill = ui.add(pill).on_hover_text("What works on this computer");
             open_capabilities = pill.clicked() && d.connected;
             if !two_lines {
                 header_controls(ui, &d, &mut choice);
@@ -140,12 +177,7 @@ impl NwlApp {
                 if icon_button(ui, "⚙", "Settings").clicked() {
                     self.show_settings = true;
                 }
-                if let Some(theme) = theme_menu(ui, &self.theme) {
-                    new_theme = Some(theme);
-                }
-                if room >= 560.0 && icon_button(ui, "?", "Keyboard shortcuts").clicked() {
-                    self.show_shortcuts = true;
-                }
+                help = help_menu(ui);
             });
         });
         if two_lines {
@@ -153,15 +185,21 @@ impl NwlApp {
         }
         drop(d);
         if open_capabilities {
-            self.show_capabilities = true;
-            lock(&self.data).capabilities = None;
-            let _ = self.poller.send(Request::Capabilities);
+            self.open_capabilities();
+        }
+        match help {
+            Some(Help::Shortcuts) => self.show_shortcuts = true,
+            Some(Help::Capabilities) => self.open_capabilities(),
+            Some(Help::About) => self.show_about = true,
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(Help::Browser) => match self.client.dashboard_link() {
+                Ok(url) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
+                Err(e) => self.report(Err(format!("Couldn't open the dashboard: {e}"))),
+            },
+            None => {}
         }
         if let Some(paused) = choice.pause {
             self.set_paused(paused);
-        }
-        if let Some(theme) = new_theme {
-            self.set_theme(theme);
         }
         if let Some((metered, name)) = choice.metered {
             let done = match metered {
@@ -171,6 +209,12 @@ impl NwlApp {
             };
             self.act("PUT", "/api/network", Some(json!({ "metered": metered })), &done);
         }
+    }
+
+    fn open_capabilities(&mut self) {
+        self.show_capabilities = true;
+        lock(&self.data).capabilities = None;
+        let _ = self.poller.send(Request::Capabilities);
     }
 
     pub(super) fn set_theme(&mut self, theme: String) {
@@ -192,7 +236,7 @@ impl NwlApp {
             total(ui, "↓ DOWNLOAD", value(s.map(|s| s.rate_down)), ink(col_down()), compact);
             total(ui, "↑ UPLOAD", value(s.map(|s| s.rate_up)), ink(col_up()), compact);
             let session = s.map_or("–".into(), |s| format_bytes(s.total_up + s.total_down));
-            total(ui, "SESSION", session, ui.visuals().text_color(), compact);
+            total(ui, "SINCE START", session, ui.visuals().text_color(), compact);
             drop(d);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 let (symbol, name) =
@@ -211,7 +255,8 @@ impl NwlApp {
         let points = |pick: fn(&(u64, u64)) -> u64| -> Vec<[f64; 2]> {
             d.system.iter().enumerate().map(|(i, s)| [i as f64 - n as f64 + 1.0, pick(s) as f64]).collect()
         };
-        graph("system", 118.0)
+        let samples: Vec<(u64, u64)> = d.system.iter().copied().collect();
+        graph("system", 104.0)
             .include_x(-(HISTORY as f64))
             .include_x(0.0)
             .include_y(10_000.0)
@@ -233,15 +278,15 @@ impl NwlApp {
                 s if s % 60 == 0 => format!("{} min ago", s / 60),
                 s => format!("{s} s ago"),
             })
-            .label_formatter(|h| match h {
-                egui_plot::HoverPosition::NearDataPoint { plot_name, position, .. } => {
-                    Some(format!("{plot_name}: {}\n{} s ago", rate(position.y as u64), -position.x as i64))
-                }
-                _ => None,
+            .label_formatter(move |h| {
+                let ago = (-hover_x(h)).round().max(0.0) as usize;
+                let (up, down) = samples.get(samples.len().checked_sub(1 + ago)?)?;
+                let when = if ago == 0 { "now".into() } else { format!("{ago} s ago") };
+                Some(format!("{when}\n↓ {}\n↑ {}", rate(*down), rate(*up)))
             })
             .show(ui, |p| {
-                p.line(Line::new("Download", points(|s| s.1)).color(col_down()).fill(0.0).width(1.6));
-                p.line(Line::new("Upload", points(|s| s.0)).color(col_up()).fill(0.0).width(1.6));
+                p.line(download_line(points(|s| s.1)));
+                p.line(upload_line(points(|s| s.0)));
             });
         skip_dragged(ui.ctx());
     }
@@ -283,7 +328,8 @@ impl NwlApp {
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             let color = crate::theme::ink(n.color, fill);
-                            ui.add(egui::Label::new(RichText::new("⚠").color(color)));
+                            let symbol = if n.color == col_down() { "ℹ" } else { "⚠" };
+                            ui.add(egui::Label::new(RichText::new(symbol).color(color)));
                             ui.add(egui::Label::new(&n.text).wrap());
                         });
                     });
@@ -293,9 +339,9 @@ impl NwlApp {
                 self.hidden_notices.insert(n.text);
             }
             match n.button {
-                Some((_, NoticeAction::Resume)) if clicked => self.set_paused(false),
                 Some((_, NoticeAction::ShowRule(id))) if clicked => self.show_rule(id),
                 Some((_, NoticeAction::Answer)) if clicked => self.ask_later = 0,
+                Some((_, NoticeAction::Capabilities)) if clicked => self.open_capabilities(),
                 _ => {}
             }
         }
@@ -312,58 +358,48 @@ impl NwlApp {
             let seen = self.seen_event.unwrap_or(0);
             let unseen = d.events.iter().take_while(|e| e.id > seen).count();
             let open = d.connections.iter().filter(|c| c.conn.key.remote.is_some()).count();
+            // Without the service these would be old numbers.
+            let count = |n: usize| if d.connected { n } else { 0 };
             [
-                (Tab::Apps, "Applications", d.apps().len()),
-                (Tab::Connections, "Connections", open),
-                (Tab::Rules, "Rules", d.rules.len()),
-                (Tab::History, "History", 0),
+                (Tab::Apps, "Applications", count(d.apps().len())),
+                (Tab::Connections, "Connections", count(open)),
+                (Tab::Rules, "Rules", count(d.rules.len())),
                 (Tab::Usage, "Usage", 0),
                 (Tab::Events, "Events", unseen),
             ]
         };
-        egui::ScrollArea::horizontal().id_salt("tab-strip").show(ui, |ui| {
-            segmented(ui, &mut self.tab, &choices);
+        ui.horizontal(|ui| {
+            egui::ScrollArea::horizontal().id_salt("tab-strip").show(ui, |ui| {
+                segmented(ui, &mut self.tab, &choices);
+            });
+            // The speeds, on tabs without the graph.
+            if !self.tab.has_graph() && ui.available_width() > 230.0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let d = lock(&self.data);
+                    let Some(s) = d.overview.as_ref().filter(|_| d.connected).map(|o| &o.system) else {
+                        return;
+                    };
+                    ui.label(
+                        RichText::new(format!("↑ {}", rate(s.rate_up))).monospace().color(ink(col_up())),
+                    );
+                    ui.label(
+                        RichText::new(format!("↓ {}", rate(s.rate_down))).monospace().color(ink(col_down())),
+                    );
+                });
+            }
         });
     }
 
-    pub(super) fn footer(&mut self, ui: &mut Ui) {
-        #[cfg_attr(target_arch = "wasm32", allow(unused_mut, unused_variables))]
-        let mut open_in_browser = false;
+    /// DB-IP's free databases ask for a credit where their data shows.
+    pub(super) fn credit_due(&self) -> bool {
         let d = lock(&self.data);
+        d.status.as_ref().is_some_and(|s| s.geoip.iter().any(|f| f.contains("dbip")))
+    }
+
+    pub(super) fn footer(&mut self, ui: &mut Ui) {
         end_first(ui, |ui| {
-            if link(ui, "About").clicked() {
-                self.show_about = true;
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if link(ui, "Open in browser").on_hover_text("The same dashboard in your web browser").clicked() {
-                open_in_browser = true;
-            }
-            // DB-IP's free databases ask for a credit where their data shows.
-            if d.status.as_ref().is_some_and(|s| s.geoip.iter().any(|f| f.contains("dbip"))) {
-                web_link(ui, RichText::new("IP geolocation by DB-IP").small(), "https://db-ip.com");
-            }
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let text = match &d.status {
-                    Some(s) => format!(
-                        "nwld v{} · {} · {} · {}",
-                        s.version,
-                        s.enforcement.monitor,
-                        s.enforcement.enforcer,
-                        self.client.base()
-                    ),
-                    None => self.client.base().to_string(),
-                };
-                ui.add(egui::Label::new(RichText::new(text).small().weak()).truncate());
-            });
+            web_link(ui, RichText::new("IP geolocation by DB-IP").small(), "https://db-ip.com");
         });
-        drop(d);
-        #[cfg(not(target_arch = "wasm32"))]
-        if open_in_browser {
-            match self.client.dashboard_link() {
-                Ok(url) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
-                Err(e) => self.report(Err(format!("Couldn't open the dashboard: {e}"))),
-            }
-        }
     }
 
     /// Shows an error as a toast.
@@ -381,13 +417,12 @@ impl NwlApp {
         if busy {
             return;
         }
-        const TABS: [(Key, Tab); 6] = [
+        const TABS: [(Key, Tab); 5] = [
             (Key::Num1, Tab::Apps),
             (Key::Num2, Tab::Connections),
             (Key::Num3, Tab::Rules),
-            (Key::Num4, Tab::History),
-            (Key::Num5, Tab::Usage),
-            (Key::Num6, Tab::Events),
+            (Key::Num4, Tab::Usage),
+            (Key::Num5, Tab::Events),
         ];
         let pressed =
             |key: Key| ctx.input(|i| i.key_pressed(key) && !i.modifiers.command && !i.modifiers.alt);
@@ -406,8 +441,8 @@ impl NwlApp {
             }
         }
         if typed("/") {
-            if matches!(self.tab, Tab::History | Tab::Usage) {
-                self.tab = Tab::Apps;
+            if self.tab == Tab::Usage {
+                self.usage_app = None;
             }
             self.focus_search = true;
         }
@@ -428,10 +463,10 @@ impl NwlApp {
         if !self.show_shortcuts {
             return;
         }
-        self.show_shortcuts = dialog(ctx, "shortcuts", "Keyboard shortcuts", 380.0, false, |ui| {
+        self.show_shortcuts = dialog(ctx, "shortcuts", "Keyboard shortcuts", 380.0, |ui| {
             egui::Grid::new("shortcuts").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
                 for (key, what) in [
-                    ("1 – 6", "Open a tab"),
+                    ("1 – 5", "Open a tab"),
                     ("/", "Search the open tab"),
                     ("N", "New rule"),
                     ("Tab, Enter", "Move to a control, use it"),
@@ -461,6 +496,38 @@ impl NwlApp {
         painter.rect_stroke(rect, 7.0, Stroke::new(2.0, ink(p.accent)), egui::StrokeKind::Outside);
     }
 
+    /// Why a rule that was just saved isn't in force, if it isn't.
+    fn not_in_force(&self, id: u64) -> Option<String> {
+        use crate::status::{force, idle, Force};
+        let d = lock(&self.data);
+        let rule = d.rule(Some(id)).filter(|r| r.enabled)?;
+        Some(match force(&d, id) {
+            Force::Yes | Force::Applying => {
+                let why = idle(&d, rule.id)?;
+                format!("Not in effect now: {why}")
+            }
+            Force::Paused => "Not in force: all rules are paused".into(),
+            Force::WatchOnly => "Not in force: rules aren't enforced on this computer".into(),
+            Force::Gap(why) => format!("Not fully enforced here: {why}"),
+            Force::Failing(_) => "Not in force: the firewall refused the change".into(),
+        })
+    }
+
+    fn reopen_toast(&mut self, ctx: &egui::Context) {
+        let (mut reopen, mut close) = (false, false);
+        toast_frame(ctx, |ui| {
+            ui.label("The rule wasn't saved.");
+            reopen = ui.button(RichText::new("Go back to it").strong()).clicked();
+            close = icon_button(ui, "×", "Dismiss").clicked();
+        });
+        if reopen {
+            self.form = self.closed_form.take().map(|(_, form)| form);
+        } else if close {
+            self.closed_form = None;
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
     /// The outcome of the last action, with "Undo" where that is possible.
     pub(super) fn toast(&mut self, ctx: &egui::Context) {
         let (toast, undo) = {
@@ -468,12 +535,25 @@ impl NwlApp {
             let undo = d.toast_undo.clone().filter(|(at, _)| Some(*at) == d.toast.as_ref().map(|t| t.2));
             (d.toast.clone(), undo.map(|(_, call)| call))
         };
-        let Some((text, ok, at)) = toast else { return };
+        // "Reopen" for a form that was closed with something typed.
+        if self.closed_form.as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(10)) {
+            self.reopen_toast(ctx);
+            return;
+        }
+        self.closed_form = None;
+        let Some((mut text, ok, at)) = toast else { return };
+        // Saved isn't the same as in force.
+        let mut warn = !ok;
+        let rule = lock(&self.data).toast_rule.filter(|_| ok);
+        if let Some(why) = rule.and_then(|id| self.not_in_force(id)) {
+            text = format!("{text}. {why}");
+            warn = true;
+        }
         // Errors and undoable toasts stay longer: there is something to read
         // or decide.
-        let shown = Duration::from_secs(match (ok, undo.is_some()) {
+        let shown = Duration::from_secs(match (ok && !warn, undo.is_some()) {
             (false, _) => 12,
-            (true, true) => 8,
+            (true, true) => 10,
             (true, false) => 4,
         });
         if at.elapsed() >= shown {
@@ -481,31 +561,25 @@ impl NwlApp {
         }
         let mut close = false;
         let width = (ctx.content_rect().width() - 180.0).clamp(140.0, 520.0);
-        egui::Area::new(egui::Id::new("toast")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -48.0]).show(
-            ctx,
-            |ui| {
-                egui::Frame::popup(ui.style())
-                    .corner_radius(10)
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (symbol, color) = if ok { ("✔", col_ok()) } else { ("⚠", col_bad()) };
-                            ui.label(RichText::new(symbol).color(ink(color)));
-                            ui.scope(|ui| {
-                                ui.set_max_width(width);
-                                ui.add(egui::Label::new(text).wrap());
-                            });
-                            if let Some(call) = &undo {
-                                if ui.button(RichText::new("Undo").strong()).clicked() {
-                                    let _ = self.poller.send(Request::Call(call.clone()));
-                                    close = true;
-                                }
-                            }
-                            close |= icon_button(ui, "×", "Dismiss").clicked();
-                        });
-                    });
-            },
-        );
+        toast_frame(ctx, |ui| {
+            let (symbol, color) = match (ok, warn) {
+                (false, _) => ("⚠", col_bad()),
+                (_, true) => ("⚠", col_accent()),
+                _ => ("✔", col_ok()),
+            };
+            ui.label(RichText::new(symbol).color(ink(color)));
+            ui.scope(|ui| {
+                ui.set_max_width(width);
+                ui.add(egui::Label::new(text).wrap());
+            });
+            if let Some(call) = &undo {
+                if ui.button(RichText::new("Undo").strong()).clicked() {
+                    let _ = self.poller.send(Request::Call(call.clone()));
+                    close = true;
+                }
+            }
+            close |= icon_button(ui, "×", "Dismiss").clicked();
+        });
         if close {
             let mut d = lock(&self.data);
             d.toast = None;
@@ -513,6 +587,53 @@ impl NwlApp {
         }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
+}
+
+/// A message at the bottom of the window.
+fn toast_frame(ctx: &egui::Context, add: impl FnOnce(&mut Ui)) {
+    let area = egui::Area::new(egui::Id::new("toast")).order(egui::Order::Tooltip);
+    area.anchor(egui::Align2::CENTER_BOTTOM, [0.0, -48.0]).show(ctx, |ui| {
+        let frame = egui::Frame::popup(ui.style()).corner_radius(10);
+        frame.inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| ui.horizontal(add));
+    });
+}
+
+const GUIDE: &str = "https://github.com/nasi-lemak/NattoWokLimiter/blob/main/docs/GETTING-STARTED.md";
+
+/// What was chosen under "?".
+enum Help {
+    Shortcuts,
+    Capabilities,
+    #[cfg(not(target_arch = "wasm32"))]
+    Browser,
+    About,
+}
+
+fn help_menu(ui: &mut Ui) -> Option<Help> {
+    let mut chosen = None;
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding.x = 9.0;
+        let menu = ui.menu_button("?", |ui| {
+            ui.set_min_width(200.0);
+            web_link(ui, "Getting started guide", GUIDE);
+            if ui.button("What works on this computer").clicked() {
+                chosen = Some(Help::Capabilities);
+            }
+            if ui.button("Keyboard shortcuts").clicked() {
+                chosen = Some(Help::Shortcuts);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if ui.button("Open in a web browser").clicked() {
+                chosen = Some(Help::Browser);
+            }
+            ui.separator();
+            if ui.button("About").clicked() {
+                chosen = Some(Help::About);
+            }
+        });
+        named(menu.response, "Help").on_hover_text("Help");
+    });
+    chosen
 }
 
 /// Who is signed in, pausing rules, and the network.
@@ -534,14 +655,17 @@ fn header_controls(ui: &mut Ui, d: &crate::data::Data, choice: &mut HeaderChoice
     if !d.is_admin() {
         return;
     }
-    // While paused, the notice above the tabs has the button to resume.
-    if d.status.as_ref().is_some_and(|s| s.enforcement.enforcing && !s.enforcement.paused)
-        && ui
-            .button("Pause rules")
-            .on_hover_text("Stop blocking and limiting until you resume (traffic is still counted)")
-            .clicked()
-    {
-        choice.pause = Some(true);
+    // Always in the same place, so the way back is where the way in was.
+    if let Some(e) = d.status.as_ref().map(|s| &s.enforcement).filter(|e| e.enforcing) {
+        let (label, hint) = if e.paused {
+            ("Resume rules", "Block and limit again")
+        } else {
+            ("Pause rules", "Stop blocking and limiting until you resume (traffic is still counted)")
+        };
+        let label = if e.paused { RichText::new(label).strong() } else { RichText::new(label) };
+        if ui.button(label).on_hover_text(hint).clicked() {
+            choice.pause = Some(!e.paused);
+        }
     }
     if let Some(net) = d.overview.as_ref().map(|o| &o.network) {
         if let Some(metered) = network_menu(ui, net) {

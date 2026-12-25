@@ -1,14 +1,16 @@
 //! One-click actions on an application, shared by the window, the tray menu
 //! and notification buttons, so they all create the same rules.
 
-use nwl_core::api::AppView;
+use crate::words::arrows;
 use nwl_core::model::AppId;
-use nwl_core::rate::format_bytes;
-use nwl_core::rules::glob_escape;
+use nwl_core::rate::Rate;
+use nwl_core::rules::{glob_escape, Action, Rule};
 use serde_json::{json, Value};
 
 /// Limit presets offered in the tray and on notifications, bytes/s.
 pub const LIMIT_PRESETS: [u64; 3] = [256_000, 1_000_000, 5_000_000];
+/// How long an app can be blocked for with one choice, in seconds.
+pub const BLOCK_SPANS: [u64; 4] = [900, 3600, 28_800, 86_400];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuickAction {
@@ -18,30 +20,37 @@ pub enum QuickAction {
     Unblock,
     /// Limit download and upload to this many bytes/s.
     Limit(u64),
+    /// Limit each direction on its own (`None`: no limit), until then.
+    SetLimit {
+        download: Option<u64>,
+        upload: Option<u64>,
+        until: Option<i64>,
+    },
     RemoveLimit,
     /// Answer about an app waiting to use the network.
     Answer(nwl_core::api::Answer),
 }
 
 /// The parts of an app an action needs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Target {
     pub app: AppId,
     pub name: String,
-    /// The app's one-click block rule, if any.
-    pub block_rule: Option<u64>,
-    /// The app's one-click limit rule, if any.
-    pub limit_rule: Option<u64>,
+    /// The app's own block and limit rules, on or off: they are changed
+    /// rather than added to. See [`crate::status::target`].
+    pub block: Option<Rule>,
+    pub limit: Option<Rule>,
 }
 
-impl From<&AppView> for Target {
-    fn from(a: &AppView) -> Self {
-        Target {
-            app: a.app.clone(),
-            name: a.name.clone(),
-            block_rule: a.block_rule,
-            limit_rule: a.limit_rule,
-        }
+impl Target {
+    /// Its block rule, if that is on.
+    pub fn blocked(&self) -> Option<&Rule> {
+        self.block.as_ref().filter(|r| r.enabled)
+    }
+
+    /// Its limit rule, if that is on.
+    pub fn limited(&self) -> Option<&Rule> {
+        self.limit.as_ref().filter(|r| r.enabled)
     }
 }
 
@@ -55,66 +64,71 @@ pub struct Request {
     pub done: String,
 }
 
+/// Changes the app's rule, or adds one: `first`, so that no earlier allow
+/// rule overrides it. Changing keeps the rest of the rule (name, end).
+fn put(
+    target: &Target,
+    rule: Option<&Rule>,
+    kind: &str,
+    change: impl Fn(&mut Rule),
+    done: String,
+) -> Request {
+    let mut r = rule.cloned().unwrap_or_else(|| {
+        let new = json!({
+            "name": format!("{kind} {}", target.name),
+            "match": {"app": glob_escape(&target.app.0)},
+            "action": {"type": "block"},
+        });
+        serde_json::from_value(new).expect("a valid rule")
+    });
+    r.enabled = true;
+    change(&mut r);
+    let body = serde_json::to_value(&r).ok();
+    match rule {
+        Some(old) => Request { method: "PUT", path: format!("/api/rules/{}", old.id), body, done },
+        None => {
+            let first = if kind == "Block" { "?index=0" } else { "" };
+            Request { method: "POST", path: format!("/api/rules{first}"), body, done }
+        }
+    }
+}
+
+fn delete(rule: &Rule, done: String) -> Request {
+    Request { method: "DELETE", path: format!("/api/rules/{}", rule.id), body: None, done }
+}
+
 /// The request for `action` on `target`, or `None` if there is nothing to
-/// do (unblocking an app that is not blocked, ...). An existing one-click
-/// rule is updated rather than duplicated.
+/// do (unblocking an app that is not blocked, ...). The app's own rule is
+/// updated rather than duplicated.
 pub fn request(target: &Target, action: &QuickAction) -> Option<Request> {
     let name = &target.name;
+    let block = target.block.as_ref();
+    let set_limit = |download: Option<u64>, upload: Option<u64>, until: Option<i64>| {
+        let (download, upload) = (download.map(Rate), upload.map(Rate));
+        let done = format!("Limited {name}: {}", arrows(download, upload));
+        let change = |r: &mut Rule| {
+            r.action = Action::Limit { download, upload };
+            r.expires_at = until;
+        };
+        put(target, target.limit.as_ref(), "Limit", change, done)
+    };
     Some(match action {
-        QuickAction::Block if target.block_rule.is_some() => return None,
-        // First, so that no earlier allow rule overrides it.
-        QuickAction::Block => Request {
-            method: "POST",
-            path: "/api/rules?index=0".into(),
-            body: Some(
-                json!({"name": format!("Block {name}"), "match": {"app": glob_escape(&target.app.0)}, "action": {"type": "block"}}),
-            ),
-            done: format!("Blocked {name}"),
-        },
-        QuickAction::BlockFor(_) if target.block_rule.is_some() => return None,
+        QuickAction::Block if target.blocked().is_some_and(|r| r.expires_at.is_none()) => return None,
+        QuickAction::Block => put(target, block, "Block", |r| r.expires_at = None, format!("Blocked {name}")),
         QuickAction::BlockFor(secs) => {
             let until = chrono::Utc::now().timestamp() + *secs as i64;
-            Request {
-                method: "POST",
-                path: "/api/rules?index=0".into(),
-                body: Some(json!({
-                    "name": format!("Block {name} for {}", span(*secs)),
-                    "match": {"app": glob_escape(&target.app.0)},
-                    "action": {"type": "block"},
-                    "expires_at": until,
-                })),
-                done: format!("Blocked {name} for {}", span(*secs)),
-            }
+            let done = format!("Blocked {name} for {}", how_long(*secs));
+            put(target, block, "Block", |r| r.expires_at = Some(until), done)
         }
-        QuickAction::Unblock => Request {
-            method: "DELETE",
-            path: format!("/api/rules/{}", target.block_rule?),
-            body: None,
-            done: format!("Unblocked {name}"),
-        },
+        QuickAction::Unblock => delete(target.blocked()?, format!("Unblocked {name}")),
         QuickAction::Limit(rate) => {
-            let body = json!({
-                "name": format!("Limit {name}"),
-                "match": {"app": glob_escape(&target.app.0)},
-                "action": {"type": "limit", "download": rate, "upload": rate},
-            });
-            let (method, path) = match target.limit_rule {
-                Some(id) => ("PUT", format!("/api/rules/{id}")),
-                None => ("POST", "/api/rules".to_string()),
-            };
-            Request {
-                method,
-                path,
-                body: Some(body),
-                done: format!("Limited {name} to {}/s", format_bytes(*rate)),
-            }
+            let until = target.limited().and_then(|r| r.expires_at);
+            set_limit(Some(*rate), Some(*rate), until)
         }
-        QuickAction::RemoveLimit => Request {
-            method: "DELETE",
-            path: format!("/api/rules/{}", target.limit_rule?),
-            body: None,
-            done: format!("Removed the limit on {name}"),
-        },
+        QuickAction::SetLimit { download: None, upload: None, .. } | QuickAction::RemoveLimit => {
+            delete(target.limited()?, format!("Removed the limit on {name}"))
+        }
+        QuickAction::SetLimit { download, upload, until } => set_limit(*download, *upload, *until),
         QuickAction::Answer(answer) => Request {
             method: "POST",
             path: "/api/prompts/answer".into(),
@@ -130,57 +144,60 @@ pub fn request(target: &Target, action: &QuickAction) -> Option<Request> {
     })
 }
 
-/// `15 minutes`, `1 hour`, `2 hours`.
-pub fn span(secs: u64) -> String {
-    let (n, unit) = if secs >= 3600 && secs.is_multiple_of(3600) {
-        (secs / 3600, "hour")
-    } else {
-        (secs.div_ceil(60), "minute")
-    };
-    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn target(block: Option<u64>, limit: Option<u64>) -> Target {
-        Target {
-            app: AppId("/usr/bin/rclone".into()),
-            name: "rclone".into(),
-            block_rule: block,
-            limit_rule: limit,
-        }
+    fn rule(json: Value) -> Rule {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn target(block: Option<Rule>, limit: Option<Rule>) -> Target {
+        Target { app: AppId("/usr/bin/rclone".into()), name: "rclone".into(), block, limit }
     }
 
     #[test]
     fn requests() {
+        let app = json!({"app": "/usr/bin/rclone"});
+        let blocking = rule(json!({"id": 4, "match": app, "action": {"type": "block"}}));
         let r = request(&target(None, None), &QuickAction::Block).unwrap();
         assert_eq!((r.method, r.path.as_str()), ("POST", "/api/rules?index=0"));
         assert_eq!(r.body.unwrap()["match"]["app"], "/usr/bin/rclone");
-        assert_eq!(request(&target(Some(4), None), &QuickAction::Block), None, "already blocked");
-        let r = request(&target(None, None), &QuickAction::BlockFor(3600)).unwrap();
-        let body = r.body.unwrap();
-        assert_eq!(body["name"], "Block rclone for 1 hour");
-        let until = body["expires_at"].as_i64().unwrap();
-        assert!((until - chrono::Utc::now().timestamp() - 3600).abs() < 5);
-        assert_eq!(span(900), "15 minutes");
-        assert_eq!(request(&target(Some(4), None), &QuickAction::Unblock).unwrap().path, "/api/rules/4");
+        let blocked = target(Some(blocking.clone()), None);
+        assert_eq!(request(&blocked, &QuickAction::Block), None, "already blocked");
+        assert_eq!(request(&blocked, &QuickAction::Unblock).unwrap().path, "/api/rules/4");
         assert_eq!(request(&target(None, None), &QuickAction::Unblock), None);
 
+        let r = request(&blocked, &QuickAction::BlockFor(3600)).unwrap();
+        assert_eq!((r.method, r.path.as_str()), ("PUT", "/api/rules/4"), "updates, never duplicates");
+        assert_eq!(r.done, "Blocked rclone for 1 hour");
+        let until = r.body.unwrap()["expires_at"].as_i64().unwrap();
+        assert!((until - chrono::Utc::now().timestamp() - 3600).abs() < 5);
+        // A temporary block, or one switched off, becomes a lasting one.
+        for change in [json!({"expires_at": 99}), json!({"enabled": false})] {
+            let mut old = serde_json::to_value(&blocking).unwrap();
+            old.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            let r = request(&target(Some(rule(old)), None), &QuickAction::Block).unwrap();
+            let body = r.body.unwrap();
+            assert_eq!((r.method, body["enabled"].as_bool()), ("PUT", Some(true)));
+            assert!(body.get("expires_at").is_none());
+        }
+    }
+
+    #[test]
+    fn changing_a_limit_keeps_the_rest_of_the_rule() {
         let new = request(&target(None, None), &QuickAction::Limit(1_000_000)).unwrap();
-        assert_eq!((new.method, new.done.as_str()), ("POST", "Limited rclone to 1.00 MB/s"));
-        let body = new.body.unwrap();
-        assert_eq!(
-            (body["action"]["download"].as_u64(), body["action"]["upload"].as_u64()),
-            (Some(1_000_000), Some(1_000_000))
-        );
-        let existing = request(&target(None, Some(9)), &QuickAction::Limit(256_000)).unwrap();
-        assert_eq!(
-            (existing.method, existing.path.as_str()),
-            ("PUT", "/api/rules/9"),
-            "updates, never duplicates"
-        );
+        assert_eq!((new.method, new.done.as_str()), ("POST", "Limited rclone: ↓ 1 MB/s  ↑ 1 MB/s"));
+        let old = rule(json!({"id": 9, "name": "Nightly copy", "match": {"app": "rclone"},
+            "action": {"type": "limit", "upload": 5}, "expires_at": 99}));
+        let set = QuickAction::SetLimit { download: Some(256_000), upload: None, until: Some(99) };
+        let r = request(&target(None, Some(old.clone())), &set).unwrap();
+        assert_eq!((r.method, r.path.as_str()), ("PUT", "/api/rules/9"));
+        let changed = rule(r.body.unwrap());
+        let action = Action::Limit { download: Some(Rate(256_000)), upload: None };
+        assert_eq!(changed, Rule { action, ..old.clone() });
+        let none = QuickAction::SetLimit { download: None, upload: None, until: None };
+        assert_eq!(request(&target(None, Some(old)), &none).unwrap().method, "DELETE");
         assert_eq!(request(&target(None, None), &QuickAction::RemoveLimit), None);
     }
 }

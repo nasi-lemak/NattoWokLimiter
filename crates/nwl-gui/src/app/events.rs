@@ -36,7 +36,7 @@ fn describe(kind: &EventKind) -> Line {
         if name.is_empty() {
             format!("Rule #{rule}")
         } else {
-            format!("Rule #{rule} \u{201c}{name}\u{201d}")
+            format!("\u{201c}{name}\u{201d}")
         }
     };
     let (text, group, mark, subject) = match kind {
@@ -62,8 +62,7 @@ fn describe(kind: &EventKind) -> Line {
                 Some(rate) => format!("slowed to {rate}"),
                 None => "blocked".into(),
             };
-            let text =
-                format!("{}: quota used up, traffic {then} until the period resets", named(rule, name));
+            let text = format!("{}: quota used up, {then} until it starts over", named(rule, name));
             (text, Rules, Some(bad), Subject::Rule(*rule))
         }
         EventKind::RuleAdded { rule, name } => {
@@ -83,10 +82,10 @@ fn describe(kind: &EventKind) -> Line {
             (text, Rules, Some(warn), Subject::Rule(*rule))
         }
         EventKind::EnforcementError { message } => {
-            (format!("Enforcement error: {message}"), All, Some(bad), Subject::Nothing)
+            (format!("Rules couldn't be applied: {message}"), All, Some(bad), Subject::Nothing)
         }
         EventKind::EnforcementRecovered => {
-            ("Enforcement recovered".into(), All, Some(good), Subject::Nothing)
+            ("Rules are applied again".into(), All, Some(good), Subject::Nothing)
         }
         EventKind::Paused => ("All rules paused".into(), Rules, Some(warn), Subject::Nothing),
         EventKind::Resumed => ("All rules resumed".into(), Rules, Some(good), Subject::Nothing),
@@ -100,7 +99,7 @@ fn describe(kind: &EventKind) -> Line {
             (text, Rules, None, Subject::Nothing)
         }
         EventKind::NetworkChanged { name, metered, rules } => {
-            let kind = if *metered { "metered" } else { "unmetered" };
+            let kind = if *metered { "a metered" } else { "an unmetered" };
             let name = name.as_deref().map_or(String::new(), |n| format!(" {n}"));
             let n = plural(*rules as i64, "network rule");
             (
@@ -226,10 +225,7 @@ mod tests {
     fn events_say_what_they_are_about() {
         let line =
             describe(&EventKind::QuotaExhausted { rule: 3, name: "Cap steam".into(), slowed_to: None });
-        assert_eq!(
-            line.text,
-            "Rule #3 \u{201c}Cap steam\u{201d}: quota used up, traffic blocked until the period resets"
-        );
+        assert_eq!(line.text, "\u{201c}Cap steam\u{201d}: quota used up, blocked until it starts over");
         assert!(matches!(line.subject, Subject::Rule(3)) && line.mark.is_some());
     }
 }

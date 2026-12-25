@@ -896,12 +896,14 @@ async fn history_csv(State(s): State<AppState>, Query(q): Query<HistoryQuery>) -
 
 async fn usage_csv(State(s): State<AppState>, Query(q): Query<UsageQuery>) -> Response {
     let days = q.days.unwrap_or(30).clamp(1, 400);
-    csv(format!("nattowok-usage-{days}d.csv"), s.engine().usage_csv(days))
+    csv(format!("nattowok-usage-{days}d.csv"), s.engine().usage_csv(days, q.app.as_deref()))
 }
 
 #[derive(Deserialize)]
 struct UsageQuery {
     days: Option<usize>,
+    /// Only this app (for the CSV).
+    app: Option<String>,
 }
 
 async fn usage(State(s): State<AppState>, Query(q): Query<UsageQuery>) -> impl IntoResponse {
