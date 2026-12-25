@@ -46,15 +46,22 @@ Source: "..\..\target\release\nattowok-limiter.exe"; DestDir: "{app}"; Flags: ig
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 #ifdef DriverFolder
-; Windows may keep the driver loaded until the next restart: it is deleted then.
-Source: "{#DriverFolder}\WinDivert.dll"; DestDir: "{app}"; Tasks: driver; Flags: onlyifdoesntexist uninsrestartdelete
-Source: "{#DriverFolder}\WinDivert64.sys"; DestDir: "{app}"; Tasks: driver; Flags: onlyifdoesntexist uninsrestartdelete
+; Windows may keep the driver loaded until the next restart: it is replaced or deleted then.
+; (The same version again is left alone.)
+Source: "{#DriverFolder}\WinDivert.dll"; DestDir: "{app}"; Tasks: driver; Flags: restartreplace uninsrestartdelete
+Source: "{#DriverFolder}\WinDivert64.sys"; DestDir: "{app}"; Tasks: driver; Flags: restartreplace uninsrestartdelete
 Source: "{#DriverFolder}\WinDivert-LICENSE.txt"; DestDir: "{app}"; Tasks: driver; Flags: ignoreversion
 #endif
 
 [InstallDelete]
 ; The desktop app was called nattowok.exe before the rename (avoids clashing with NattoWokScanner).
 Type: files; Name: "{app}\nattowok.exe"
+#ifdef DriverFolder
+; Installed again without the packet driver.
+Type: files; Name: "{app}\WinDivert.dll"; Tasks: not driver
+Type: files; Name: "{app}\WinDivert64.sys"; Tasks: not driver
+Type: files; Name: "{app}\WinDivert-LICENSE.txt"; Tasks: not driver
+#endif
 
 [Icons]
 Name: "{group}\NattoWok Limiter"; Filename: "{app}\nattowok-limiter.exe"

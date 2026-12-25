@@ -271,7 +271,12 @@ pub fn watch_dns() -> Option<DnsQueue> {
             let mut q = sink.lock().unwrap_or_else(|p| p.into_inner());
             for a in answers {
                 if q.len() >= MAX_DNS_QUEUE {
-                    q.pop_front();
+                    // Claims make room for what name servers said.
+                    match q.iter().position(|a| a.claimed) {
+                        _ if a.claimed => continue,
+                        Some(i) => drop(q.remove(i)),
+                        None => drop(q.pop_front()),
+                    }
                 }
                 q.push_back(a);
             }

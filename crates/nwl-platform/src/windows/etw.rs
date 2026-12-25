@@ -7,7 +7,7 @@ use crate::{dnsetw, tcpetw, udpetw};
 use crate::{Error, Result};
 use nwl_core::dns::Answer;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use windows_sys::core::GUID;
@@ -25,6 +25,9 @@ const NAME_ROOM: usize = 1024;
 trait Sink: Send + Sync + 'static {
     /// `data`: the event's payload.
     fn event(&self, id: u16, data: &[u8]);
+    /// The session is over: nothing more will come. Somebody else may have
+    /// stopped it.
+    fn ended(&self);
 }
 
 /// A provider and the events wanted from it.
@@ -33,6 +36,9 @@ struct Source<'a> {
     events: &'a [u16],
     /// 0: all.
     keywords: u64,
+    /// Only accounts allowed to log to sessions may write to it. Not for
+    /// what programs log themselves, as themselves.
+    secure: bool,
 }
 
 /// A running trace; stopped when dropped.
@@ -156,6 +162,10 @@ impl<S: Sink> Session<S> {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = wide(&format!("{PREFIX}{what}-{}-{n}", std::process::id()));
         let mut props = properties();
+        if source.secure {
+            // SAFETY: a valid properties buffer.
+            unsafe { (*props_ptr(&mut props)).LogFileMode |= EVENT_TRACE_SECURE_MODE };
+        }
         let mut control = CONTROLTRACE_HANDLE { Value: 0 };
         // SAFETY: valid buffers; the name is NUL-terminated.
         let status = unsafe { StartTraceW(&mut control, name.as_ptr(), props_ptr(&mut props)) };
@@ -234,7 +244,7 @@ impl<S: Sink> Session<S> {
                     // SAFETY: a valid consumer handle; `sink` (the callback's
                     // context) lives as long as this thread.
                     unsafe { ProcessTrace(&consumer, 1, std::ptr::null(), std::ptr::null()) };
-                    drop(sink);
+                    sink.ended();
                 })
                 .map_err(|e| Error::io(format!("starting the {what} trace thread"), e))?,
         );
@@ -252,6 +262,17 @@ impl<S: Sink> Session<S> {
                 return 0;
             }
             u64::from((*p).EventsLost) + u64::from((*p).RealTimeBuffersLost)
+        }
+    }
+}
+
+#[cfg(test)]
+impl<S: Sink> Session<S> {
+    fn interrupt(&self) {
+        let mut props = properties();
+        // SAFETY: a valid session handle and properties buffer.
+        unsafe {
+            ControlTraceW(self.control, std::ptr::null(), props_ptr(&mut props), EVENT_TRACE_CONTROL_STOP);
         }
     }
 }
@@ -284,6 +305,7 @@ pub struct Traffic {
     pub udp: Mutex<udpetw::Totals>,
     pub tcp: Mutex<tcpetw::Totals>,
     pub events: AtomicU64,
+    pub ended: AtomicBool,
 }
 
 /// The program of a process, noted while it surely exists.
@@ -314,6 +336,9 @@ impl Sink for Traffic {
             self.events.fetch_add(1, Ordering::Relaxed);
             let mut totals = locked(&self.udp);
             if !totals.contains_key(&d.socket) {
+                if totals.len() >= udpetw::MAX_SOCKETS {
+                    return;
+                }
                 drop(totals);
                 let exe = program(d.socket.pid);
                 totals = locked(&self.udp);
@@ -324,6 +349,10 @@ impl Sink for Traffic {
             }
         }
     }
+
+    fn ended(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Counts what processes send and receive.
@@ -332,7 +361,9 @@ pub struct TrafficTrace(Session<Traffic>);
 impl TrafficTrace {
     pub fn start() -> Result<Self> {
         let events = [udpetw::UDP_EVENTS, tcpetw::TCP_EVENTS].concat();
-        let source = Source { provider: udpetw::PROVIDER, events: &events, keywords: udpetw::KEYWORDS };
+        // The kernel logs these; no program may make them up.
+        let (provider, keywords) = (udpetw::PROVIDER, udpetw::KEYWORDS);
+        let source = Source { provider, events: &events, keywords, secure: true };
         Ok(Self(Session::start("traffic", Traffic::default(), &source)?))
     }
 
@@ -350,6 +381,17 @@ impl TrafficTrace {
 
     pub fn lost(&self) -> u64 {
         self.0.lost()
+    }
+
+    /// Stops the session as somebody else could, for tests.
+    #[cfg(test)]
+    pub fn interrupt(&self) {
+        self.0.interrupt();
+    }
+
+    /// Whether it stopped by itself (somebody else stopped it).
+    pub fn ended(&self) -> bool {
+        self.0.sink.ended.load(Ordering::SeqCst)
     }
 
     /// Drops the totals of sockets that are forgotten, unless they moved
@@ -371,7 +413,8 @@ impl TrafficTrace {
     }
 }
 
-struct Lookups(mpsc::SyncSender<Vec<Answer>>);
+/// `None` once the session is over, which ends the reader.
+struct Lookups(Mutex<Option<mpsc::SyncSender<Vec<Answer>>>>);
 
 impl Sink for Lookups {
     fn event(&self, id: u16, data: &[u8]) {
@@ -380,8 +423,14 @@ impl Sink for Lookups {
         }
         if let Some(answers) = dnsetw::parse(data).filter(|a| !a.is_empty()) {
             // Full: the reader is stuck; a name less is better than waiting.
-            let _ = self.0.try_send(answers);
+            if let Some(to) = &*locked(&self.0) {
+                let _ = to.try_send(answers);
+            }
         }
+    }
+
+    fn ended(&self) {
+        locked(&self.0).take();
     }
 }
 
@@ -396,13 +445,20 @@ pub struct DnsWatcher {
 impl DnsWatcher {
     pub fn open() -> Result<Self> {
         let (tx, answers) = mpsc::sync_channel(4096);
-        let source = Source { provider: dnsetw::PROVIDER, events: &[dnsetw::COMPLETED], keywords: 0 };
-        Ok(Self { _session: Session::start("dns", Lookups(tx), &source)?, answers })
+        let (provider, events) = (dnsetw::PROVIDER, &[dnsetw::COMPLETED][..]);
+        let source = Source { provider, events, keywords: 0, secure: false };
+        Ok(Self { _session: Session::start("dns", Lookups(Mutex::new(Some(tx))), &source)?, answers })
     }
 
     /// The answers of the next lookup; `None` once the trace has ended.
     pub fn next(&self) -> Option<Vec<Answer>> {
         self.answers.recv().ok()
+    }
+
+    /// Stops the session as somebody else could, for tests.
+    #[cfg(test)]
+    pub fn interrupt(&self) {
+        self._session.interrupt();
     }
 
     /// Like [`next`](Self::next), waiting at most `for_`.

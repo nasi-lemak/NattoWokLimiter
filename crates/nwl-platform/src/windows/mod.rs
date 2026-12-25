@@ -108,6 +108,8 @@ pub struct WindowsMonitor {
     names: HashMap<u32, ProcessInfo>,
     /// Byte counts from the kernel, when the trace could be started.
     trace: Option<etw::TrafficTrace>,
+    /// Somebody stopped the trace: when to start it again.
+    trace_again: Option<Instant>,
     udp_book: udpetw::Book,
     tcp_book: tcpetw::Book,
     /// The trace's TCP totals, for the sample being taken.
@@ -127,12 +129,35 @@ impl WindowsMonitor {
             estats_enabled: HashSet::new(),
             names: HashMap::new(),
             trace,
+            trace_again: None,
             udp_book: udpetw::Book::default(),
             tcp_book: tcpetw::Book::default(),
             tcp_totals: tcpetw::Totals::new(),
             lost: 0,
             lost_checked: Instant::now(),
         })
+    }
+
+    /// Starts the trace again if somebody stopped it (any administrator
+    /// can), at most twice a minute.
+    fn keep_tracing(&mut self) {
+        if self.trace.as_ref().is_some_and(|t| t.ended()) {
+            tracing::warn!("the network trace was stopped; starting it again");
+            self.trace = None;
+            // The new one counts from zero.
+            self.udp_book = udpetw::Book::default();
+            self.tcp_book = tcpetw::Book::default();
+            self.trace_again = Some(Instant::now());
+        }
+        if self.trace_again.is_some_and(|at| Instant::now() >= at) {
+            match etw::TrafficTrace::start() {
+                Ok(trace) => (self.trace, self.trace_again) = (Some(trace), None),
+                Err(e) => {
+                    tracing::warn!("starting the network trace again: {e}");
+                    self.trace_again = Some(Instant::now() + std::time::Duration::from_secs(30));
+                }
+            }
+        }
     }
 
     fn process(&mut self, pid: u32) -> ProcessInfo {
@@ -322,14 +347,22 @@ impl Monitor for WindowsMonitor {
     }
 
     fn warnings(&self) -> Vec<String> {
-        if self.lost == 0 {
-            return vec![];
+        let mut out = Vec::new();
+        if self.lost > 0 {
+            out.push(format!(
+                "Windows dropped {} traffic reports because too much happened at once: UDP and short \
+                 connections may be counted too low",
+                self.lost
+            ));
         }
-        vec![format!(
-            "Windows dropped {} traffic reports because too much happened at once: UDP and short connections \
-             may be counted too low",
-            self.lost
-        )]
+        if self.trace_again.is_some() {
+            out.push(
+                "another program stopped the trace of network traffic: UDP and short connections aren't counted \
+                 until it can be started again"
+                    .into(),
+            );
+        }
+        out
     }
 
     fn name(&self) -> &'static str {
@@ -365,6 +398,7 @@ impl Monitor for WindowsMonitor {
         let mut live = HashSet::new();
         // Process ids are reused quickly on Windows.
         self.names.clear();
+        self.keep_tracing();
         // Read before the socket tables: what a connection in them moved
         // meanwhile is counted next time.
         self.tcp_totals = self.trace.as_ref().map(|t| t.tcp()).unwrap_or_default();
@@ -623,6 +657,8 @@ pub struct WindowsEnforcer {
     /// What the last filter update couldn't express.
     skipped: wfp::Skipped,
     filters_backoff: Backoff,
+    /// Of its own: holding new programs must not delay the rules.
+    hold_backoff: Backoff,
     checked_at: Instant,
     /// The QoS policies installed last (without their generation).
     qos: Option<String>,
@@ -655,6 +691,7 @@ impl WindowsEnforcer {
             hold: Vec::new(),
             skipped: wfp::Skipped::default(),
             filters_backoff: Backoff::default(),
+            hold_backoff: Backoff::default(),
             checked_at: Instant::now(),
             qos: None,
             qos_backoff: Backoff::default(),
@@ -671,37 +708,56 @@ impl WindowsEnforcer {
         let mut tampered = false;
         if self.checked_at.elapsed() >= CHECK_EVERY {
             self.checked_at = Instant::now();
-            if self.rules.is_some() && self.wfp.as_ref().is_some_and(|w| !w.intact()) {
-                tampered = true;
-                self.rules = None;
-                self.hold.clear();
+            if let Some(wfp) = self.wfp.as_mut().filter(|_| self.rules.is_some()) {
+                tampered = !wfp.intact();
+                // Also when a program's file is somewhere else for Windows
+                // now (a drive was plugged in).
+                if wfp.moved() || tampered {
+                    self.rules = None;
+                    self.hold.clear();
+                }
             }
         }
         let rules_differ = self.rules.as_deref() != Some(rules);
-        if !rules_differ && self.hold == hold {
+        let hold_differs = self.hold != hold && self.hold_backoff.waiting().is_none();
+        if !rules_differ && !hold_differs {
             return Ok((false, tampered));
         }
         if self.wfp.is_none() {
             self.wfp = Some(wfp::Wfp::open()?);
         }
         let wfp = self.wfp.as_mut().expect("just opened");
-        let result = (|| {
-            if rules_differ {
-                self.skipped = wfp.set_rules(rules.iter())?;
-                self.rules = Some(rules.to_vec());
+        if rules_differ {
+            match wfp.set_rules(rules.iter()) {
+                Ok(skipped) => {
+                    self.skipped = skipped;
+                    self.rules = Some(rules.to_vec());
+                }
+                Err(e) => {
+                    // The filtering service may have restarted: open it again
+                    // next time. Rules already in force stay (they outlive
+                    // the session), but which they are isn't known any more.
+                    self.wfp = None;
+                    self.rules = None;
+                    self.hold.clear();
+                    return Err(e);
+                }
             }
-            if self.hold != hold {
-                wfp.set_hold(hold.iter())?;
-                self.hold = hold.to_vec();
+        }
+        if hold_differs {
+            match wfp.set_hold(hold.iter()) {
+                Ok(()) => {
+                    self.hold = hold.to_vec();
+                    self.hold_backoff = Backoff::default();
+                }
+                Err(e) => {
+                    // Better not to hold than to hold by an old list.
+                    tracing::error!("holding new programs failed: {e}");
+                    wfp.release();
+                    self.hold.clear();
+                    self.hold_backoff.failed(&e);
+                }
             }
-            Ok(())
-        })();
-        if let Err(e) = result {
-            // The filtering service may have restarted: open it again next
-            // time. Rules already in force stay (they outlive the session).
-            self.wfp = None;
-            self.hold.clear();
-            return Err(e);
         }
         Ok((true, tampered))
     }
@@ -766,17 +822,34 @@ impl WindowsEnforcer {
     fn system_programs(&mut self) -> &[AppId] {
         if self.system_programs.is_empty() {
             let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
-            for folder in [root.clone(), root.join("System32"), root.join("SysWOW64")] {
-                let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path());
-                self.system_programs.extend(
-                    files
-                        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
-                        .map(|p| AppId(p.to_string_lossy().into_owned())),
-                );
-            }
+            self.system_programs = programs_under(root);
         }
         &self.system_programs
     }
+}
+
+/// The programs in a folder and those in it, a few levels down. Not spare
+/// copies of system files and drivers, of which there are tens of thousands,
+/// nor `Temp`, where anybody can put files.
+fn programs_under(root: PathBuf) -> Vec<AppId> {
+    const SKIP: [&str; 6] =
+        ["winsxs", "driverstore", "installer", "softwaredistribution", "servicing", "temp"];
+    let mut out = Vec::new();
+    let mut folders = vec![(root, 0)];
+    while let Some((folder, depth)) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let (path, name) = (entry.path(), entry.file_name().to_string_lossy().to_ascii_lowercase());
+            // A link to a folder isn't one here.
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                if depth < 4 && !SKIP.contains(&name.as_str()) {
+                    folders.push((path, depth + 1));
+                }
+            } else if name.ends_with(".exe") {
+                out.push(AppId(path.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    out
 }
 
 /// How long PowerShell may take before it is stopped.
@@ -832,6 +905,13 @@ impl Enforcer for WindowsEnforcer {
             }
             // Only what the engine knows: programs seen here may be waiting.
             winplan::add_hold(&mut plan, &hold, policy.known_apps, &self.options);
+            if plan.hold.is_empty() {
+                report.warnings.push(format!(
+                    "new apps are only noticed once they are connected: more than {} programs are known, too \
+                     many to let through one by one",
+                    winplan::MAX_HOLD_PROGRAMS
+                ));
+            }
         }
         report
             .gaps
@@ -857,6 +937,12 @@ impl Enforcer for WindowsEnforcer {
                 self.filters_backoff.failed(&e);
                 return Err(e);
             }
+        }
+        if let Some(e) = self.hold_backoff.waiting().filter(|_| !plan.hold.is_empty()) {
+            report.warnings.push(format!(
+                "new apps are only noticed once they are connected: holding them back failed ({e}); trying again \
+                 shortly"
+            ));
         }
         for (rule, program) in &self.skipped.programs {
             if let Some(rule) = *rule {
@@ -1009,6 +1095,48 @@ mod tests {
                 shared.tcp.lock().unwrap().iter().filter(|(f, _)| f.pid == me).collect::<Vec<_>>()
             );
             std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    /// Any administrator can stop a trace: it is noticed and started again.
+    #[test]
+    fn a_stopped_trace_starts_again() {
+        let mut monitor = WindowsMonitor::new().unwrap();
+        let Some(trace) = &monitor.trace else {
+            assert!(std::env::var_os("NWL_E2E").is_none(), "the trace didn't start");
+            return;
+        };
+        trace.interrupt();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !monitor.trace.as_ref().unwrap().ended() {
+            assert!(Instant::now() < deadline, "the end isn't noticed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        monitor.snapshot().unwrap();
+        assert!(monitor.warnings().is_empty(), "{:?}", monitor.warnings());
+        let shared = monitor.trace.as_ref().unwrap().shared().clone();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        while shared.events.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "nothing traced");
+            tx.send_to(&[7u8; 100], tx.local_addr().unwrap()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let watcher = etw::DnsWatcher::open().unwrap();
+        watcher.interrupt();
+        // Ends (this would wait forever otherwise), after what was waiting.
+        while watcher.next().is_some() {}
+    }
+
+    /// Programs that come with Windows are let through from the start, the
+    /// ones in folders of their own too.
+    #[test]
+    fn programs_of_windows_are_found() {
+        let found = programs_under(PathBuf::from(std::env::var_os("SystemRoot").unwrap()));
+        eprintln!("{} programs", found.len());
+        assert!(found.len() < winplan::MAX_HOLD_PROGRAMS / 2, "{}", found.len());
+        for name in [r"\system32\curl.exe", r"\windowspowershell\v1.0\powershell.exe"] {
+            assert!(found.iter().any(|p| p.0.to_lowercase().ends_with(name)), "{name}");
         }
     }
 

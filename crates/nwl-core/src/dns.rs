@@ -242,6 +242,31 @@ impl DnsCache {
         out
     }
 
+    /// An address of exactly this name, a confirmed one if there is one, and
+    /// whether it is.
+    pub fn address_of(&self, name: &str, now: i64) -> Option<(IpAddr, bool)> {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        let found = self.by_ip.iter().filter_map(|(ip, names)| {
+            let n = names.iter().find(|n| n.name == name && n.expires > now)?;
+            Some((n.confirmed <= now, *ip))
+        });
+        found.min().map(|(claimed, ip)| (ip, !claimed))
+    }
+
+    /// Names matching `patterns` that a program claims and no name server
+    /// has confirmed, or not for much longer than `until`.
+    pub fn unconfirmed(&self, patterns: &[DomainPattern], now: i64, until: i64) -> Vec<String> {
+        if patterns.is_empty() {
+            return vec![];
+        }
+        let names = self.by_ip.values().flatten().filter(|n| n.expires > now && n.confirmed <= until);
+        let mut out: Vec<String> =
+            names.filter(|n| patterns.iter().any(|p| p.matches(&n.name))).map(|n| n.name.clone()).collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     pub fn len(&self) -> usize {
         self.by_ip.len()
     }
@@ -495,6 +520,12 @@ mod tests {
         c.insert(&says(false), 100);
         assert_ne!(c.generation(), before, "rules are worked out again");
         assert_eq!(c.addresses(&site, 101, true), [ip]);
+        assert_eq!(c.address_of("WWW.example.com.", 101), Some((ip, true)));
+        assert_eq!(c.address_of("example.com", 101), None, "of a subdomain only");
+        // Asked for again before the answer runs out.
+        assert!(c.unconfirmed(&site, 101, 221).is_empty());
+        assert_eq!(c.unconfirmed(&site, 600, 720), ["www.example.com"]);
+        assert!(c.unconfirmed(&[DomainPattern("example.org".into())], 600, 720).is_empty());
         // The claim is renewed, the answer isn't.
         c.insert(&says(true), 600);
         let before = c.generation();

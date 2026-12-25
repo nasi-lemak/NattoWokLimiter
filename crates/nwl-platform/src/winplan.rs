@@ -179,6 +179,29 @@ fn names_a_program(app: &AppId) -> bool {
     app.0.contains(['\\', '/']) || app.0 == KERNEL
 }
 
+/// The devices as paths a person or program can use.
+const GLOBAL_ROOT: &str = r"\\?\GLOBALROOT";
+const SHARES: &str = r"\device\mup\";
+
+/// A path for a file WFP names by its device (`\device\…`, lower case)
+/// that isn't on a drive with a letter: on a share, `\\server\share\…`.
+pub fn device_path(name: &str) -> Option<String> {
+    let lower = name.to_lowercase();
+    if let Some(share) = lower.strip_prefix(SHARES) {
+        return Some(format!(r"\\{share}"));
+    }
+    lower.starts_with(r"\device\").then(|| format!("{GLOBAL_ROOT}{name}"))
+}
+
+/// The reverse of [`device_path`]: how WFP names such a file.
+pub fn device_name(path: &str) -> Option<String> {
+    if let Some(name) = path.strip_prefix(GLOBAL_ROOT) {
+        return Some(name.to_lowercase());
+    }
+    let share = path.strip_prefix(r"\\").filter(|s| !s.starts_with(['?', '.']))?;
+    Some(format!("{SHARES}{}", share.to_lowercase()))
+}
+
 /// Traffic a computer needs to stay on the network, whatever the rules say:
 /// address assignment (DHCP), IPv6 neighbour discovery and multicast
 /// listeners, and the ICMP errors that report unreachable hosts and packet
@@ -624,7 +647,8 @@ pub fn enforcer_capabilities(packet_driver: bool) -> Vec<crate::Capability> {
             "domain_rules",
             Partial,
             "addresses from Windows' DNS client; names looked up another way (encrypted DNS inside a browser) \
-             aren't seen",
+             aren't seen; allow rules apply once the service has looked the name up itself, so the first \
+             connection may still be blocked",
             "Windows CI test",
         ),
         C::new(
@@ -865,6 +889,22 @@ mod tests {
         // Too many programs to list: held as they are noticed instead.
         let many: BTreeSet<AppId> = (0..=MAX_HOLD_PROGRAMS).map(|i| AppId(format!(r"C:\{i}.exe"))).collect();
         assert!(held(&many, &everyone).hold.is_empty());
+    }
+
+    #[test]
+    fn programs_without_a_drive_letter_have_paths() {
+        for (name, path) in [
+            (r"\device\mup\nas\tools\a.exe", r"\\nas\tools\a.exe"),
+            (r"\device\harddiskvolume7\x\a.exe", r"\\?\GLOBALROOT\device\harddiskvolume7\x\a.exe"),
+        ] {
+            assert_eq!(device_path(name).as_deref(), Some(path));
+            assert_eq!(device_name(path).as_deref(), Some(name));
+            assert!(names_a_program(&AppId(path.into())));
+        }
+        assert_eq!(device_path("system"), None);
+        for other in [r"C:\a.exe", "System", r"\\?\Volume{1}\a.exe"] {
+            assert_eq!(device_name(other), None);
+        }
     }
 
     #[test]

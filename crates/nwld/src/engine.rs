@@ -154,6 +154,8 @@ pub struct Engine {
     /// Warnings fixed at startup (degraded backends), shown alongside the
     /// enforcer's per-tick warnings.
     startup_warnings: Vec<String>,
+    /// What the monitor can't do at the moment.
+    monitor_warnings: Vec<String>,
     period_keys: BTreeMap<&'static str, String>,
     /// The clock (UTC) at the last [`advance_clock`](Self::advance_clock),
     /// to tell a clock correction from a time-zone change.
@@ -320,6 +322,7 @@ impl Engine {
             capabilities: Default::default(),
             snapshot_failures: 0,
             startup_warnings: Vec::new(),
+            monitor_warnings: Vec::new(),
             period_keys: BTreeMap::new(),
             clock_utc: None,
             suppress_new_app_events,
@@ -332,6 +335,21 @@ impl Engine {
             engine.add_startup_warning(w);
         }
         Ok(engine)
+    }
+
+    /// What the backends say about themselves now: a trace can stop, and a
+    /// driver can turn out not to work once it is needed.
+    pub fn set_backends(
+        &mut self,
+        enforcer: &str,
+        capabilities: nwl_core::api::Capabilities,
+        warnings: Vec<String>,
+    ) {
+        if self.status.enforcer != enforcer {
+            self.status.enforcer = enforcer.to_string();
+        }
+        self.capabilities = capabilities;
+        self.monitor_warnings = warnings;
     }
 
     pub fn add_startup_warning(&mut self, warning: String) {
@@ -407,6 +425,13 @@ impl Engine {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// Domains in allow rules. They only cover addresses a name server gave
+    /// for a name, so names a program merely claims are looked up.
+    pub fn allowed_domains(&self) -> Vec<nwl_core::dns::DomainPattern> {
+        let allow = self.rules.enabled().filter(|r| r.action == Action::Allow);
+        allow.flat_map(|r| r.matcher.domains.iter().cloned()).collect()
     }
 
     /// Starts fingerprinting app programs (a worker thread).
@@ -750,10 +775,13 @@ impl Engine {
     fn rules_for_host(&self, host: &str) -> (Option<std::net::IpAddr>, RuleSet) {
         let now = chrono::Utc::now().timestamp();
         let dns = self.dns.lock().unwrap_or_else(|p| p.into_inner());
-        let ip = dns.addresses(&[nwl_core::dns::DomainPattern(host.into())], now, false).into_iter().next();
+        let known = dns.address_of(host, now);
+        let ip = known.map(|(ip, _)| ip);
         let rules = self.effective_with(&self.rules, |patterns, confirmed| {
             let mut all = dns.addresses(patterns, now, confirmed);
-            if patterns.iter().any(|p| p.matches(host)) {
+            // An address only a program claims isn't covered by allow rules.
+            let covered = !confirmed || known.is_none_or(|(_, sure)| sure);
+            if covered && patterns.iter().any(|p| p.matches(host)) {
                 all.push(ip.unwrap_or(UNKNOWN_ADDRESS));
             }
             all
@@ -1489,7 +1517,9 @@ impl Engine {
                 }
                 self.status.failing_since = None;
                 self.status.applied_at = Some(chrono::Utc::now().timestamp());
-                self.status.warnings = self.startup_warnings.iter().cloned().chain(report.warnings).collect();
+                let new = self.monitor_warnings.iter().filter(|w| !self.startup_warnings.contains(w));
+                self.status.warnings =
+                    self.startup_warnings.iter().chain(new).cloned().chain(report.warnings).collect();
                 // A limit standing in for a used-up quota is reported as
                 // the quota, the rule the user wrote.
                 self.status.gaps = report
@@ -2263,6 +2293,35 @@ mod tests {
         assert!(e.simulate(&ask("example.com")).verdict.starts_with("allowed for now, this computer only"));
     }
 
+    /// An allow rule doesn't cover an address only a program claims.
+    #[test]
+    fn a_check_tells_claimed_names_from_confirmed_ones() {
+        let mut e = Engine::new(temp_store("simulate-claimed"), 10).unwrap();
+        for r in [
+            r#"{"match":{"domains":["example.com"]},"action":{"type":"allow"}}"#,
+            r#"{"match":{},"action":{"type":"block"}}"#,
+        ] {
+            e.add_rule(rule(r)).unwrap();
+        }
+        e.ingest(snap(0, 0, 0), at(12));
+        assert_eq!(e.allowed_domains().len(), 1);
+        let blocked = |e: &mut Engine, domain: &str| {
+            let app = "/opt/steam/steam".into();
+            let ask = SimulateRequest { app, domain: Some(domain.into()), ..Default::default() };
+            e.simulate(&ask).blocked
+        };
+        let says = |e: &Engine, claimed| {
+            let names = vec!["www.example.com".into()];
+            let answer = nwl_core::dns::Answer { ip: "192.0.2.7".parse().unwrap(), names, ttl: 600, claimed };
+            e.dns_cache().lock().unwrap().insert(&answer, chrono::Utc::now().timestamp());
+        };
+        says(&e, true);
+        assert!(blocked(&mut e, "www.example.com"));
+        assert!(!blocked(&mut e, "example.com"), "will be looked up");
+        says(&e, false);
+        assert!(!blocked(&mut e, "www.example.com"));
+    }
+
     /// Blocking what looks up names breaks every other app: the check says so.
     #[test]
     fn a_blocked_resolver_is_named_as_a_cause() {
@@ -2579,6 +2638,14 @@ mod tests {
         assert_eq!(e.status.warnings, vec!["eBPF unavailable".to_string(), "rule 3: x".to_string()]);
         e.record_enforcement("v", Ok(EnforceReport::default()));
         assert_eq!(e.status.warnings, vec!["eBPF unavailable".to_string()]);
+        // What the monitor says now, once, for as long as it says it.
+        let says = ["eBPF unavailable".to_string(), "the trace stopped".to_string()];
+        e.set_backends("driver", Default::default(), says.to_vec());
+        e.record_enforcement("v", Ok(EnforceReport::default()));
+        assert_eq!((&e.status.warnings[..], e.status.enforcer.as_str()), (&says[..], "driver"));
+        e.set_backends("driver", Default::default(), vec![]);
+        e.record_enforcement("v", Ok(EnforceReport::default()));
+        assert_eq!(e.status.warnings, says[..1]);
     }
 
     #[test]

@@ -197,6 +197,11 @@ jobs:
           $speed = [double](& $curl -s -o NUL --max-time 8 -w '%{speed_download}' https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe)
           "limited to 500 KB/s, measured $([int]($speed / 1000)) KB/s"
           if ($speed -lt 350000 -or $speed -gt 600000) { & "$dir\nwl.exe" status; throw "the limit didn't hold" }
+          # Unticked again: the driver goes.
+          Start-Process .\nattowok-limiter-setup-x86_64.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/MERGETASKS=!driver' -Wait
+          Start-Sleep -Seconds 8
+          if (Test-Path "$dir\WinDivert.dll") { throw "the driver stayed" }
+          if ((& $can) -ne 'no') { throw "limit_download after removing the driver: $(& $can)" }
           Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
           Start-Sleep -Seconds 5
           if (Get-Service NattoWokLimiter -ErrorAction SilentlyContinue) { throw "service left behind after uninstall" }

@@ -6,9 +6,14 @@
 //! the address when no DNS answer did.
 //!
 //! It is only what the program *claims*: see [`Answer::claimed`]. It is
-//! missing when the program encrypts it (ECH), and for QUIC.
+//! missing for QUIC. When the program encrypts it (ECH) there is only the
+//! name of the provider that decrypts it, which is ignored if well known.
 //!
 //! [`Answer::claimed`]: crate::dns::Answer::claimed
+
+/// What stands in place of an encrypted name. (Browsers also send a dummy
+/// encrypted name next to the real one, so its presence says nothing.)
+const ECH_PUBLIC_NAMES: [&str; 2] = ["cloudflare-ech.com", "cloudflare-esni.com"];
 
 /// The host name in a ClientHello at the start of `payload`, a TCP segment.
 /// A message that continues in later segments is read as far as it goes.
@@ -37,7 +42,8 @@ pub fn server_name(payload: &[u8]) -> Option<String> {
             // Browsers always send host names, never addresses.
             let host = which == 0 && name.contains(&b'.') && len <= 253 && name.iter().all(ok);
             let host = host && !name.iter().all(|b| b.is_ascii_digit() || *b == b'.');
-            return host.then(|| String::from_utf8_lossy(name).trim_end_matches('.').to_ascii_lowercase());
+            let name = String::from_utf8_lossy(name).trim_end_matches('.').to_ascii_lowercase();
+            return (host && !ECH_PUBLIC_NAMES.contains(&name.as_str())).then_some(name);
         }
         at += len;
     }
@@ -83,7 +89,7 @@ mod tests {
         let mut long = hello.clone();
         long[4] = 0xff; // the record claims more than is here
         assert_eq!(server_name(&long).as_deref(), Some("www.example.com"));
-        for other in ["192.0.2.1", "localhost", "a b.example", "x\u{1b}.example"] {
+        for other in ["Cloudflare-ECH.com", "192.0.2.1", "localhost", "a b.example", "x\u{1b}.example"] {
             assert_eq!(server_name(&client_hello(other)), None, "{other}");
         }
         assert_eq!(server_name(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n padding padding"), None);

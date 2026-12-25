@@ -22,8 +22,9 @@ const BURST: f64 = 0.05;
 /// ... but at least a few full packets.
 const MIN_BURST: f64 = 4.0 * 1500.0;
 /// How long a queue may get, as time at the slowest of its limits. Longer,
-/// and TCP takes waiting packets for lost ones and sends them again.
-const MAX_WAIT: f64 = 0.3;
+/// and TCP takes waiting packets for lost ones and sends them again (Windows
+/// after 0.3 s at the earliest).
+const MAX_WAIT: f64 = 0.2;
 /// ... but at least this many bytes, so that slow limits don't lose nearly
 /// everything.
 const MIN_QUEUE: usize = 16 * 1500;
@@ -368,7 +369,7 @@ mod tests {
         for i in 0..1000 {
             assert_eq!(s.push(&[A], 1500, i), None);
         }
-        assert_eq!((s.dropped, s.queued), (800, 300_000));
+        assert_eq!((s.dropped, s.queued), (867, 199_500));
         let mut order: Vec<u32> = std::iter::from_fn(|| s.pop(0)).collect();
         assert!((30..40).contains(&order.len()), "about 50 ms at once: {}", order.len());
         let mut now = 0;
@@ -380,7 +381,7 @@ mod tests {
             }
         }
         assert!(order.is_sorted());
-        assert!((200 * MS..400 * MS).contains(&now), "the last one waited {} ms", now / MS);
+        assert!((100 * MS..250 * MS).contains(&now), "the last one waited {} ms", now / MS);
         assert_eq!((s.queued, s.queues.len()), (0, 0));
     }
 

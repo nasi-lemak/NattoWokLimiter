@@ -131,6 +131,15 @@ fn backends(args: &Args) -> anyhow::Result<Backends> {
 }
 
 /// The sampling loop. Runs on its own thread because backends block.
+fn capabilities(monitor: &dyn Monitor, enforcer: &dyn Enforcer) -> nwl_core::api::Capabilities {
+    nwl_core::api::Capabilities {
+        monitor: monitor.name().to_string(),
+        enforcer: enforcer.name().to_string(),
+        monitoring: monitor.capabilities(),
+        enforcement: enforcer.capabilities(),
+    }
+}
+
 fn run_engine(
     engine: Arc<Mutex<Engine>>,
     mut monitor: Box<dyn Monitor>,
@@ -150,7 +159,9 @@ fn run_engine(
         if let Err(e) = &result {
             tracing::error!("enforcement failed: {e}");
         }
+        let (name, now) = (enforcer.name(), capabilities(monitor.as_ref(), enforcer.as_ref()));
         let mut eng = lock();
+        eng.set_backends(name, now, monitor.warnings());
         eng.record_enforcement(&policy.version, result);
         let cut = eng.connections_to_cut();
         let overview = serde_json::to_string(&eng.overview());
@@ -282,34 +293,56 @@ fn start_dns(engine: &Arc<Mutex<Engine>>, demo: bool, setup: &Setup) -> anyhow::
         match nwl_platform::windows::etw::DnsWatcher::open() {
             Ok(watcher) => {
                 let cache = cache.clone();
-                std::thread::Builder::new().name("dns".into()).spawn(move || {
-                    while let Some(answers) = watcher.next() {
+                let mut watcher = Some(watcher);
+                std::thread::Builder::new().name("dns".into()).spawn(move || loop {
+                    while let Some(answers) = watcher.as_ref().and_then(|w| w.next()) {
                         let mut c = cache.lock().unwrap_or_else(|p| p.into_inner());
                         for a in &answers {
                             c.insert(a, now());
                         }
                     }
-                    tracing::warn!("stopped watching DNS lookups");
+                    // Any administrator can stop a trace.
+                    tracing::warn!("the trace of DNS lookups ended; starting it again");
+                    watcher = nwl_platform::windows::etw::DnsWatcher::open()
+                        .inspect_err(|e| tracing::warn!("not watching DNS lookups: {e}"))
+                        .ok();
+                    std::thread::sleep(Duration::from_secs(if watcher.is_some() { 1 } else { 30 }));
                 })?;
             }
             Err(e) => tracing::info!("not watching DNS lookups ({e}); domain names need Administrator"),
         }
     }
     let engine = engine.clone();
-    std::thread::Builder::new().name("domains".into()).spawn(move || loop {
-        let domains = engine.lock().unwrap_or_else(|p| p.into_inner()).rule_domains();
-        for domain in domains {
-            let Ok(ips) = dns_lookup::lookup_host(&domain) else { continue };
-            let mut c = cache.lock().unwrap_or_else(|p| p.into_inner());
-            for ip in ips {
-                c.insert(
-                    &nwl_core::dns::Answer { ip, names: vec![domain.clone()], ttl: 300, claimed: false },
-                    now(),
-                );
+    std::thread::Builder::new().name("domains".into()).spawn(move || {
+        let locked = || cache.lock().unwrap_or_else(|p| p.into_inner());
+        // Names looked up lately, and when.
+        let mut asked: std::collections::HashMap<String, Instant> = Default::default();
+        let minute = Duration::from_secs(60);
+        loop {
+            let (exact, allowed) = {
+                let e = engine.lock().unwrap_or_else(|p| p.into_inner());
+                (e.rule_domains(), e.allowed_domains())
+            };
+            // Allow rules need a name server's word for what programs claim,
+            // also before the last answer runs out. (Our own lookups are
+            // reported like everyone's; `asked` keeps that from going on.)
+            let claimed = locked().unconfirmed(&allowed, now(), now() + 120);
+            asked.retain(|_, at| at.elapsed() < minute);
+            for name in exact.into_iter().chain(claimed).take(1000) {
+                if asked.contains_key(&name) {
+                    continue;
+                }
+                asked.insert(name.clone(), Instant::now());
+                let Ok(ips) = dns_lookup::lookup_host(&name) else { continue };
+                let mut c = locked();
+                for ip in ips {
+                    let names = vec![name.clone()];
+                    c.insert(&nwl_core::dns::Answer { ip, names, ttl: 300, claimed: false }, now());
+                }
             }
+            locked().prune(now());
+            std::thread::sleep(Duration::from_secs(1));
         }
-        cache.lock().unwrap_or_else(|p| p.into_inner()).prune(now());
-        std::thread::sleep(Duration::from_secs(60));
     })?;
     Ok(())
 }
@@ -549,12 +582,7 @@ async fn run(
     };
     engine.status.monitor = monitor.name().to_string();
     engine.status.enforcer = enforcer.name().to_string();
-    engine.capabilities = nwl_core::api::Capabilities {
-        monitor: monitor.name().to_string(),
-        enforcer: enforcer.name().to_string(),
-        monitoring: monitor.capabilities(),
-        enforcement: enforcer.capabilities(),
-    };
+    engine.capabilities = capabilities(monitor.as_ref(), enforcer.as_ref());
     engine.status.enforcing = enforcing;
     for w in warning.into_iter().chain(setup.warning.clone()) {
         tracing::warn!("{w}");

@@ -4,8 +4,11 @@
 //! TCP extended statistics (EStats) are exact, but only for connections that
 //! are open when a sample is taken, and only from then on. The trace also
 //! sees connections that open and close between samples, and the first bytes
-//! of the others. Both only ever miss bytes (never invent them), so for an
-//! open connection the larger of the two readings is the better one.
+//! of the others. Data that had to be sent again counts in EStats but not in
+//! the trace, and the trace loses events when too much happens at once, so
+//! for an open connection the larger of the two readings is the better one.
+//! EStats end before the connection does, so a reading never falls below the
+//! last one: a lower one would look like a new connection and count twice.
 //!
 //! Pure and platform-independent; the session is in `windows/etw.rs`.
 
@@ -102,16 +105,27 @@ pub struct Gone {
     pub exe: Option<Arc<Path>>,
 }
 
-/// What was reported of connections that closed.
+struct Seen {
+    /// The trace's totals.
+    traced: (u64, u64),
+    /// The reading handed out.
+    given: (u64, u64),
+    changed_ms: u64,
+}
+
+fn larger(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+    (a.0.max(b.0), a.1.max(b.1))
+}
+
+/// What was reported of each connection.
 #[derive(Default)]
 pub struct Book {
-    /// Totals last reported, and when they last changed.
-    reported: HashMap<Flow, ((u64, u64), u64)>,
+    seen: HashMap<Flow, Seen>,
 }
 
 impl Book {
-    /// The reading for an open connection: the larger of EStats and the
-    /// trace, in each direction.
+    /// The reading for an open connection: the largest of EStats, the trace
+    /// and the last reading, in each direction.
     pub fn open(
         &mut self,
         totals: &Totals,
@@ -119,18 +133,22 @@ impl Book {
         estats: Option<(u64, u64)>,
         mono_ms: u64,
     ) -> Option<(u64, u64)> {
-        let traced = Flow::of(key).and_then(|f| {
-            let t = totals.get(&f).map(|t| (t.sent, t.recv))?;
-            let entry = self.reported.entry(f).or_insert((t, mono_ms));
-            if entry.0 != t {
-                *entry = (t, mono_ms);
-            }
-            Some(t)
-        });
-        match (estats, traced) {
-            (Some(e), Some(t)) => Some((e.0.max(t.0), e.1.max(t.1))),
-            (e, t) => e.or(t),
+        let Some(flow) = Flow::of(key) else { return estats };
+        let traced = totals.get(&flow).map(|t| (t.sent, t.recv));
+        let now = match (estats, traced) {
+            (Some(e), Some(t)) => larger(e, t),
+            (e, t) => e.or(t)?,
+        };
+        let new = Seen { traced: (0, 0), given: (0, 0), changed_ms: mono_ms };
+        let seen = self.seen.entry(flow).or_insert(new);
+        // Without a trace a lower reading is another connection with the
+        // same addresses. The trace's totals go on over both.
+        let given = if traced.is_some() { larger(now, seen.given) } else { now };
+        let traced = traced.unwrap_or(seen.traced);
+        if (seen.traced, seen.given) != (traced, given) {
+            *seen = Seen { traced, given, changed_ms: mono_ms };
         }
+        Some(given)
     }
 
     /// Connections that moved bytes since they were last reported but
@@ -145,18 +163,20 @@ impl Book {
         let mut gone = Vec::new();
         for (flow, t) in totals {
             let total = (t.sent, t.recv);
-            if self.reported.get(flow).is_some_and(|r| r.0 == total) || open.contains(&flow.key()) {
+            let seen = self.seen.get(flow);
+            if seen.is_some_and(|s| s.traced == total) || open.contains(&flow.key()) {
                 continue;
             }
-            self.reported.insert(*flow, (total, mono_ms));
-            gone.push(Gone { flow: *flow, sent: t.sent, recv: t.recv, exe: t.exe.clone() });
+            let given = seen.map_or(total, |s| larger(total, s.given));
+            self.seen.insert(*flow, Seen { traced: total, given, changed_ms: mono_ms });
+            gone.push(Gone { flow: *flow, sent: given.0, recv: given.1, exe: t.exe.clone() });
         }
         gone.sort_by_key(|g| (g.flow.pid, g.flow.local, g.flow.remote));
         let mut forget = Vec::new();
-        self.reported.retain(|flow, (total, changed)| {
-            let keep = mono_ms.saturating_sub(*changed) <= CLOSED_RETAIN_MS || open.contains(&flow.key());
+        self.seen.retain(|flow, s| {
+            let keep = mono_ms.saturating_sub(s.changed_ms) <= CLOSED_RETAIN_MS || open.contains(&flow.key());
             if !keep {
-                forget.push((*flow, *total));
+                forget.push((*flow, s.traced));
             }
             keep
         });
@@ -216,7 +236,8 @@ mod tests {
         assert_eq!(book.open(&totals, &f.key(), None, 0), None);
         totals.insert(f, Tally { sent: 100, recv: 50, exe: None });
         assert_eq!(book.open(&totals, &f.key(), Some((20, 80)), 0), Some((100, 80)));
-        assert_eq!(book.open(&totals, &f.key(), None, 0), Some((100, 50)));
+        // EStats end with the connection: the reading doesn't fall.
+        assert_eq!(book.open(&totals, &f.key(), None, 0), Some((100, 80)));
 
         // One that came and went between samples is reported once.
         totals.insert(brief, Tally { sent: 7, recv: 8, exe: None });
@@ -229,7 +250,7 @@ mod tests {
         // Closed after moving more: its whole count, under the same key.
         totals.get_mut(&f).unwrap().sent = 130;
         let (gone, _) = book.gone(&totals, &HashSet::new(), 3000);
-        assert_eq!((gone.len(), gone[0].sent), (1, 130));
+        assert_eq!((gone.len(), gone[0].sent, gone[0].recv), (1, 130, 80));
         // Closed without moving more: nothing new.
         assert!(book.gone(&totals, &HashSet::new(), 4000).0.is_empty());
 
@@ -237,5 +258,46 @@ mod tests {
         let late = 3000 + CLOSED_RETAIN_MS + 1;
         let (_, forget) = book.gone(&totals, &HashSet::from([brief.key()]), late);
         assert_eq!(forget, [(f, (130, 50))]);
+    }
+
+    #[test]
+    fn a_trace_behind_estats_counts_nothing_twice() {
+        use nwl_core::accounting::Accountant;
+        use nwl_core::model::{Connection, ProcessInfo, Snapshot};
+        let f = flow(5, "10.0.0.2:50000", "1.2.3.4:443");
+        let (mut book, mut totals, mut accounts) =
+            (Book::default(), Totals::new(), Accountant::new(10, 60_000));
+        let mut count = |ms: u64, bytes: Option<(u64, u64)>| {
+            let mut snap = Snapshot { mono_ms: ms, ..Default::default() };
+            let exe = Some("/a".into());
+            snap.processes.insert(5, ProcessInfo { pid: 5, name: "a".into(), exe, uid: None });
+            snap.connections.extend(bytes.map(|(sent, recv)| Connection {
+                key: f.key(),
+                state: None,
+                pid: Some(5),
+                uid: None,
+                bytes_sent: Some(sent),
+                bytes_recv: Some(recv),
+                rtt_us: None,
+                closed: false,
+            }));
+            accounts.ingest(&snap).iter().map(|d| d.up).sum::<u64>()
+        };
+        count(0, None);
+        let open = |book: &mut Book, totals: &Totals, e| book.open(totals, &f.key(), e, 0);
+        // The trace hasn't delivered anything yet.
+        let mut up = count(1000, open(&mut book, &totals, Some((1000, 0))));
+        // Two bytes were sent twice; then the connection is closing.
+        totals.insert(f, Tally { sent: 998, recv: 0, exe: None });
+        up += count(2000, open(&mut book, &totals, None));
+        totals.get_mut(&f).unwrap().sent = 999;
+        let gone = book.gone(&totals, &HashSet::new(), 3000).0;
+        up += count(3000, Some((gone[0].sent, gone[0].recv)));
+        assert_eq!(up, 1000);
+        // Without a trace, a lower reading is a new connection's.
+        let none = Totals::new();
+        let other = flow(6, "10.0.0.2:50000", "1.2.3.4:443").key();
+        assert_eq!(book.open(&none, &other, Some((50, 0)), 0), Some((50, 0)));
+        assert_eq!(book.open(&none, &other, Some((10, 0)), 0), Some((10, 0)));
     }
 }

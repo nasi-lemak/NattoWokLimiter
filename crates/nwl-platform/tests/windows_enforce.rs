@@ -378,6 +378,23 @@ mod e2e {
         assert!(report.warnings.iter().any(|w| w.contains("put back")), "{report:?}");
         assert!(ask(&client, "tcp", tcp).starts_with("error"));
 
+        step("a program on a drive that appears later is blocked");
+        let drive = Drive::free();
+        let there = PathBuf::from(format!(r"{}\nwl-other.exe", drive.0));
+        let late = format!(r#"[{{"id":1,"match":{{"app":{}}},"action":{{"type":"block"}}}}]"#, json(&there));
+        // Reported as not enforced yet.
+        let report = b.try_apply(&late, None).unwrap();
+        assert_eq!(report.gaps.len(), 1, "{report:?}");
+        drive.connect(&b.dir);
+        assert_eq!(ask(&there, "tcp", tcp), "ok");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !b.try_apply(&late, None).unwrap().gaps.is_empty() {
+            assert!(Instant::now() < deadline, "the drive isn't noticed");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        assert!(ask(&there, "tcp", tcp).starts_with("error"));
+        drop(drive);
+
         step("a new program is held before its first packet");
         hold(b, tcp);
 
@@ -395,6 +412,26 @@ mod e2e {
         match std::env::var_os("NWL_DRIVER_FOLDER") {
             Some(folder) => limits(b, &client, &other, folder.into()),
             None => step("no packet driver: limits are not tested"),
+        }
+    }
+
+    /// A drive letter for a folder, until dropped.
+    struct Drive(String);
+
+    impl Drive {
+        fn free() -> Self {
+            let letter = ('G'..='Z').rev().find(|l| !Path::new(&format!(r"{l}:\")).exists()).unwrap();
+            Drive(format!("{letter}:"))
+        }
+
+        fn connect(&self, folder: &Path) {
+            assert!(Command::new("subst").arg(&self.0).arg(folder).status().unwrap().success());
+        }
+    }
+
+    impl Drop for Drive {
+        fn drop(&mut self) {
+            let _ = Command::new("subst").arg(&self.0).arg("/d").status();
         }
     }
 

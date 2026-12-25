@@ -12,12 +12,12 @@
 //! Windows checks open connections again when filters change, so a block also
 //! stops connections and UDP flows that were open before it.
 
-use crate::winplan::{Filter, Loopback};
+use crate::winplan::{device_name, device_path, Filter, Loopback};
 use crate::{Error, Result};
 use ipnet::IpNet;
 use nwl_core::model::{ConnKey, Protocol};
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -395,12 +395,16 @@ fn app_id(path: &str) -> Option<(Arc<[u8]>, bool)> {
             return Some((id, true));
         }
     }
+    if let Some(name) = device_name(path) {
+        return Some((bytes(&name), true));
+    }
     // No such file (yet): what its name will be.
     let mut chars = path.chars();
     let (letter, colon) = (chars.next()?, chars.next()?);
     if !letter.is_ascii_alphabetic() || colon != ':' {
         return None;
     }
+    // (Drives are looked at again when one appears, see `Wfp::moved`.)
     let rest = chars.as_str().replace('/', "\\");
     Some((bytes(&format!("{}{rest}", device_of(letter)?).to_lowercase()), false))
 }
@@ -410,7 +414,7 @@ fn app_path(id: &[u8]) -> Option<PathBuf> {
     let units: Vec<u16> = id.as_chunks::<2>().0.iter().map(|b| u16::from_ne_bytes(*b)).collect();
     let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
     let name = String::from_utf16(&units[..end]).ok()?;
-    ('A'..='Z').find_map(|letter| {
+    let on_drive = ('A'..='Z').find_map(|letter| {
         let device = device_of(letter)?.to_lowercase();
         let rest = name.to_lowercase().strip_prefix(&device).filter(|r| r.starts_with('\\'))?.to_string();
         let path = PathBuf::from(format!("{letter}:{rest}"));
@@ -418,7 +422,14 @@ fn app_path(id: &[u8]) -> Option<PathBuf> {
         let real = std::fs::canonicalize(&path).ok();
         let real = real.as_ref().and_then(|p| p.to_str()?.strip_prefix(r"\\?\").map(PathBuf::from));
         Some(real.unwrap_or(path))
-    })
+    });
+    // On a network share, or a volume without a drive letter.
+    on_drive.or_else(|| device_path(&name).map(PathBuf::from))
+}
+
+/// Which device each drive letter stands for.
+fn drives() -> Vec<Option<String>> {
+    ('A'..='Z').map(device_of).collect()
 }
 
 /// A held program tried to use the network.
@@ -550,11 +561,40 @@ pub struct Wfp {
     ids: Vec<u64>,
     /// WFP names of programs that exist.
     names: HashMap<String, Arc<[u8]>>,
+    /// Programs whose file isn't there, or that have no name; at most
+    /// [`MAX_MISSING`].
+    missing: BTreeSet<String>,
+    drives: Vec<Option<String>>,
 }
+
+/// Programs whose files are looked for again.
+const MAX_MISSING: usize = 1000;
 
 impl Wfp {
     pub fn open() -> Result<Self> {
-        Ok(Wfp { engine: Engine::open(false)?, holder: None, ids: Vec::new(), names: HashMap::new() })
+        Ok(Wfp {
+            engine: Engine::open(false)?,
+            holder: None,
+            ids: Vec::new(),
+            names: HashMap::new(),
+            missing: BTreeSet::new(),
+            drives: drives(),
+        })
+    }
+
+    /// Whether programs are named differently than when they were looked up:
+    /// a drive came, went or changed, or a missing file is there now. If so,
+    /// the filters must be set again.
+    pub fn moved(&mut self) -> bool {
+        let drives = drives();
+        let changed = drives != self.drives;
+        if !changed && !self.missing.iter().any(|p| app_id(p).is_some_and(|(_, exists)| exists)) {
+            return false;
+        }
+        self.drives = drives;
+        self.names.clear();
+        self.missing.clear();
+        true
     }
 
     /// The filter's programs as WFP names them; `None` if it had programs
@@ -569,7 +609,11 @@ impl Wfp {
                 out.push(id.clone());
                 continue;
             }
-            match app_id(p) {
+            let id = app_id(p);
+            if !matches!(id, Some((_, true))) && self.missing.len() < MAX_MISSING {
+                self.missing.insert(p.clone());
+            }
+            match id {
                 Some((id, exists)) => {
                     if exists {
                         self.names.insert(p.clone(), id.clone());
@@ -635,6 +679,11 @@ impl Wfp {
         })?;
         *holder.ids.lock().unwrap_or_else(|e| e.into_inner()) = ids;
         Ok(())
+    }
+
+    /// Stops holding new programs.
+    pub fn release(&mut self) {
+        self.holder = None;
     }
 
     /// Whether every filter installed is still there.

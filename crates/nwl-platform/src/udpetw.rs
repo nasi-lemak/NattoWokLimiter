@@ -28,6 +28,8 @@ pub const UDP_EVENTS: [u16; 4] = [42, 43, 58, 59];
 
 /// How long a socket that is no longer open is remembered while quiet.
 pub const CLOSED_RETAIN_MS: u64 = 60_000;
+/// Sockets counted at once, open or just closed.
+pub const MAX_SOCKETS: usize = 100_000;
 
 /// A process's UDP port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
