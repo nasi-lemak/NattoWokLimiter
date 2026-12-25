@@ -42,6 +42,19 @@ pub(super) fn demo(e: &nwl_core::api::EnforcementStatus) -> bool {
     e.monitor.starts_with("simulated")
 }
 
+/// Why nothing is enforced, and what to do about it.
+pub(super) fn only_watching(e: &nwl_core::api::EnforcementStatus) -> String {
+    match e.warnings.iter().find_map(|w| w.split_once("monitor-only mode: ")) {
+        Some((_, why)) => format!(
+            "This computer can't enforce them now ({why}). Rules you make take effect once that is solved and \
+             the service restarts."
+        ),
+        None => "The service was started that way (nwld --monitor-only). Rules you make take effect once it is \
+                 started without that option."
+            .into(),
+    }
+}
+
 /// "1 rule" or "3 rules": how many aren't (fully) in force.
 fn rules_with_gaps(e: &nwl_core::api::EnforcementStatus) -> String {
     let n = e.gaps.iter().map(|g| g.rule).collect::<std::collections::BTreeSet<_>>().len();
@@ -80,13 +93,13 @@ fn notices(d: &crate::data::Data) -> Vec<Notice> {
         });
     }
     if !e.enforcing {
-        let text =
-            "Watching only: nothing is blocked or limited, whatever the rules say. You can still make \
-                    rules; they take effect once this computer can enforce them.";
         out.push(Notice {
             color: col_accent(),
-            text: text.into(),
-            button: Some(("Why?", NoticeAction::Capabilities)),
+            text: format!(
+                "Watching only: nothing is blocked or limited, whatever the rules say. {}",
+                only_watching(e)
+            ),
+            button: Some(("What works here", NoticeAction::Capabilities)),
             hide: false,
         });
     }
@@ -180,7 +193,7 @@ impl NwlApp {
                 help = help_menu(ui);
             });
         });
-        if two_lines {
+        if two_lines && d.connected {
             ui.horizontal_wrapped(|ui| header_controls(ui, &d, &mut choice));
         }
         drop(d);
@@ -225,7 +238,7 @@ impl NwlApp {
     /// Current speeds and the last two minutes; the graph can be folded away
     /// and makes room by itself in a low window.
     pub(super) fn traffic(&mut self, ui: &mut Ui) {
-        let tall = ui.ctx().content_rect().height() >= 560.0;
+        let tall = ui.ctx().content_rect().height() >= 660.0;
         let shown = self.show_graph && tall;
         let compact = ui.available_width() < 420.0;
         ui.horizontal(|ui| {
@@ -348,6 +361,8 @@ impl NwlApp {
     }
 
     pub(super) fn tabs(&mut self, ui: &mut Ui) {
+        // All five fit a phone's width without the counts.
+        let narrow = ui.available_width() < 560.0;
         let choices = {
             let d = lock(&self.data);
             // Events that arrived since the Events tab was last open.
@@ -356,16 +371,18 @@ impl NwlApp {
                 self.seen_event = newest;
             }
             let seen = self.seen_event.unwrap_or(0);
-            let unseen = d.events.iter().take_while(|e| e.id > seen).count();
+            // What someone did here themselves is no news.
+            let new = d.events.iter().take_while(|e| e.id > seen);
+            let unseen = new.filter(|e| events::is_news(&e.kind)).count();
             let open = d.connections.iter().filter(|c| c.conn.key.remote.is_some()).count();
             // Without the service these would be old numbers.
-            let count = |n: usize| if d.connected { n } else { 0 };
+            let count = |n: usize| if d.connected && !narrow { n } else { 0 };
             [
                 (Tab::Apps, "Applications", count(d.apps().len())),
                 (Tab::Connections, "Connections", count(open)),
                 (Tab::Rules, "Rules", count(d.rules.len())),
                 (Tab::Usage, "Usage", 0),
-                (Tab::Events, "Events", unseen),
+                (Tab::Events, "Events", count(unseen)),
             ]
         };
         ui.horizontal(|ui| {
@@ -449,7 +466,11 @@ impl NwlApp {
         if typed("?") {
             self.show_shortcuts = true;
         }
-        if pressed(Key::N) && lock(&self.data).may_add_rules() {
+        let may_add = {
+            let d = lock(&self.data);
+            d.connected && d.may_add_rules()
+        };
+        if pressed(Key::N) && may_add {
             typed("n");
             self.tab = Tab::Rules;
             self.open_form(RuleForm::default());
@@ -497,20 +518,22 @@ impl NwlApp {
     }
 
     /// Why a rule that was just saved isn't in force, if it isn't.
-    fn not_in_force(&self, id: u64) -> Option<String> {
+    /// `true`: that is a problem, not just its schedule.
+    fn not_in_force(&self, id: u64) -> Option<(String, bool)> {
         use crate::status::{force, idle, Force};
         let d = lock(&self.data);
         let rule = d.rule(Some(id)).filter(|r| r.enabled)?;
-        Some(match force(&d, id) {
+        let text = match force(&d, id) {
             Force::Yes | Force::Applying => {
                 let why = idle(&d, rule.id)?;
-                format!("Not in effect now: {why}")
+                return Some((format!("Not in effect now: {why}"), false));
             }
             Force::Paused => "Not in force: all rules are paused".into(),
             Force::WatchOnly => "Not in force: rules aren't enforced on this computer".into(),
             Force::Gap(why) => format!("Not fully enforced here: {why}"),
             Force::Failing(_) => "Not in force: the firewall refused the change".into(),
-        })
+        };
+        Some((text, true))
     }
 
     fn reopen_toast(&mut self, ctx: &egui::Context) {
@@ -545,9 +568,9 @@ impl NwlApp {
         // Saved isn't the same as in force.
         let mut warn = !ok;
         let rule = lock(&self.data).toast_rule.filter(|_| ok);
-        if let Some(why) = rule.and_then(|id| self.not_in_force(id)) {
+        if let Some((why, problem)) = rule.and_then(|id| self.not_in_force(id)) {
             text = format!("{text}. {why}");
-            warn = true;
+            warn = problem;
         }
         // Errors and undoable toasts stay longer: there is something to read
         // or decide.

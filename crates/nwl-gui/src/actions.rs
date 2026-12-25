@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 /// Limit presets offered in the tray and on notifications, bytes/s.
 pub const LIMIT_PRESETS: [u64; 3] = [256_000, 1_000_000, 5_000_000];
 /// How long an app can be blocked for with one choice, in seconds.
-pub const BLOCK_SPANS: [u64; 4] = [900, 3600, 28_800, 86_400];
+pub const BLOCK_SPANS: [u64; 5] = [900, 3600, 28_800, 86_400, 604_800];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuickAction {

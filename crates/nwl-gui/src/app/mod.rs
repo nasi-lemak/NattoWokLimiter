@@ -133,6 +133,8 @@ pub struct NwlApp {
     applied_theme: &'static str,
     import: Option<ImportDialog>,
     show_presets: bool,
+    /// A block that would take other apps down too, to be confirmed.
+    confirm_block: Option<(crate::actions::Target, crate::actions::QuickAction)>,
     tester: Option<check::Tester>,
     show_capabilities: bool,
     /// Image URIs of app icons registered with egui.
@@ -227,6 +229,7 @@ impl NwlApp {
             icon_uris: Default::default(),
             import: None,
             show_presets: false,
+            confirm_block: None,
             tester: None,
             show_capabilities: false,
             tray,
@@ -261,7 +264,10 @@ impl NwlApp {
     /// with "Undo" where the poller knows what reverses it, and the views
     /// refresh.
     fn act(&self, method: &'static str, path: &str, body: Option<Value>, done: &str) {
-        let _ = self.poller.send(Request::Call(Call::new(method, path, body, done)));
+        let call = Call::new(method, path, body, done);
+        if !lock(&self.data).repeated(&call) {
+            let _ = self.poller.send(Request::Call(call));
+        }
     }
 
     /// Like [`act`](Self::act) for a POST that changes many rules: "Undo"
@@ -336,7 +342,9 @@ impl NwlApp {
         }
         ui.add_space(36.0);
         ui.vertical_centered(|ui| {
-            ui.set_max_width(560.0);
+            // The page behind may be wider than a narrow window.
+            let window = ui.ctx().content_rect().width() - 32.0;
+            ui.set_max_width(ui.available_width().min(window).min(560.0));
             ui.heading("The NattoWok service isn't answering");
             ui.add_space(6.0);
             ui.label(
@@ -346,7 +354,19 @@ impl NwlApp {
             );
             ui.add_space(10.0);
             if cfg!(target_arch = "wasm32") {
-                ui.label("nwld stopped after serving this page. Start it again and this page reconnects by itself.");
+                ui.label(
+                    "It has stopped, or this browser can't reach it. To start it, on the computer it runs on:",
+                );
+                // The dashboard is mostly opened on the computer it is about.
+                use egui::os::OperatingSystem;
+                match ui.ctx().os() {
+                    OperatingSystem::Windows => {
+                        ui.label("Open Services from the Start menu, pick “NattoWok Limiter” and choose Start.");
+                    }
+                    OperatingSystem::Mac => drop(ui.code("sudo nwld")),
+                    _ => drop(ui.code("sudo systemctl start nwld")),
+                }
+                ui.label("This page then reconnects by itself.");
             } else if cfg!(windows) {
                 ui.label("Start nwld.exe as Administrator (right-click it, then \"Run as administrator\").");
             } else if cfg!(target_os = "macos") {
@@ -408,11 +428,22 @@ fn tray_apps(d: &crate::data::Data) -> Vec<crate::tray::TrayApp> {
 
 impl NwlApp {
     /// Runs a one-click action (block, limit, ...) on an app.
-    fn quick_action(&self, target: &crate::actions::Target, action: &crate::actions::QuickAction) {
+    fn quick_action(&mut self, target: &crate::actions::Target, action: &crate::actions::QuickAction) {
+        use crate::actions::QuickAction::{Block, BlockFor};
         if !lock(&self.data).is_admin() {
             self.report(Err(NOT_ADMIN.into()));
             return;
         }
+        // The one block that takes everything else down with it.
+        let blocks = matches!(action, Block | BlockFor(_)) && target.blocked().is_none();
+        if blocks && target.app.keeps_computer_online() {
+            self.confirm_block = Some((target.clone(), action.clone()));
+            return;
+        }
+        self.run_quick(target, action);
+    }
+
+    fn run_quick(&self, target: &crate::actions::Target, action: &crate::actions::QuickAction) {
         if let Some(r) = crate::actions::request(target, action) {
             self.act(r.method, &r.path, r.body, &r.done);
         }
@@ -455,7 +486,12 @@ impl NwlApp {
                         d.toast = Some((e, false, Instant::now()));
                     }
                 }
-                crate::tray::TrayCommand::App(target, action) => self.quick_action(&target, &action),
+                crate::tray::TrayCommand::App(target, action) => {
+                    self.quick_action(&target, &action);
+                    if self.confirm_block.is_some() {
+                        self.show_window(ctx);
+                    }
+                }
                 crate::tray::TrayCommand::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -578,6 +614,7 @@ impl NwlApp {
             );
         });
         self.rule_form_window(&ctx);
+        self.confirm_block_window(&ctx);
         self.limit_window(&ctx);
         self.quota_window(&ctx);
         self.settings_window(&ctx);

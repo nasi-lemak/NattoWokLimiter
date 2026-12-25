@@ -453,11 +453,12 @@ multi-select bulk actions.
 **B-21.3 App detail with "why"** · P2 · Depends on: B-11.2 · Status: partial: "Test a
 connection…" in the app's details opens the simulator for that program; the details sit beside the
 list with the app's rules, cap, hosts and connections, each linking to the rule that decides
-(03d775b); not: a written explanation per connection.
+(03d775b); the status, the rule behind it and what to do about it are said in words (73a4184); not: a
+written explanation per connection.
 **B-21.4 Rule editor** · P2 · Status: partial: builder, reorder, enable/disable, import/export,
 undo of deletes, per-rule "not enforced" notes (3ccfc74), preview (B-5.7), duplicating, search, the
-rule in words, a warning when a rule blocks every app, typed input kept on a stray click (03d775b);
-not: conflict warnings.
+rule in words, a warning when a rule blocks every app, typed input kept on a stray click (03d775b); rules that hide
+or repeat each other are pointed out in the form and the list (73a4184).
 **B-21.5 Tray** · P2 · Status: partial (Linux tray with quick actions); emergency entry, profiles,
 quota not done.
 **B-21.6 Onboarding** · P2 · Status: partial: a getting-started card on the first run (what to
@@ -476,6 +477,11 @@ tree on in the browser; Shift+Tab still stops at graph axes.
 **B-23.1 Localization** · P2 · Evidence: G-09 · Acceptance: message ids, locale formatting, EN
 first, ms/zh-Hans/id/ta candidates, completeness checks; no claimed native review · Status: not
 started.
+
+**B-23.2 UX audit and redesign** · P1 · Status: done: [UX-REVIEW.md](UX-REVIEW.md) lists every finding
+with its severity and what was done, an independent review's included (73a4184 and the commit after
+it) · Verified: UI tests, screenshots of every view in light, dark, narrow and low windows · Limits:
+no test with real users, a real desktop's tray or a screen reader.
 
 ## 24. Network profiles
 

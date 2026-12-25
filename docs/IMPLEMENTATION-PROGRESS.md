@@ -334,6 +334,18 @@ The UI tests (`crates/nwl-gui/src/app/ui_tests.rs`) drive the real window throug
 tree with `egui_kittest`: clicks by name, keys, and the API calls that result. Not done: a real
 screen reader, the desktop build on a real desktop (screenshots are of the web build in Chromium).
 
+### UX audit and redesign (73a4184 and the commit after it)
+
+Every finding, what was done, the independent review and the twelve journeys are in
+[UX-REVIEW.md](UX-REVIEW.md). In short: app status in words that never claim more than is in force,
+quick actions that change an app's own rule instead of adding or touching shared ones, number and unit
+fields, a rule form with a sentence for the result and warnings about overlaps, one Usage tab, and
+messages for every state of the service. The review also found bugs in the daemon's connection check
+(`POST /api/simulate`): rules by domain were missed until the name had been looked up, and a paused or
+watching-only service was reported as blocking. Its answer now has `in_force`. Verified:
+`checking_a_name_finds_the_rules_about_it`, `a_blocked_resolver_is_named_as_a_cause`,
+`a_check_says_what_happens_now` and the other UI tests, and with `nwl simulate` on the demo daemon.
+
 ## Verification status
 
 | Check | Result |
@@ -350,6 +362,7 @@ screen reader, the desktop build on a real desktop (screenshots are of the web b
 | Dashboard follows the signed-in role | green at 1546fb5 on linux, packages and windows, and at 8ec4b7b on all four jobs; screenshots as admin, member and viewer |
 | Timed answers (B-12.2) | green at 8ec4b7b on all four jobs; engine and JSON tests, the daemon end to end, dashboard screenshots |
 | Flow and interface | local: 220 tests, clippy for Linux, Windows and wasm, screenshots in light and dark; CI green at f5e2d72 on all four jobs |
+| UX redesign | green at 73a4184 on all four jobs; the review's fixes: local tests, lints for four targets, screenshots |
 | Windows real desktop (TESTING-WINDOWS.md) | not run: needs a real machine |
 
 ## Next

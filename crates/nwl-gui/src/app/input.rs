@@ -36,6 +36,23 @@ impl Amount {
         Amount { kind, text: String::new(), unit: 1 }
     }
 
+    /// The same speed in the unit someone last chose, if it is a short number
+    /// there.
+    fn in_unit(mut self, unit: usize) -> Self {
+        if self.text.is_empty() {
+            self.unit = unit;
+            return self;
+        }
+        let Ok(Some(bytes)) = self.bytes() else { return self };
+        let text = short_number(&(bytes as f64 / self.kind.units()[unit].1).to_string());
+        let there = Amount { kind: self.kind, text, unit };
+        if there.bytes() == Ok(Some(bytes)) {
+            there
+        } else {
+            self
+        }
+    }
+
     /// Shows exactly `bytes`, so that opening and saving never changes it.
     pub(super) fn of(kind: Kind, bytes: u64) -> Self {
         let mut a = Self::new(kind);
@@ -101,7 +118,7 @@ impl Amount {
     }
 
     /// The same speed in the other kind of unit, since "MB" and "Mbit" are
-    /// so easily confused, and a warning for a speed that is barely usable.
+    /// so easily confused.
     fn remark(&self, bytes: u64) -> Option<String> {
         let typed_unit = self.text.contains(|c: char| c.is_alphabetic());
         if self.kind == Kind::Data {
@@ -111,15 +128,11 @@ impl Amount {
         bits.set(bytes);
         let bits = format!("{} {}", short_number(&bits.text), self.kind.units()[bits.unit].0);
         let in_bytes = words::short_rate(Rate(bytes));
-        let mut out = match (typed_unit, self.unit >= 2) {
+        Some(match (typed_unit, self.unit >= 2) {
             (true, _) => format!("= {in_bytes} = {bits}"),
             (false, true) => format!("= {in_bytes}"),
             (false, false) => format!("= {bits}"),
-        };
-        if bytes < 10_000 {
-            out += " · very slow: most things will stop working";
-        }
-        Some(out)
+        })
     }
 
     fn presets(&self) -> &'static [(&'static str, u64)] {
@@ -178,6 +191,13 @@ impl Amount {
                 if let Some(text) = self.remark(bytes) {
                     ui.weak(RichText::new(text).small());
                 }
+                if self.kind == Kind::Speed && bytes < 10_000 {
+                    let text = format!(
+                        "⚠ {} is very slow: most things will stop working. Is the unit right?",
+                        words::short_rate(Rate(bytes))
+                    );
+                    ui.label(RichText::new(text).color(ink(col_accent())));
+                }
             }
             Ok(None) => {}
         }
@@ -212,10 +232,27 @@ pub(super) struct SpeedCap {
     pub(super) amount: Amount,
 }
 
+fn unit_id() -> egui::Id {
+    egui::Id::new("speed-unit")
+}
+
 impl SpeedCap {
     pub(super) fn of(rate: Option<Rate>) -> Self {
         let amount = rate.map_or(Amount::new(Kind::Speed), |r| Amount::of(Kind::Speed, r.0));
         SpeedCap { on: rate.is_some(), amount }
+    }
+
+    /// In the unit used last time.
+    pub(super) fn in_last_unit(self, ctx: &egui::Context) -> Self {
+        match ctx.data(|d| d.get_temp::<usize>(unit_id())) {
+            Some(unit) => SpeedCap { amount: self.amount.in_unit(unit), ..self },
+            None => self,
+        }
+    }
+
+    /// Remembers the unit for next time.
+    pub(super) fn keep_unit(&self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(unit_id(), self.amount.unit));
     }
 
     pub(super) fn bytes(&self, what: &str) -> Result<Option<u64>, String> {
@@ -304,6 +341,17 @@ pub(super) fn picks(d: &crate::data::Data) -> Vec<Pick> {
     d.apps().iter().map(|a| Pick { pattern: pattern(a), name: a.name.clone(), app: a.app.clone() }).collect()
 }
 
+/// The folder nearest to the program that isn't the same for every app with
+/// its name.
+fn differing_folder<'a>(pick: &'a Pick, picks: &[Pick]) -> Option<&'a str> {
+    let part = |p: &'a str, i: usize| p.rsplit(['/', '\\']).nth(i).filter(|f| !f.is_empty());
+    let others: Vec<String> = picks.iter().filter(|p| p.name == pick.name).map(|p| p.app.0.clone()).collect();
+    (0..)
+        .map_while(|i| Some((i, part(&pick.app.0, i)?)))
+        .find(|(i, mine)| others.iter().any(|o| o.rsplit(['/', '\\']).nth(*i) != Some(*mine)))
+        .map(|(_, folder)| folder)
+}
+
 /// Which program: the one chosen, with "Change", or a box to search the
 /// apps in (or type a name, path or pattern).
 pub(super) fn app_picker(
@@ -328,14 +376,21 @@ pub(super) fn app_picker(
         });
         return;
     }
+    let id = ui.make_persistent_id(hint);
+    let focus = std::mem::take(fresh);
+    if focus {
+        focus_all(ui, id, text);
+    }
     let edit = ui.add(
         egui::TextEdit::singleline(text)
+            .id(id)
             .hint_text(hint)
             .desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(8, 5)),
     );
     text_name(&edit, "Application");
-    if std::mem::take(fresh) {
+    if focus {
+        // A dialog's first pass only measures, and drops the focus.
         edit.request_focus();
     }
     let needle = text.trim().to_lowercase();
@@ -354,9 +409,15 @@ pub(super) fn app_picker(
     const MOST: usize = 8;
     let more = matching.len().saturating_sub(MOST);
     let mut chosen = None;
+    let twins = twins(matching.iter().map(|p| p.name.as_str()));
     ui.horizontal_wrapped(|ui| {
         for p in matching.into_iter().take(MOST) {
-            if ui.button(&p.name).on_hover_text(&p.app.0).clicked() {
+            // Same name: say where each one is.
+            let label = match twins.contains(&p.name).then(|| differing_folder(p, picks)).flatten() {
+                Some(folder) => format!("{} ({folder})", p.name),
+                None => p.name.clone(),
+            };
+            if ui.button(label).on_hover_text(&p.app.0).clicked() {
                 chosen = Some(p.pattern.clone());
             }
         }
@@ -404,7 +465,14 @@ mod tests {
         assert_eq!(Amount::of(Kind::Speed, 2_000_000).text, "2");
         let a = Amount::of(Kind::Speed, 10_000_000);
         assert_eq!(a.remark(10_000_000).as_deref(), Some("= 80 Mbit/s"));
-        assert!(a.remark(5_000).unwrap().contains("very slow"));
+
+        // The unit chosen last time, unless the number gets unwieldy in it.
+        let half = Amount::of(Kind::Speed, 500_000);
+        assert_eq!((half.text.as_str(), half.unit), ("500", 0));
+        let half = half.in_unit(1);
+        assert_eq!((half.text.as_str(), half.unit), ("0.5", 1));
+        assert_eq!(Amount::of(Kind::Speed, 1_234_567).in_unit(1).bytes(), Ok(Some(1_234_567)));
+        assert_eq!(Amount::of(Kind::Speed, 123).in_unit(1).unit, 0);
     }
 
     #[test]

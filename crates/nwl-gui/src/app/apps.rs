@@ -98,6 +98,14 @@ impl AppRow {
     }
 }
 
+fn period_word(p: Period) -> &'static str {
+    match p {
+        Period::Day => "day",
+        Period::Week => "week",
+        Period::Month => "month",
+    }
+}
+
 pub(super) const NOT_ADMIN: &str = "Only an administrator can block or limit an app for everyone; \
     your own rules are in the Rules tab";
 
@@ -203,7 +211,14 @@ pub(super) fn block_controls(ui: &mut Ui, row: &AppRow, admin: bool, in_detail: 
 }
 
 /// Everything that can be done with an app.
-pub(super) fn app_menu(ui: &mut Ui, row: &AppRow, admin: bool, may_add: bool) -> Option<AppAction> {
+/// `all`: also what has a button of its own where there is room.
+pub(super) fn app_menu(
+    ui: &mut Ui,
+    row: &AppRow,
+    admin: bool,
+    may_add: bool,
+    all: bool,
+) -> Option<AppAction> {
     let mut out = None;
     let mut item = |ui: &mut Ui, label: &str, action: AppAction| {
         if ui.button(label).clicked() {
@@ -212,13 +227,13 @@ pub(super) fn app_menu(ui: &mut Ui, row: &AppRow, admin: bool, may_add: bool) ->
         }
     };
     ui.set_min_width(190.0);
-    if admin {
+    if admin && all {
         item(ui, "Limit speed…", AppAction::Limit);
     }
     if may_add {
         item(ui, "Set a data quota…", AppAction::Quota);
     }
-    if admin && !row.view.waiting {
+    if admin && all && !row.view.waiting {
         if row.target.blocked().is_some() {
             item(ui, "Unblock", AppAction::Quick(QuickAction::Unblock));
         } else if !row.view.blocked {
@@ -238,10 +253,16 @@ pub(super) fn app_menu(ui: &mut Ui, row: &AppRow, admin: bool, may_add: bool) ->
 }
 
 /// "⋯", opening [`app_menu`].
-pub(super) fn app_menu_button(ui: &mut Ui, row: &AppRow, admin: bool, may_add: bool) -> Option<AppAction> {
+pub(super) fn app_menu_button(
+    ui: &mut Ui,
+    row: &AppRow,
+    admin: bool,
+    may_add: bool,
+    all: bool,
+) -> Option<AppAction> {
     // Keyed by the app, not the row: rows re-sort every second.
     ui.push_id(&row.view.app, |ui| {
-        let menu = ui.menu_button("⋯", |ui| app_menu(ui, row, admin, may_add));
+        let menu = ui.menu_button("⋯", |ui| app_menu(ui, row, admin, may_add, all));
         named(menu.response, &format!("More for {}", row.view.name)).on_hover_text("More");
         menu.inner.flatten()
     })
@@ -260,6 +281,10 @@ fn status_cell(ui: &mut Ui, s: &AppStatus) {
         None => s.detail.clone(),
     };
     column(ui, ui.available_width(), |ui| {
+        if s.detail.is_empty() {
+            // One line: in the middle, like the name.
+            ui.add_space(9.0);
+        }
         ui.style_mut().interaction.selectable_labels = false;
         ui.spacing_mut().interact_size.y = 17.0;
         ui.spacing_mut().item_spacing.x = 5.0;
@@ -272,10 +297,12 @@ fn status_cell(ui: &mut Ui, s: &AppStatus) {
             let text = if s.tone == Tone::Quiet { text } else { text.strong() };
             ui.add(egui::Label::new(text).truncate());
         });
-        if !s.detail.is_empty() || s.quota.is_some() {
+        if !s.detail.is_empty() {
             ui.horizontal(|ui| {
                 // Full says nothing more than "used up".
-                if let Some(q) = s.quota.as_ref().filter(|q| !q.exhausted) {
+                // Another rule's bar would read as the limit's.
+                let own = s.quota.as_ref().filter(|q| !q.exhausted && s.rule == Some(q.rule));
+                if let Some(q) = own {
                     quota_bar(ui, 30.0, q.used as f32 / q.limit.max(1) as f32, quota_color(q));
                 }
                 ui.add(egui::Label::new(RichText::new(&s.detail).small().weak()).truncate());
@@ -323,7 +350,7 @@ impl NwlApp {
                     Some(Action::Limit { download, upload }) => (*download, *upload),
                     _ => (None, None),
                 };
-                let mut down = SpeedCap::of(down);
+                let mut down = SpeedCap::of(down).in_last_unit(ctx);
                 // Most people mean downloads.
                 down.on |= up.is_none();
                 let others =
@@ -335,7 +362,7 @@ impl NwlApp {
                 self.limit = Some(LimitDialog {
                     target: row.target.clone(),
                     down,
-                    up: SpeedCap::of(up),
+                    up: SpeedCap::of(up).in_last_unit(ctx),
                     ends: Ends::of(own.and_then(|r| r.expires_at)),
                     also,
                     cannot: [d.cannot("limit_download"), d.cannot("limit_upload")],
@@ -534,7 +561,12 @@ impl NwlApp {
             );
             let room = ui.available_width();
             let width = if room < 160.0 { w } else { room.min(420.0) };
-            search(ui, &mut self.app_filter, "Search applications…", width, &mut self.focus_search);
+            let enter =
+                search(ui, &mut self.app_filter, "Search applications…", width, &mut self.focus_search);
+            // The only one left is the one meant.
+            if let (true, [only]) = (enter && !filter.is_empty(), rows.as_slice()) {
+                self.expanded = Some(only.view.app.clone());
+            }
         });
         ui.add_space(4.0);
 
@@ -686,7 +718,7 @@ impl NwlApp {
                                     // The menus line up, whatever the buttons.
                                     ui.add_space((end - 32.0 - ui.cursor().left()).max(0.0));
                                 }
-                                if let Some(action) = app_menu_button(ui, r, admin, may_add) {
+                                if let Some(action) = app_menu_button(ui, r, admin, may_add, !buttons) {
                                     clicked = Some((i, action));
                                 }
                             });
@@ -716,6 +748,28 @@ impl NwlApp {
         }
     }
 
+    /// Blocking what every other app depends on asks first.
+    pub(super) fn confirm_block_window(&mut self, ctx: &egui::Context) {
+        let Some((target, action)) = self.confirm_block.take() else { return };
+        let (mut block, mut cancel) = (false, false);
+        let open = dialog(ctx, "confirm-block", &format!("Block {}?", target.name), 440.0, |ui| {
+            ui.label(
+                "Other apps use it to look up names or to connect. With it blocked, most of them will lose the \
+                 internet, also ones you didn't block.",
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                cancel = ui.add(primary("Don't block")).clicked();
+                block = ui.button(RichText::new("Block it anyway").color(ink(col_bad()))).clicked();
+            });
+        });
+        if block {
+            self.run_quick(&target, &action);
+        } else if open && !cancel {
+            self.confirm_block = Some((target, action));
+        }
+    }
+
     pub(super) fn limit_window(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.limit.take() else { return };
         let (mut apply, mut remove, mut cancel, mut more) = (false, false, false, false);
@@ -725,8 +779,18 @@ impl NwlApp {
         let speeds = |dialog: &LimitDialog| -> Result<(Option<u64>, Option<u64>), String> {
             Ok((dialog.down.bytes("download")?, dialog.up.bytes("upload")?))
         };
-        let open = dialog_frame(ctx, "limit", &format!("Limit {name}"), 430.0, false, |ui| {
+        let open = dialog_frame(ctx, "limit", &format!("Limit {name}"), 480.0, false, |ui| {
             dialog_body(ui, 90.0, |ui| {
+                // Something to go by when choosing a number.
+                let now = {
+                    let d = lock(&self.data);
+                    let a = d.apps().iter().find(|a| a.app == dialog.target.app);
+                    a.map(|a| format!("Using now: ↓ {}  ↑ {}", rate(a.rate_down), rate(a.rate_up)))
+                };
+                if let Some(now) = now {
+                    ui.weak(now);
+                    ui.add_space(4.0);
+                }
                 let why = [dialog.cannot[0].as_deref(), dialog.cannot[1].as_deref()];
                 apply |= speed_caps(ui, &mut dialog.down, &mut dialog.up, &mut dialog.fresh, why);
                 ui.add_space(4.0);
@@ -793,6 +857,7 @@ impl NwlApp {
         }
         if apply {
             if let Ok((download, upload)) = speeds(&dialog) {
+                if dialog.down.on { &dialog.down } else { &dialog.up }.keep_unit(ctx);
                 let set = QuickAction::SetLimit { download, upload, until: dialog.ends.at };
                 self.quick_action(&dialog.target, &set);
             }
@@ -867,7 +932,13 @@ impl NwlApp {
             if let Ok(mut rule) = dialog.form.rule() {
                 // One that was switched off is meant to count again.
                 rule.enabled = true;
-                let done = format!("Set {}'s quota", dialog.name);
+                let amount = match &rule.action {
+                    Action::Quota { limit, period, .. } => {
+                        format!(": {} a {}", words::short_bytes(limit.0), period_word(*period))
+                    }
+                    _ => String::new(),
+                };
+                let done = format!("Set {}'s quota{amount}", dialog.name);
                 let (method, path) = match id {
                     Some(id) => ("PUT", format!("/api/rules/{id}")),
                     None => ("POST", "/api/rules".to_string()),

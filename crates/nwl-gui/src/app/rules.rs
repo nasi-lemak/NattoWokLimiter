@@ -89,7 +89,7 @@ impl NwlApp {
             }
             let hint = "See whether the rules let a program reach something, and which rule decides";
             if ui.button("Check a connection…").on_hover_text(hint).clicked() {
-                self.tester = Some(check::Tester::default());
+                self.tester = Some(check::Tester::blank());
             }
             let menu = ui.menu_button("Backup ▾", |ui| {
                 if ui.button("Save to a file").on_hover_text("All rules and network choices").clicked() {
@@ -114,17 +114,7 @@ impl NwlApp {
         let names = words::Names::of(d.apps());
         drop(d);
         if rules.is_empty() {
-            empty(ui, "No rules yet", "Every app can use the network at full speed.");
-            ui.vertical_centered(|ui| {
-                ui.weak("Block or limit an app from Applications, or start here:");
-                ui.add_space(4.0);
-                if may_add && ui.add(primary("Make a rule")).clicked() {
-                    self.open_form(RuleForm::default());
-                }
-                if admin && ui.button("See the ready-made rules…").clicked() {
-                    self.show_presets = true;
-                }
-            });
+            empty(ui, "No rules yet", "Every app can use the network at full speed. Block or limit one from Applications, or add a rule above.");
             return;
         }
         let needle = self.rule_filter.trim().to_lowercase();
@@ -263,7 +253,8 @@ impl NwlApp {
                     });
                 });
                 ui.label(preset.description);
-                ui.weak(format!("Covers {}.", preset.app_labels().join(", ")));
+                let n = plural(preset.rules().len() as i64, "rule");
+                ui.weak(format!("{n}, covering {}.", preset.app_labels().join(", ")));
             }
         });
         match choice {
@@ -489,9 +480,6 @@ fn rule_buttons(ui: &mut Ui, r: &Rule, moves: Option<Moves>, wide: bool) -> Opti
         menu.response
     });
     named(menu.inner, &format!("More for rule #{}", r.id)).on_hover_text("More");
-    if wide && icon_button(ui, "×", "Remove").clicked() {
-        op = Some(RuleOp::Delete);
-    }
     if ui.button("Edit").clicked() {
         op = Some(RuleOp::Edit);
     }

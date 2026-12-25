@@ -58,6 +58,12 @@ pub(super) fn chip(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
     ui.add(egui::Button::new(label).selected(selected))
 }
 
+/// Names that more than one of these has.
+pub(super) fn twins<'a>(names: impl Iterator<Item = &'a str>) -> std::collections::HashSet<String> {
+    let mut seen = std::collections::HashSet::new();
+    names.filter(|n| !seen.insert(*n)).map(String::from).collect()
+}
+
 /// Gives a widget without words of its own a name for screen readers.
 pub(super) fn named(response: egui::Response, name: &str) -> egui::Response {
     let enabled = response.enabled();
@@ -149,7 +155,8 @@ pub(super) fn segmented<T: Copy + PartialEq>(
     egui::Frame::new().fill(p.surface).corner_radius(10).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            for &(value, label, count) in choices {
+            let shown = ui.id().with("shown");
+            for (i, &(value, label, count)) in choices.iter().enumerate() {
                 let selected = *current == value;
                 let fg = if selected { p.on_accent } else { p.text };
                 let mut job = egui::text::LayoutJob::default();
@@ -175,6 +182,14 @@ pub(super) fn segmented<T: Copy + PartialEq>(
                 });
                 if response.clicked() {
                     *current = value;
+                }
+                // Chosen by a key, it may be out of view in a narrow window.
+                if selected {
+                    let before = ui.data(|d| d.get_temp::<usize>(shown));
+                    ui.data_mut(|d| d.insert_temp(shown, i));
+                    if before.is_some_and(|before| before != i) {
+                        response.scroll_to_me(None);
+                    }
                 }
             }
         });
@@ -280,24 +295,41 @@ pub(super) fn column(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) -> egui
 }
 
 /// A search box with a button to clear it. `focus` moves the cursor in.
-pub(super) fn search(ui: &mut Ui, text: &mut String, hint: &str, width: f32, focus: &mut bool) {
+/// Returns whether Enter was pressed in it.
+pub(super) fn search(ui: &mut Ui, text: &mut String, hint: &str, width: f32, focus: &mut bool) -> bool {
+    let mut enter = false;
     ui.horizontal(|ui| {
         let clear = !text.is_empty();
-        let w = (width - if clear { 34.0 } else { 0.0 }).max(80.0);
+        let w = (width - if clear { 44.0 } else { 0.0 }).max(80.0);
+        let id = ui.make_persistent_id(hint);
+        if std::mem::take(focus) {
+            focus_all(ui, id, text);
+        }
         let edit = ui.add(
             egui::TextEdit::singleline(text)
+                .id(id)
                 .hint_text(hint)
                 .desired_width(w)
                 .margin(egui::Margin::symmetric(8, 5)),
         );
         text_name(&edit, hint.trim_end_matches('…'));
-        if std::mem::take(focus) {
-            edit.request_focus();
-        }
+        enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if clear && icon_button(ui, "×", "Clear the filter").clicked() {
             text.clear();
         }
     });
+    enter
+}
+
+/// Puts the cursor in a text box about to be shown, so that nothing typed
+/// meanwhile is lost, and selects what is there, to be typed over.
+pub(super) fn focus_all(ui: &Ui, id: egui::Id, text: &str) {
+    use egui::text::{CCursor, CCursorRange};
+    ui.memory_mut(|m| m.request_focus(id));
+    let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+    let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
+    state.cursor.set_char_range(Some(all));
+    state.store(ui.ctx(), id);
 }
 
 /// Centered text for an empty view, with what to do about it.
@@ -502,7 +534,7 @@ pub(super) fn quota_line(ui: &mut Ui, q: &nwl_core::quota::QuotaStatus) {
 
 /// Where the quota is heading: "on pace for 30 GB", "runs out Tue 14:00".
 pub(super) fn quota_forecast(q: &nwl_core::quota::QuotaStatus) -> Option<String> {
-    use crate::words::moment;
+    use crate::words::{at_moment, moment};
     if q.exhausted {
         let after = match q.then_limit {
             Some(r) => format!("slowed to {}", crate::words::short_rate(r)),
@@ -511,10 +543,29 @@ pub(super) fn quota_forecast(q: &nwl_core::quota::QuotaStatus) -> Option<String>
         return q.forecast.resets_at.map(|t| format!("used up: {after} until {}", moment(t)));
     }
     if let Some(t) = q.forecast.runs_out_at {
-        return Some(format!("at this pace, used up {}", moment(t)));
+        return Some(format!("at this pace, used up {}", at_moment(t)));
     }
     let left = crate::words::short_bytes(q.limit.saturating_sub(q.used));
-    q.forecast.resets_at.map(|t| format!("{left} left, starts over {}", moment(t)))
+    q.forecast.resets_at.map(|t| format!("{left} left, starts over {}", at_moment(t)))
+}
+
+/// As much of the end of a path as fits: programs with the same name mostly
+/// differ there.
+fn path_tail(ui: &Ui, path: &str) -> String {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let room = ui.available_width();
+    let fits = |text: &str| {
+        let line = ui.painter().layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
+        line.size().x <= room
+    };
+    let mut text = path.to_string();
+    let mut rest = path;
+    while !fits(&text) {
+        let Some(at) = rest[1..].find(['/', '\\']) else { break };
+        rest = &rest[at + 1..];
+        text = format!("…{rest}");
+    }
+    text
 }
 
 /// An app's icon and name; `below` adds a small line under it (its path or
@@ -563,6 +614,7 @@ pub(super) fn app_cell(
                 }
             });
             if let Some(below) = below {
+                let below = if below == path { path_tail(ui, path) } else { below.to_string() };
                 let text = RichText::new(below).small().weak();
                 ui.add(egui::Label::new(text).selectable(false).truncate()).on_hover_text(path);
             }

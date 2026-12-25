@@ -2,6 +2,7 @@
 //! computer" (the capability matrix).
 
 use super::*;
+use crate::status::Tone;
 use crate::words;
 use nwl_core::api::{SimulateRequest, Support};
 
@@ -14,12 +15,19 @@ pub(super) struct Tester {
     udp: bool,
     error: Option<String>,
     fresh: bool,
+    /// Check at once, without a click.
+    run: bool,
 }
 
 impl Tester {
     /// Starts with an app's path filled in.
     pub(super) fn for_app(app: &str) -> Self {
-        Tester { app: nwl_core::rules::glob_escape(app), ..Tester::default() }
+        Tester { app: nwl_core::rules::glob_escape(app), run: true, ..Tester::default() }
+    }
+
+    /// Nothing filled in, with the cursor in the first field.
+    pub(super) fn blank() -> Self {
+        Tester { fresh: true, ..Tester::default() }
     }
 
     fn request(&self) -> Result<SimulateRequest, String> {
@@ -32,6 +40,9 @@ impl Tester {
         let (remote, domain) = match target.parse::<std::net::IpAddr>() {
             Ok(ip) => (Some(ip), None),
             Err(_) if target.is_empty() => (None, None),
+            Err(_) if nwl_core::dns::host_and_port(target).is_none() => {
+                return Err(format!("“{target}” isn't a name or an address. Type it like example.com."));
+            }
             Err(_) => (None, Some(target.to_string())),
         };
         let port = match self.port.trim() {
@@ -49,16 +60,72 @@ impl Tester {
     }
 }
 
+fn decides(t: &nwl_core::api::RuleTrace) -> bool {
+    t.outcome.starts_with("decides")
+}
+
+/// The answer in one line: what happens now, not only what the rules say.
+/// `idle`: why nothing is enforced, when nothing is.
+fn headline(
+    r: &nwl_core::api::SimulateResult,
+    idle: &str,
+    title: impl Fn(&nwl_core::api::RuleTrace) -> String,
+) -> (String, Tone) {
+    let quoted = |t: &nwl_core::api::RuleTrace| format!("“{}”", title(t));
+    let decider = r.decided_by.and_then(|id| r.rules.iter().find(|t| t.rule == id));
+    let by = decider.map_or("a rule".into(), quoted);
+    if r.blocked {
+        let outcome = decider.map_or("", |t| t.outcome.as_str());
+        let what = if outcome.contains("incoming traffic") {
+            "Incoming traffic is blocked"
+        } else if outcome.contains("outgoing traffic") {
+            "Outgoing traffic is blocked"
+        } else {
+            "Blocked"
+        };
+        if !r.in_force {
+            return (format!("Not blocked now: {idle}. Otherwise {by} would block it."), Tone::Warn);
+        }
+        if decider.is_some_and(|t| t.not_enforced.is_some()) {
+            return (format!("{by} should block it, but can't be fully enforced here"), Tone::Warn);
+        }
+        return (format!("{what} by {by}"), Tone::Stop);
+    }
+    let mut text = match decider {
+        Some(_) => format!("Allowed by {by}"),
+        None => "Allowed: no rule blocks it".to_string(),
+    };
+    let limits: Vec<String> = r.rules.iter().filter(|t| r.limits.contains(&t.rule)).map(quoted).collect();
+    if !limits.is_empty() {
+        text += &if r.in_force {
+            format!(", slowed down by {}", limits.join(" and "))
+        } else {
+            format!(". Not slowed down now: {idle}")
+        };
+    }
+    (text, Tone::Quiet)
+}
+
 impl NwlApp {
     pub(super) fn tester_window(&mut self, ctx: &egui::Context) {
         let Some(mut tester) = self.tester.take() else { return };
-        let mut run = false;
+        let mut run = std::mem::take(&mut tester.run);
+        let before = (tester.app.clone(), tester.remote.clone(), tester.port.clone(), tester.udp);
         let mut show = None;
         let icons = self.icon_uris.clone();
         let picks = picks(&lock(&self.data));
-        let (rules, names) = {
+        let (rules, names, idle, blocked_service) = {
             let d = lock(&self.data);
-            (d.rules.clone(), words::Names::of(d.apps()))
+            let e = d.status.as_ref().map(|s| &s.enforcement);
+            let idle = match e {
+                Some(e) if e.paused => "all rules are paused",
+                _ => "rules aren't enforced here, only watched",
+            };
+            let service = d.apps().iter().any(|a| a.blocked && a.app.keeps_computer_online());
+            (d.rules.clone(), words::Names::of(d.apps()), idle, service)
+        };
+        let title = |t: &nwl_core::api::RuleTrace| {
+            rules.iter().find(|r| r.id == t.rule).map_or(t.name.clone(), |r| words::title(r, &names))
         };
         let result = lock(&self.data).simulation.clone();
         let open = dialog(ctx, "tester", "Check a connection", 540.0, |ui| {
@@ -95,7 +162,7 @@ impl NwlApp {
             });
             ui.add_space(4.0);
             // Enter in a field runs the test too.
-            run = ui.add(primary("Check")).clicked()
+            run |= ui.add(primary("Check")).clicked()
                 || (ui.input(|i| i.key_pressed(egui::Key::Enter))
                     && ui.ctx().memory(|m| m.focused()).is_none());
             if let Some(e) = &tester.error {
@@ -104,15 +171,20 @@ impl NwlApp {
             match &result {
                 Some(Ok(r)) => {
                     ui.separator();
-                    let color = if r.blocked { col_bad() } else { col_ok() };
-                    ui.label(RichText::new(&r.verdict).strong().size(15.0).color(ink(color)));
+                    let (text, tone) = headline(r, idle, title);
+                    let (symbol, color) = match tone {
+                        Tone::Stop => ("🚫", col_bad()),
+                        Tone::Warn => ("⚠", col_accent()),
+                        _ => ("✔", col_ok()),
+                    };
+                    ui.label(RichText::new(format!("{symbol} {text}")).strong().size(15.0).color(ink(color)));
                     for note in &r.notes {
-                        ui.label(RichText::new(format!("ⓘ {note}")).small());
+                        ui.label(RichText::new(format!("ℹ {note}")).small());
                     }
                     ui.add_space(4.0);
                     let line = |ui: &mut Ui, t: &nwl_core::api::RuleTrace| {
                         let rule = rules.iter().find(|r| r.id == t.rule);
-                        let title = rule.map_or(t.name.clone(), |r| words::title(r, &names));
+                        let title = title(t);
                         ui.horizontal_wrapped(|ui| {
                             if rule.is_some() {
                                 if link(ui, title).on_hover_text("Show the rule").clicked() {
@@ -128,10 +200,13 @@ impl NwlApp {
                         }
                     };
                     let mut line = line;
-                    for t in r.rules.iter().filter(|t| t.applies) {
+                    // The one that decides first.
+                    let mut applying: Vec<_> = r.rules.iter().filter(|t| t.applies).collect();
+                    applying.sort_by_key(|t| !decides(t));
+                    for t in applying {
                         line(ui, t);
                     }
-                    if !r.blocked {
+                    if !(r.blocked && r.in_force || blocked_service) {
                         ui.weak(
                             "If it still can't connect, the cause is elsewhere: the app itself, the network, \
                              or another firewall.",
@@ -151,6 +226,11 @@ impl NwlApp {
                 None => {}
             }
         });
+        // An answer about something else would mislead.
+        if before != (tester.app.clone(), tester.remote.clone(), tester.port.clone(), tester.udp) {
+            tester.error = None;
+            lock(&self.data).simulation = None;
+        }
         if run {
             match tester.request() {
                 Ok(req) => {
@@ -191,8 +271,15 @@ impl NwlApp {
                     } else {
                         "✔ works · ◐ works partly · × doesn't work here"
                     });
-                    let why = lock(&self.data).status.as_ref().map(|s| s.enforcement.warnings.clone());
-                    for w in why.unwrap_or_default() {
+                    let status = lock(&self.data).status.as_ref().map(|s| s.enforcement.clone());
+                    let mut why: Vec<String> = Vec::new();
+                    if let Some(e) = &status {
+                        if !e.enforcing {
+                            why.push(format!("Nothing is blocked or limited. {}", header::only_watching(e)));
+                        }
+                        why.extend(e.warnings.iter().filter(|w| !w.contains("monitor-only")).cloned());
+                    }
+                    for w in why {
                         ui.label(RichText::new(format!("⚠ {w}")).color(ink(col_accent())));
                     }
                     ui.scope(|ui| {
@@ -211,7 +298,8 @@ impl NwlApp {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new(mark).color(ink(color)).strong());
                                     ui.label(&cap.name);
-                                    if !cap.detail.is_empty() {
+                                    // Said once above, for all of them.
+                                    if !cap.detail.is_empty() && !cap.detail.contains("monitor-only") {
                                         ui.label(RichText::new(format!("· {}", cap.detail)).small().weak());
                                     }
                                 });

@@ -107,13 +107,28 @@ pub fn period(p: Period) -> &'static str {
 pub fn moment(unix: i64) -> String {
     let Some(t) = chrono::DateTime::from_timestamp(unix, 0) else { return String::new() };
     let t = t.with_timezone(&chrono::Local);
-    let today = t.date_naive() == chrono::Local::now().date_naive();
+    let now = chrono::Local::now().date_naive();
+    let today = t.date_naive() == now;
+    if now.succ_opt() == Some(t.date_naive()) && t.format("%H:%M").to_string() == "00:00" {
+        return "midnight".into();
+    }
     let format = match t.format("%H:%M").to_string().as_str() {
         _ if today => "%H:%M",
         "00:00" => "%a %-d %b",
         _ => "%a %-d %b %H:%M",
     };
     t.format(format).to_string()
+}
+
+/// The same after a verb: "at 14:00", "at midnight", "Sat 26 Dec".
+pub fn at_moment(unix: i64) -> String {
+    let text = moment(unix);
+    let day = text.starts_with(|c: char| c.is_uppercase());
+    if day {
+        text
+    } else {
+        format!("at {text}")
+    }
 }
 
 fn list<T: ToString>(items: &[T]) -> String {

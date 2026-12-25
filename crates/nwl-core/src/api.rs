@@ -682,7 +682,11 @@ pub struct RuleTrace {
 pub struct SimulateResult {
     /// One line: "blocked by rule 3", "allowed (no rule decides)", ...
     pub verdict: String,
+    /// What the rules say. Nothing is blocked or limited unless `in_force`.
     pub blocked: bool,
+    /// The rules are being applied: not paused, not only watching.
+    #[serde(default)]
+    pub in_force: bool,
     /// The allow/block rule (or used-up quota) that decides.
     pub decided_by: Option<RuleId>,
     pub limits: Vec<RuleId>,

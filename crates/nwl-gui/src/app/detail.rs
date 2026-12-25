@@ -63,7 +63,9 @@ impl NwlApp {
                 if limit.on_disabled_hover_text(NOT_ADMIN).clicked() {
                     action = Some(AppAction::Limit);
                 }
-                if ui.add_enabled(may_add, egui::Button::new("Quota…")).clicked() {
+                // The card above has a button for it otherwise.
+                let own_quota = row.status.quota.as_ref().is_some_and(|q| row.status.rule == Some(q.rule));
+                if !own_quota && ui.add_enabled(may_add, egui::Button::new("Quota…")).clicked() {
                     action = Some(AppAction::Quota);
                 }
                 let gap = ui.spacing().item_spacing.x;
@@ -72,7 +74,7 @@ impl NwlApp {
                 if let Some(chosen) = chosen {
                     action = Some(chosen);
                 }
-                if let Some(chosen) = app_menu_button(ui, &row, admin, may_add) {
+                if let Some(chosen) = app_menu_button(ui, &row, admin, may_add, false) {
                     action = Some(chosen);
                 }
             });
@@ -186,8 +188,13 @@ impl NwlApp {
             |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 3.0;
-                let head =
-                    if s.detail.is_empty() { s.text.clone() } else { format!("{} · {}", s.text, s.detail) };
+                // Shown only with the rule it belongs to, which then has the figures.
+                let quota = s.quota.as_ref().filter(|q| s.rule == Some(q.rule));
+                let head = if s.detail.is_empty() || quota.is_some_and(|q| !q.exhausted) {
+                    s.text.clone()
+                } else {
+                    format!("{} · {}", s.text, s.detail)
+                };
                 let head = format!("{} {head}", tone_symbol(s.tone));
                 ui.label(RichText::new(head).strong().color(crate::theme::ink(color, fill)));
                 if row.view.waiting {
@@ -196,10 +203,12 @@ impl NwlApp {
                 let Some(r) = rule else { return };
                 let names = words::Names::of(d.apps());
                 let sentence = words::sentence(r, &names);
-                ui.label(if r.name.is_empty() {
-                    format!("Because of the rule: {sentence}.")
-                } else {
-                    format!("Because of the rule “{}”: {sentence}.", r.name)
+                let named = if r.name.is_empty() { String::new() } else { format!(" “{}”", r.name) };
+                use status::Force;
+                ui.label(match status::force(&d, r.id) {
+                    Force::Yes | Force::Applying => format!("Because of the rule{named}: {sentence}."),
+                    Force::Gap(_) => format!("The rule{named} can't be fully enforced. It says: {sentence}."),
+                    _ => format!("The rule{named} isn't in force. It says: {sentence}."),
                 });
                 let others = d.apps().iter().filter(|b| b.app != row.view.app && b.rules.contains(&r.id));
                 let others: Vec<&str> = others.map(|b| b.name.as_str()).take(4).collect();
@@ -211,7 +220,7 @@ impl NwlApp {
                         others.join(", ")
                     ));
                 }
-                if let Some(q) = &s.quota {
+                if let Some(q) = quota {
                     quota_line(ui, q);
                 }
                 if d.may_change(r) {

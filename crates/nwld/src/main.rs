@@ -107,7 +107,9 @@ type Backends = (Box<dyn Monitor>, Box<dyn Enforcer>, Option<String>);
 fn backends(args: &Args) -> anyhow::Result<Backends> {
     if args.demo {
         let (monitor, enforcer) = nwl_platform::sim::simulated();
-        return Ok((Box::new(monitor), Box::new(enforcer), None));
+        let enforcer: Box<dyn Enforcer> =
+            if args.monitor_only { Box::new(NullEnforcer) } else { Box::new(enforcer) };
+        return Ok((Box::new(monitor), enforcer, None));
     }
     let opts = nwl_platform::MonitorOptions { ebpf: !args.no_ebpf, count_loopback: args.include_loopback };
     let monitor = nwl_platform::native_monitor(opts).context("starting the traffic monitor")?;

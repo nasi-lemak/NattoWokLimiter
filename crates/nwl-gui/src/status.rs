@@ -76,7 +76,7 @@ pub fn idle(d: &Data, rule: u64) -> Option<&'static str> {
     idle.iter().find(|i| i.rule == rule).map(|i| match i.reason {
         IdleReason::Schedule => "outside its hours",
         IdleReason::Network => "not on this network",
-        IdleReason::NoAddress => "none of its domains has been looked up yet",
+        IdleReason::NoAddress => "starts when an app looks up its address",
     })
 }
 
@@ -256,7 +256,10 @@ pub fn app_status(d: &Data, a: &AppView) -> AppStatus {
         return honest(status("Partly restricted", detail, Tone::Set, Some(r.id)), "Rule", "Not restricted");
     }
     if let Some(r) = later.first() {
-        let detail = format!("has a rule: {}", idle(d, r.id).unwrap_or("not in effect now"));
+        let detail = match later.len() {
+            1 => format!("has a rule: {}", idle(d, r.id).unwrap_or("not in effect now")),
+            n => format!("has {n} rules, not in effect now"),
+        };
         return status("No limits now", detail, Tone::Quiet, Some(r.id));
     }
     let off = match a.off_rules.len() {

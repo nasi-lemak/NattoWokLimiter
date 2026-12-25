@@ -105,6 +105,7 @@ fn totals_table(
     let w = ui.available_width();
     let (split, share) = (w >= 520.0, w >= 680.0);
     let mut pick = None;
+    let twins = twins(rows.iter().map(|r| r.name.as_str()));
     // Plain text, so a click anywhere on a row selects that app.
     ui.style_mut().interaction.selectable_labels = false;
     let mut t = TableBuilder::new(ui)
@@ -143,7 +144,8 @@ fn totals_table(
         for r in rows.iter().take(200) {
             body.row(36.0, |mut row| {
                 row.col(|ui| {
-                    if app_cell(ui, &r.name, &r.app.0, None, icons, true) {
+                    let below = twins.contains(&r.name).then_some(r.app.0.as_str());
+                    if app_cell(ui, &r.name, &r.app.0, below, icons, true) {
                         pick = Some(r.app.clone());
                     }
                 });
@@ -230,6 +232,23 @@ impl UsageView {
         Some(UsageView { graph: Graph::Days(days), rows: totals.into_values().collect() })
     }
 
+    /// When the first traffic in it was, if that is well after its start:
+    /// before the service was installed isn't the same as no traffic.
+    fn since(&self) -> Option<(usize, String)> {
+        match &self.graph {
+            Graph::Curve(points, step) => {
+                let at = points.iter().position(|p| p.down + p.up > 0).filter(|at| *at > 1)?;
+                let t = chrono::DateTime::from_timestamp(points[at].t, 0)?.with_timezone(&chrono::Local);
+                let format = if *step < 3600 { "%a %H:%M" } else { "%a %-d %b, %H:%M" };
+                Some((at, t.format(format).to_string()))
+            }
+            Graph::Days(days) => {
+                let at = days.iter().position(|d| d.1 + d.2 > 0).filter(|at| *at > 0)?;
+                Some((at, days[at].0.format("%-d %b %Y").to_string()))
+            }
+        }
+    }
+
     fn sums(&self) -> (u64, u64) {
         match &self.graph {
             Graph::Curve(points, _) => points.iter().fold((0, 0), |(d, u), p| (d + p.down, u + p.up)),
@@ -267,13 +286,17 @@ fn local(t: i64, format: &str) -> String {
     t.with_timezone(&chrono::Local).format(format).to_string()
 }
 
-fn curve(ui: &mut Ui, points: &[nwl_core::history::Point], step: i64) {
+/// `first`: where the line starts, just before anything was recorded.
+fn curve(ui: &mut Ui, points: &[nwl_core::history::Point], step: i64, first: usize) {
     let line = |pick: fn(&nwl_core::history::Point) -> u64| -> Vec<[f64; 2]> {
-        points.iter().map(|p| [p.t as f64, pick(p) as f64]).collect()
+        points[first..].iter().map(|p| [p.t as f64, pick(p) as f64]).collect()
     };
     let span = points.last().zip(points.first()).map_or(3600, |(b, a)| b.t - a.t);
     let at = points.to_vec();
+    let (start, end) = (points.first().map_or(0, |p| p.t), points.last().map_or(0, |p| p.t));
     graph("usage-curve", 190.0)
+        .include_x(start as f64)
+        .include_x(end as f64)
         .y_grid_spacer(nice_grid(4.0))
         .y_axis_min_width(56.0)
         .y_axis_formatter(|m, _| if m.value <= 0.0 { "0".into() } else { short_bytes(m.value as u64) })
@@ -281,7 +304,10 @@ fn curve(ui: &mut Ui, points: &[nwl_core::history::Point], step: i64) {
         .x_axis_formatter(move |m, _| local(m.value as i64, if span > 86_400 { "%a %-d" } else { "%H:%M" }))
         .label_formatter(move |h| {
             let x = hover_x(h);
-            let p = at.iter().min_by_key(|p| (p.t - x as i64).abs())?;
+            let p = at[first..].iter().min_by_key(|p| (p.t - x as i64).abs())?;
+            if (p.t - x as i64).abs() > step {
+                return None;
+            }
             let format = if step < 3600 { "%H:%M" } else { "%a %-d %b, %H:%M" };
             Some(format!(
                 "{} · {}\n↓ {}\n↑ {}",
@@ -407,6 +433,7 @@ impl NwlApp {
             return;
         };
         let (down, up) = view.sums();
+        let since = view.since();
         if down + up == 0 {
             let hint = "What each app downloads and uploads is counted while the service runs.";
             empty(ui, "Nothing in this time", hint);
@@ -427,9 +454,12 @@ impl NwlApp {
                     }
                     Graph::Days(_) => "· data per day".into(),
                 });
+                if let Some((_, since)) = &since {
+                    ui.weak(format!("· nothing recorded before {since}"));
+                }
             });
             match &view.graph {
-                Graph::Curve(points, step) => curve(ui, points, *step),
+                Graph::Curve(points, step) => curve(ui, points, *step, since.map_or(0, |s| s.0 - 1)),
                 Graph::Days(days) => day_bars(ui, days),
             }
             skip_dragged(ui.ctx());

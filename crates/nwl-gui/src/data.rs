@@ -63,6 +63,8 @@ pub struct Data {
     pub settings: Option<nwl_core::api::DaemonSettings>,
     /// The "Undo" for the toast shown at that instant.
     pub toast_undo: Option<(Instant, Call)>,
+    /// The last change asked for and when, so that a double click is one.
+    pub last_change: Option<(String, Instant)>,
     /// App icons fetched from the daemon: `(uri, bytes)` for egui's image
     /// loaders; `None` if fetching failed (not retried).
     pub icons: HashMap<AppId, Option<Icon>>,
@@ -117,6 +119,18 @@ impl Data {
 
     pub fn apps(&self) -> &[AppView] {
         self.overview.as_ref().map_or(&[], |o| &o.apps)
+    }
+
+    /// Whether this change was just asked for already: a double click, or a
+    /// second one before the list showed the first.
+    pub fn repeated(&mut self, call: &Call) -> bool {
+        let this = format!("{} {} {}", call.method, call.path, call.body.clone().unwrap_or_default());
+        let again = |(last, at): &(String, Instant)| *last == this && at.elapsed() < Duration::from_secs(1);
+        if self.last_change.as_ref().is_some_and(again) {
+            return true;
+        }
+        self.last_change = Some((this, Instant::now()));
+        false
     }
 
     /// Shows a short message that something was done.

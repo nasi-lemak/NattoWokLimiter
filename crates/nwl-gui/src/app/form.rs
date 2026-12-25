@@ -40,30 +40,19 @@ impl Ends {
                 *self = Ends::default();
             }
             let now = chrono::Utc::now().timestamp();
-            let choices = [
-                ("1 hour", 3600),
-                ("8 hours", 28_800),
-                ("Until tomorrow", until_midnight()),
-                ("7 days", 604_800),
-            ];
-            for (i, (label, secs)) in choices.into_iter().enumerate() {
-                if chip(ui, self.chosen == Some(i), label).clicked() {
-                    *self = Ends { at: Some(now + secs), chosen: Some(i) };
+            for (i, secs) in crate::actions::BLOCK_SPANS.into_iter().enumerate() {
+                let label = crate::actions::how_long(secs);
+                if chip(ui, self.chosen == Some(i), &label).clicked() {
+                    *self = Ends { at: Some(now + secs as i64), chosen: Some(i) };
                 }
             }
         });
         if let Some(at) = self.at {
-            ui.weak(RichText::new(format!("Ends {}, then the rule is removed.", words::moment(at))).small());
+            ui.weak(
+                RichText::new(format!("Ends {}, then the rule is removed.", words::at_moment(at))).small(),
+            );
         }
     }
-}
-
-/// Seconds until the next local midnight.
-pub(super) fn until_midnight() -> i64 {
-    let now = chrono::Local::now();
-    let next = now.date_naive().succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0));
-    let next = next.and_then(|d| d.and_local_timezone(chrono::Local).earliest());
-    next.map_or(86_400, |n| (n - now).num_seconds().max(60))
 }
 
 #[derive(Clone)]
@@ -468,6 +457,28 @@ impl NwlApp {
                     if everything {
                         problem(ui, "This cuts off every app on this computer, browsers included.");
                     }
+                    let covers = |p: &Pick| rule.matcher.app.as_ref().is_none_or(|a| a.matches_app(&p.app));
+                    if !form.everyone && !picks.iter().any(covers) {
+                        let text = "⚠ No app seen so far matches this. Pick one from the list, or keep it \
+                                    for a program that hasn't used the network yet.";
+                        ui.label(RichText::new(text).small().color(ink(col_accent())));
+                    }
+                    let service = picks.iter().find(|p| covers(p) && p.app.keeps_computer_online());
+                    let whole = rule.matcher.remote.is_empty()
+                        && rule.matcher.domains.is_empty()
+                        && rule.matcher.remote_ports.is_empty();
+                    if let (Action::Block { .. }, true, false, Some(p)) =
+                        (&rule.action, whole, form.everyone, service)
+                    {
+                        problem(
+                            ui,
+                            &format!(
+                                "This covers {}, which other apps need to look up names or to connect: blocking \
+                                 it can take this computer offline.",
+                                p.name
+                            ),
+                        );
+                    }
                     let editing = form.editing.as_ref().map(|r| r.id);
                     let o = overlap(&rules, rule, editing);
                     let called = |id: u64| {
@@ -520,7 +531,7 @@ impl NwlApp {
                 save = ui.add_enabled(built.is_ok(), button).clicked();
                 cancel = ui.button("Cancel").clicked();
                 let hint = "What this would change for the connections open now; nothing is saved";
-                let check = ui.add_enabled(built.is_ok(), egui::Button::new("Try it out"));
+                let check = ui.add_enabled(built.is_ok(), egui::Button::new("Preview"));
                 preview = check.on_hover_text(hint).clicked();
             });
             self.preview_result(ui, &form);
@@ -576,13 +587,13 @@ impl NwlApp {
         self.form = Some(form);
     }
 
-    /// The answer to the form's last "Try it out", while the form still
+    /// The answer to the form's last "Preview", while the form still
     /// holds that rule.
     fn preview_result(&self, ui: &mut Ui, form: &RuleForm) {
         let Some(sent) = &form.previewed else { return };
         ui.separator();
         if form.build().ok().as_ref() != Some(sent) {
-            ui.weak("The rule changed since: try it again to see what it does.");
+            ui.weak("The rule changed since: preview it again to see what it does.");
             return;
         }
         let data = lock(&self.data);
@@ -598,6 +609,15 @@ impl NwlApp {
             if p.changes.is_empty() {
                 let n = plural(p.connections as i64, "open connection");
                 ui.label(format!("None of the {n} would be treated differently."));
+                use chrono::{Datelike, Timelike};
+                let now = chrono::Local::now();
+                let day = Day::from_index(now.weekday().num_days_from_monday() as usize);
+                let minute = (now.hour() * 60 + now.minute()) as u16;
+                let outside = serde_json::from_value::<Rule>(sent.clone())
+                    .is_ok_and(|r| r.schedule.is_some_and(|s| !s.active(day, minute)));
+                if outside {
+                    ui.weak("It is outside the rule's hours now: it changes nothing until they start.");
+                }
             }
             for ch in p.changes.iter().take(8) {
                 let n = plural(ch.connections as i64, "connection");
@@ -813,7 +833,10 @@ fn schedule_fields(ui: &mut Ui, f: &mut RuleForm) {
                 f.days = days;
             }
         }
-        ui.separator();
+    });
+    // A line of their own, so that none ends up alone on the next.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
         const DAYS: [&str; 7] =
             ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
         for (i, name) in DAYS.iter().enumerate() {
@@ -844,7 +867,7 @@ fn schedule_fields(ui: &mut Ui, f: &mut RuleForm) {
     });
     if let Some(at) = f.ends.at {
         ui.horizontal_wrapped(|ui| {
-            ui.weak(format!("The rule also ends {}.", words::moment(at)));
+            ui.weak(format!("The rule also ends {}.", words::at_moment(at)));
             if ui.small_button("Don't end it").clicked() {
                 f.ends = Ends::default();
             }

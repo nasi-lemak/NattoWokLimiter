@@ -213,6 +213,10 @@ fn next_period_key(
     }
 }
 
+/// Stands for a host whose address isn't known when rules are tried out:
+/// reserved for documentation (RFC 5737), so never a real host's.
+const UNKNOWN_ADDRESS: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+
 /// How far the clock has to step back to count as having been wrong.
 const CLOCK_STEP_BACK_SECS: i64 = 2 * 3600;
 
@@ -733,6 +737,23 @@ impl Engine {
         blocks(Direction::In).flatten().and(blocks(Direction::Out).flatten())
     }
 
+    /// The address `host` was last seen at, and the rules in effect as they
+    /// treat that host: rules for its name cover it even before anything
+    /// looked it up (they do from the moment something does).
+    fn rules_for_host(&self, host: &str) -> (Option<std::net::IpAddr>, RuleSet) {
+        let now = chrono::Utc::now().timestamp();
+        let dns = self.dns.lock().unwrap_or_else(|p| p.into_inner());
+        let ip = dns.addresses(&[nwl_core::dns::DomainPattern(host.into())], now).into_iter().next();
+        let rules = self.effective_with(&self.rules, |patterns| {
+            let mut all = dns.addresses(patterns, now);
+            if patterns.iter().any(|p| p.matches(host)) {
+                all.push(ip.unwrap_or(UNKNOWN_ADDRESS));
+            }
+            all
+        });
+        (ip, rules)
+    }
+
     /// Rules that are on but not in effect now, and why.
     fn idle_rules(&self) -> Vec<IdleRule> {
         let on = |id: RuleId| self.effective.get(id).is_some_and(|r| r.enabled);
@@ -1189,19 +1210,32 @@ impl Engine {
         use nwl_core::model::Protocol;
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
         let mut notes = Vec::new();
-        let mut remote = req.remote;
-        if let (None, Some(domain)) = (remote, req.domain.as_deref()) {
-            let pattern = nwl_core::dns::DomainPattern(domain.trim().to_ascii_lowercase());
-            let now = chrono::Utc::now().timestamp();
-            let dns = self.dns.lock().unwrap_or_else(|p| p.into_inner());
-            remote = dns.addresses(std::slice::from_ref(&pattern), now).into_iter().next();
-            match remote {
-                Some(ip) => notes.push(format!("{domain} was last seen at {ip}; that address is used")),
-                None => notes.push(format!(
-                    "no DNS answer for {domain} has been seen, so rules by address or domain can't match it"
-                )),
+        let (mut remote, mut port) = (req.remote, req.port);
+        let mut by_name = None;
+        if let (None, Some(typed)) = (remote, req.domain.as_deref()) {
+            match nwl_core::dns::host_and_port(typed) {
+                None => notes.push(format!("{} isn't a name or an address, so it is left out", typed.trim())),
+                Some((host, typed_port)) => {
+                    port = port.or(typed_port);
+                    match host.parse::<IpAddr>() {
+                        Ok(ip) => remote = Some(ip),
+                        Err(_) => {
+                            let (ip, rules) = self.rules_for_host(&host);
+                            notes.push(match ip {
+                                Some(ip) => format!("{host} was last seen at {ip}; that address is used"),
+                                None => format!(
+                                    "{host} hasn't been looked up yet, so its address isn't known: rules about \
+                                     names were checked, rules about addresses can't be"
+                                ),
+                            });
+                            remote = Some(ip.unwrap_or(UNKNOWN_ADDRESS));
+                            by_name = Some(rules);
+                        }
+                    }
+                }
             }
         }
+        let effective = by_name.as_ref().unwrap_or(&self.effective);
         let unspecified = match remote {
             Some(IpAddr::V6(_)) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -1210,7 +1244,7 @@ impl Engine {
             key: ConnKey {
                 protocol: req.protocol.unwrap_or(Protocol::Tcp),
                 local: SocketAddr::new(unspecified, req.local_port.unwrap_or(0)),
-                remote: remote.map(|ip| SocketAddr::new(ip, req.port.unwrap_or(0))),
+                remote: remote.map(|ip| SocketAddr::new(ip, port.unwrap_or(0))),
                 cookie: 0,
             },
             state: None,
@@ -1229,7 +1263,7 @@ impl Engine {
             notes.push("only a name was given: rules written for a program's path can't match".into());
         }
         let ctx = MatchCtx { conn: &conn, process: Some(&process) };
-        let decision = self.effective.decide(&ctx, &self.exhausted);
+        let decision = effective.decide(&ctx, &self.exhausted);
 
         let gap = |id: RuleId| {
             let reasons: Vec<&str> =
@@ -1237,7 +1271,7 @@ impl Engine {
             (!reasons.is_empty()).then(|| reasons.join("; "))
         };
         let mut rules = Vec::new();
-        for rule in &self.effective.rules {
+        for rule in &effective.rules {
             if throttled_quota(rule.id).is_some() {
                 // Described with the quota it stands in for.
                 continue;
@@ -1262,8 +1296,10 @@ impl Engine {
                 let outcome = match &rule.action {
                     Action::Quota { limit, period, then_limit, .. } => {
                         let used = self.quotas.used(rule.id, &self.key_for(*period));
-                        let used =
-                            format!("{} of {} used this {}", format_bytes(used), limit, period_name(*period));
+                        let used = match period {
+                            Period::Day => format!("{} of {limit} used today", format_bytes(used)),
+                            p => format!("{} of {limit} used this {}", format_bytes(used), period_name(*p)),
+                        };
                         if decides {
                             format!("decides: blocks, the quota is used up ({used})")
                         } else if let Some(rate) = then_limit.filter(|_| self.used_up.contains(&rule.id)) {
@@ -1290,19 +1326,14 @@ impl Engine {
             rules.push(RuleTrace { rule: rule.id, name: rule.name.clone(), applies, outcome, not_enforced });
         }
 
-        if req.port.is_none() && self.effective.rules.iter().any(|r| !r.matcher.remote_ports.is_empty()) {
+        if port.is_none() && effective.rules.iter().any(|r| !r.matcher.remote_ports.is_empty()) {
             notes.push("no port was given, so rules for particular ports don't apply".into());
         }
-        if self.status.enforcer.starts_with("simulated") {
+        if self.status.monitor.starts_with("simulated") {
             notes.push("demo mode: the rules are evaluated, but nothing is really blocked".into());
         }
-        if self.status.paused {
-            notes.push("rules are paused: right now nothing is blocked or limited".into());
-        } else if !self.status.enforcing {
-            notes.push("monitor-only mode: nothing is enforced".into());
-        }
-        let blocked_in = self.effective.blocks(&decision, Direction::In);
-        let blocked_out = self.effective.blocks(&decision, Direction::Out);
+        let blocked_in = effective.blocks(&decision, Direction::In);
+        let blocked_out = effective.blocks(&decision, Direction::Out);
         let allowed =
             |id: Option<RuleId>| id.map_or("allowed".to_string(), |id| format!("allowed by rule {id}"));
         let verdict = match (decision.incoming, decision.outgoing) {
@@ -1330,9 +1361,34 @@ impl Engine {
         } else {
             verdict
         };
+        // What the rules say isn't what happens while they aren't applied.
+        let idle = match (self.status.paused, self.status.enforcing) {
+            (true, _) => Some("rules are paused"),
+            (_, false) => Some("this computer only watches"),
+            _ => None,
+        };
+        let verdict = match idle {
+            Some(why) if decision.blocked || !limits.is_empty() => {
+                format!("allowed for now, {why}. Otherwise: {verdict}")
+            }
+            _ => verdict,
+        };
+        // Why it may fail all the same.
+        if !decision.blocked && idle.is_none() {
+            let apps = self.apps();
+            let service = apps.iter().find(|a| a.blocked && a.app.0 != app && a.app.keeps_computer_online());
+            if let Some(a) = service {
+                notes.push(format!(
+                    "{} is blocked, and other programs need it to look up names or to connect: if something \
+                     can't connect, that can be why",
+                    a.name
+                ));
+            }
+        }
         SimulateResult {
             verdict,
             blocked: decision.blocked,
+            in_force: idle.is_none(),
             decided_by: decision.access_rule,
             limits,
             quotas: decision.quotas,
@@ -2074,6 +2130,7 @@ mod tests {
     #[test]
     fn simulated_connections_are_explained_rule_by_rule() {
         let mut e = Engine::new(temp_store("simulate"), 10).unwrap();
+        e.status.enforcing = true;
         let steam = "/opt/steam/steam";
         let ids: Vec<RuleId> = [
             r#"{"name":"lan ok","match":{"app":"/opt/steam/steam","remote":["10.0.0.0/8"]},"action":{"type":"allow"}}"#,
@@ -2135,7 +2192,66 @@ mod tests {
             domain: Some("example.org".into()),
             ..Default::default()
         });
-        assert!(unknown.notes.iter().any(|n| n.contains("no DNS answer for example.org")));
+        assert!(unknown.notes.iter().any(|n| n.contains("example.org hasn't been looked up yet")));
+    }
+
+    #[test]
+    fn checking_a_name_finds_the_rules_about_it() {
+        let mut e = Engine::new(temp_store("simulate-name"), 10).unwrap();
+        e.status.enforcing = true;
+        let id = e
+            .add_rule(rule(
+                r#"{"match":{"domains":["example.com"],"remote_ports":["443"]},"action":{"type":"block"}}"#,
+            ))
+            .unwrap();
+        e.ingest(snap(0, 0, 0), at(12));
+        let ask = |domain: &str| SimulateRequest {
+            app: "/opt/steam/steam".into(),
+            domain: Some(domain.into()),
+            port: Some(443),
+            ..Default::default()
+        };
+        // Nothing has looked it up yet; subdomains are covered too.
+        for name in ["example.com", "www.example.com", "Example.com."] {
+            let r = e.simulate(&ask(name));
+            assert_eq!((r.blocked, r.decided_by, r.in_force), (true, Some(id), true), "{name}");
+        }
+        // The port comes from a pasted web address.
+        let pasted = SimulateRequest { port: None, ..ask("https://www.example.com/some/page") };
+        assert!(e.simulate(&pasted).blocked);
+        assert!(!e.simulate(&SimulateRequest { port: None, ..ask("http://example.com") }).blocked);
+        for name in ["example.org", "notexample.com"] {
+            assert!(!e.simulate(&ask(name)).blocked, "{name}");
+        }
+        assert!(e.simulate(&ask("not a name")).notes.iter().any(|n| n.contains("isn't a name")));
+
+        // Not claimed as blocked while nothing is.
+        e.set_paused(true);
+        let r = e.simulate(&ask("example.com"));
+        assert!(r.blocked && !r.in_force);
+        assert!(r.verdict.starts_with("allowed for now, rules are paused. Otherwise: blocked by rule"));
+        e.set_paused(false);
+        e.status.enforcing = false;
+        assert!(e.simulate(&ask("example.com")).verdict.starts_with("allowed for now, this computer only"));
+    }
+
+    /// Blocking what looks up names breaks every other app: the check says so.
+    #[test]
+    fn a_blocked_resolver_is_named_as_a_cause() {
+        let mut e = Engine::new(temp_store("resolver"), 10).unwrap();
+        e.status.enforcing = true;
+        let resolver = "/usr/lib/systemd/systemd-resolved";
+        e.add_rule(rule(&format!(r#"{{"match":{{"app":"{resolver}"}},"action":{{"type":"block"}}}}"#)))
+            .unwrap();
+        let mut s = snap(0, 0, 0);
+        s.processes.get_mut(&9).unwrap().exe = Some(resolver.into());
+        e.ingest(s, at(12));
+        let ask = |app: &str| SimulateRequest { app: app.into(), ..Default::default() };
+        let said = |r: SimulateResult| r.notes.iter().any(|n| n.contains("need it to look up names"));
+        assert!(said(e.simulate(&ask("/usr/bin/firefox"))));
+        assert!(!said(e.simulate(&ask(resolver))), "its own block is the answer");
+        e.set_paused(true);
+        assert!(!said(e.simulate(&ask("/usr/bin/firefox"))), "nothing is blocked");
     }
 
     #[test]

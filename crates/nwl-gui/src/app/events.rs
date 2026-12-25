@@ -28,6 +28,15 @@ struct Line {
     subject: Subject,
 }
 
+/// Counted on the tab: not the changes made to the rules, by hand.
+pub(super) fn is_news(kind: &EventKind) -> bool {
+    use EventKind::*;
+    !matches!(
+        kind,
+        RuleAdded { .. } | RuleChanged { .. } | RuleRemoved { .. } | Paused | Resumed | Imported { .. }
+    )
+}
+
 fn describe(kind: &EventKind) -> Line {
     use EventFilter::{All, Apps, Rules};
     let app = |app: &AppId| Subject::App(app.clone());

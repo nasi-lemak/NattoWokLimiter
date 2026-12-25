@@ -1273,7 +1273,9 @@ mod tests {
         let (code, v) = call(&app, "POST", "/api/simulate", "localhost", true, req).await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(v["blocked"], true);
-        assert_eq!(v["verdict"], "blocked by rule 1");
+        // This test's service only watches, and the answer says so.
+        assert_eq!(v["in_force"], false);
+        assert_eq!(v["verdict"], "allowed for now, this computer only watches. Otherwise: blocked by rule 1");
         let req = r#"{"app":"/usr/bin/curl","remote":"1.2.3.4"}"#;
         let (_, v) = call(&app, "POST", "/api/simulate", "localhost", true, req).await;
         assert_eq!(v["blocked"], false);

@@ -68,6 +68,31 @@ impl fmt::Display for DomainPattern {
     }
 }
 
+/// The host in what someone typed or pasted (`example.com`, a whole web
+/// address, `example.com:8080`) and its port, if that is there.
+pub fn host_and_port(text: &str) -> Option<(String, Option<u16>)> {
+    let text = text.trim();
+    let (scheme, rest) = text.split_once("://").map_or(("", text), |(s, rest)| (s, rest));
+    let host = rest.split(['/', '?', '#']).next()?;
+    let host = host.rsplit('@').next()?;
+    let implied = match scheme.to_ascii_lowercase().as_str() {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    };
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return Some((ip.to_string(), implied));
+    }
+    let (host, port) = match host.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port.parse().ok()?)),
+        None => (host, implied),
+    };
+    let host = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    let valid =
+        host.parse::<IpAddr>().is_ok() || (!host.contains('*') && DomainPattern(host.clone()).is_valid());
+    valid.then_some((host, port))
+}
+
 fn glob(pattern: &str, text: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
     let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
@@ -339,6 +364,22 @@ fn read_name(msg: &[u8], mut pos: usize) -> Option<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosts_are_found_in_what_people_paste() {
+        let host = |text: &str| host_and_port(text).map(|(h, p)| (h, p.unwrap_or(0)));
+        let is = |h: &str, p| Some((h.to_string(), p));
+        assert_eq!(host(" Example.com "), is("example.com", 0));
+        assert_eq!(host("https://user@www.example.com/a?b=c:d#e"), is("www.example.com", 443));
+        assert_eq!(host("http://example.com:8080/"), is("example.com", 8080));
+        assert_eq!(host("example.com."), is("example.com", 0));
+        assert_eq!(host("10.0.0.1:53"), is("10.0.0.1", 53));
+        assert_eq!(host("2001:db8::1"), is("2001:db8::1", 0));
+        assert_eq!(host("https://[2001:db8::1]:8443/x"), is("2001:db8::1", 8443));
+        for bad in ["", "two words", "*.example.com", "example.com:port", "https://"] {
+            assert_eq!(host(bad), None, "{bad}");
+        }
+    }
 
     /// A response for `www.example.com`: CNAME to `cdn.example.net`, which
     /// has an A and an AAAA record; names compressed after first use.

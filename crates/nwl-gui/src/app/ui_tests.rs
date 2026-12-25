@@ -676,10 +676,152 @@ fn a_lost_service_shows_nothing_stale() {
     w.press(Key::Num3);
     assert!(w.shows("isn't answering") && w.shows("assume nothing is"));
     assert!(!w.shows("3.00 MB/s") && !w.shows("Block ads everywhere"));
+    w.press(Key::N);
+    assert!(w.state().form.is_none(), "nothing to save it to");
     // One missed answer doesn't take the window away.
     let mut d = busy();
     d.misses = 1;
     d.status = Some(status(json!({})));
     let w = window([1180.0, 820.0], d);
     assert!(w.shows("Reconnecting") && w.shows("steam"));
+}
+
+/// A name typed halfway would make a rule that never does anything.
+#[test]
+fn a_rule_for_an_unknown_app_says_so() {
+    let mut w = window([1180.0, 820.0], sample());
+    w.press(Key::N);
+    w.type_text("fire");
+    assert!(w.shows("No app seen so far matches this"));
+    w.click("firefox");
+    assert!(!w.shows("No app seen so far") && w.shows("firefox can't use the network."));
+}
+
+/// Apps that share a name are told apart, where the paths differ.
+#[test]
+fn apps_with_the_same_name_are_told_apart() {
+    let mut d = sample();
+    let apps = &mut d.overview.as_mut().unwrap().apps;
+    for (app, version) in apps.iter_mut().zip(["v18", "v20"]) {
+        app.name = "node".into();
+        app.app = AppId(format!("/home/someone/.local/share/some/deeply/nested/folder/{version}/bin/node"));
+    }
+    let mut w = window([1180.0, 820.0], d);
+    assert!(w.shows("/v18/bin/node") && w.shows("/v20/bin/node"));
+    w.press(Key::N);
+    assert!(w.shows("node (v18)") && w.shows("node (v20)"));
+}
+
+#[test]
+fn a_double_click_is_one_change() {
+    let mut w = window([1180.0, 820.0], sample());
+    w.click("firefox");
+    let block = |w: &mut Window| {
+        let app = w.state();
+        let a = lock(&app.data).apps()[1].clone();
+        let row = AppRow::new(&lock(&app.data), &a);
+        app.quick_action(&row.target, &crate::actions::QuickAction::Block);
+    };
+    // The list doesn't show the first one yet.
+    block(&mut w);
+    block(&mut w);
+    assert_eq!(w.calls().len(), 1);
+    // Something else right after isn't held back.
+    w.state().set_paused(true);
+    assert_eq!(w.calls().len(), 1);
+}
+
+/// Without it, other apps can't look up names: one click isn't enough.
+#[test]
+fn blocking_what_other_apps_need_asks_first() {
+    let mut d = sample();
+    let a = &mut d.overview.as_mut().unwrap().apps[1];
+    (a.name, a.app) = ("systemd-resolved".into(), AppId("/usr/lib/systemd/systemd-resolved".into()));
+    let mut w = window([1180.0, 820.0], d);
+    let block = |w: &mut Window| {
+        let app = w.state();
+        let a = lock(&app.data).apps()[1].clone();
+        let row = AppRow::new(&lock(&app.data), &a);
+        app.quick_action(&row.target, &crate::actions::QuickAction::Block);
+        w.harness.run_steps(3);
+    };
+    block(&mut w);
+    assert!(w.shows("Block systemd-resolved?") && w.calls().is_empty());
+    w.click("Don't block");
+    assert!(!w.shows("Block systemd-resolved?") && w.calls().is_empty());
+    block(&mut w);
+    w.click("Block it anyway");
+    assert_eq!(w.calls().len(), 1);
+}
+
+/// The check's answer, as the daemon gives it.
+fn answer(edit: Value) -> nwl_core::api::SimulateResult {
+    let mut v = json!({"verdict": "blocked by rule 1", "blocked": true, "in_force": true, "decided_by": 1,
+        "limits": [], "quotas": [], "notes": [], "rules": [
+            {"rule": 2, "name": "", "applies": true, "outcome": "limits: download 2 MB/s", "not_enforced": null},
+            {"rule": 1, "name": "Block ads everywhere", "applies": true, "outcome": "decides: blocks",
+             "not_enforced": null}]});
+    v.as_object_mut().unwrap().extend(edit.as_object().unwrap().clone());
+    serde_json::from_value(v).unwrap()
+}
+
+#[test]
+fn a_check_says_what_happens_now() {
+    let shown = |edit: Value| {
+        let mut w = window([1180.0, 820.0], busy());
+        w.press(Key::Num3);
+        w.click("Check a connection…");
+        lock(&w.state().data).simulation = Some(Ok(answer(edit)));
+        w.harness.run_steps(3);
+        w
+    };
+    let w = shown(json!({}));
+    assert!(w.shows("Blocked by “Block ads everywhere”") && !w.shows("the cause is elsewhere"));
+    // Not enforced: not called blocked.
+    let w = shown(json!({"in_force": false}));
+    assert!(w.shows("Not blocked now") && !w.shows("🚫 Blocked"));
+    let mut w = shown(json!({"blocked": false, "decided_by": null, "limits": [2]}));
+    assert!(w.shows("Allowed: no rule blocks it, slowed down by") && w.shows("the cause is elsewhere"));
+    // The cursor is in the first field, and the old answer goes with a new question.
+    w.type_text("fire");
+    assert!(!w.shows("Allowed: no rule blocks it"));
+}
+
+#[test]
+fn search_takes_the_cursor_at_once_and_enter_opens_the_only_match() {
+    let mut w = window([1180.0, 820.0], sample());
+    w.state().app_filter = "steam".into();
+    // The slash and what follows, all in one frame.
+    w.harness.event(egui::Event::Key {
+        key: Key::Slash,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    });
+    for text in ["/", "f", "i"] {
+        w.harness.event(egui::Event::Text(text.into()));
+    }
+    w.harness.run_steps(2);
+    w.type_text("re");
+    assert_eq!(w.state().app_filter, "fire", "typed over what was there");
+    w.press(Key::Enter);
+    assert!(w.shows("Talks to"));
+}
+
+/// A limit with a quota beside it: each figure with its own rule.
+#[test]
+fn a_quota_isnt_shown_as_part_of_a_limit() {
+    let rules = json!([
+        {"id": 1, "match": {"app": "/usr/bin/steam"}, "action": {"type": "limit", "download": "2MB/s"}},
+        {"id": 2, "match": {"app": "/usr/bin/steam"}, "action": {"type": "quota", "limit": "5GB", "period": "day"}}]);
+    let mut d = under(rules, |a| a.rules = vec![1, 2]);
+    let quota = json!({"rule": 2, "name": "", "limit": 5_000_000_000u64, "used": 1_000_000_000u64,
+        "period": "day", "period_key": "2026-01-01", "exhausted": false});
+    d.overview.as_mut().unwrap().quotas = vec![serde_json::from_value(quota).unwrap()];
+    let mut w = window([1180.0, 820.0], d);
+    w.click("steam");
+    let figures = w.harness.query_all_by_label_contains("1.00 GB of 5 GB today").count();
+    assert_eq!(figures, 1, "with the quota's rule only");
+    assert!(w.shows("Quota…"));
 }

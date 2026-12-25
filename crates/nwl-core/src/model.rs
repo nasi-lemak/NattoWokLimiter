@@ -127,6 +127,32 @@ impl ProcessInfo {
     }
 }
 
+impl AppId {
+    /// Looks up names or sets up the connection for everything else on the
+    /// computer: with it blocked, other apps can't reach much either.
+    pub fn keeps_computer_online(&self) -> bool {
+        const NAMES: [&str; 14] = [
+            "systemd-resolved",
+            "systemd-networkd",
+            "networkmanager",
+            "dnsmasq",
+            "unbound",
+            "named",
+            "stubby",
+            "dnscrypt-proxy",
+            "nscd",
+            "dhclient",
+            "dhcpcd",
+            "mdnsresponder",
+            "configd",
+            // Runs Windows' DNS and DHCP clients, among others.
+            "svchost.exe",
+        ];
+        let name = self.0.rsplit(['/', '\\']).next().unwrap_or(&self.0).to_ascii_lowercase();
+        NAMES.contains(&name.as_str())
+    }
+}
+
 /// Stable identifier of an application: its executable path, or its process
 /// name when the path is unavailable (kernel threads, permission denied).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
