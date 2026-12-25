@@ -319,6 +319,7 @@ pub fn demo_dns() -> Vec<nwl_core::dns::Answer> {
         ip: ip.parse().expect("valid demo address"),
         names: vec![name.to_string()],
         ttl: 6 * 3600,
+        claimed: false,
     })
     .collect()
 }

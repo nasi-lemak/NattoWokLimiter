@@ -116,8 +116,11 @@ fn backends(args: &Args) -> anyhow::Result<Backends> {
     if args.monitor_only {
         return Ok((monitor, Box::new(NullEnforcer), None));
     }
-    let opts =
-        EnforcerOptions { include_loopback: args.include_loopback, api_port: Some(args.listen.port()) };
+    let opts = EnforcerOptions {
+        include_loopback: args.include_loopback,
+        api_port: Some(args.listen.port()),
+        ..Default::default()
+    };
     match nwl_platform::native_enforcer(opts) {
         Ok(enforcer) => Ok((monitor, enforcer, None)),
         Err(e) => {
@@ -216,7 +219,8 @@ fn run_engine(
     }
 }
 
-/// Fills the DNS cache: answers seen on the network (Linux, as root), and
+/// Fills the DNS cache: answers seen on the network (Linux, as root) or
+/// lookups the DNS client reports (Windows, as Administrator), and
 /// direct lookups of the domains rules name, so domain rules also work
 /// where answers can't be watched. The demo gets its made-up answers.
 fn start_dns(engine: &Arc<Mutex<Engine>>, demo: bool, setup: &Setup) -> anyhow::Result<()> {
@@ -274,6 +278,22 @@ fn start_dns(engine: &Arc<Mutex<Engine>>, demo: bool, setup: &Setup) -> anyhow::
             }
             Err(e) => tracing::info!("not watching DNS answers ({e}); domain names need root"),
         }
+        #[cfg(windows)]
+        match nwl_platform::windows::etw::DnsWatcher::open() {
+            Ok(watcher) => {
+                let cache = cache.clone();
+                std::thread::Builder::new().name("dns".into()).spawn(move || {
+                    while let Some(answers) = watcher.next() {
+                        let mut c = cache.lock().unwrap_or_else(|p| p.into_inner());
+                        for a in &answers {
+                            c.insert(a, now());
+                        }
+                    }
+                    tracing::warn!("stopped watching DNS lookups");
+                })?;
+            }
+            Err(e) => tracing::info!("not watching DNS lookups ({e}); domain names need Administrator"),
+        }
     }
     let engine = engine.clone();
     std::thread::Builder::new().name("domains".into()).spawn(move || loop {
@@ -282,7 +302,10 @@ fn start_dns(engine: &Arc<Mutex<Engine>>, demo: bool, setup: &Setup) -> anyhow::
             let Ok(ips) = dns_lookup::lookup_host(&domain) else { continue };
             let mut c = cache.lock().unwrap_or_else(|p| p.into_inner());
             for ip in ips {
-                c.insert(&nwl_core::dns::Answer { ip, names: vec![domain.clone()], ttl: 300 }, now());
+                c.insert(
+                    &nwl_core::dns::Answer { ip, names: vec![domain.clone()], ttl: 300, claimed: false },
+                    now(),
+                );
             }
         }
         cache.lock().unwrap_or_else(|p| p.into_inner()).prune(now());

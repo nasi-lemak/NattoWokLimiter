@@ -725,10 +725,17 @@ impl RuleSet {
     /// (both conditions hold, like every other pair of conditions). A
     /// domain rule with no such address yet is disabled, since an empty
     /// `remote` would cover every address.
-    pub fn resolve_domains(&mut self, mut resolve: impl FnMut(&[crate::dns::DomainPattern]) -> Vec<IpAddr>) {
+    ///
+    /// The second argument of `resolve` asks for confirmed addresses only:
+    /// an allow rule makes an exception to blocks, which a program must not
+    /// be able to widen by claiming a name.
+    pub fn resolve_domains(
+        &mut self,
+        mut resolve: impl FnMut(&[crate::dns::DomainPattern], bool) -> Vec<IpAddr>,
+    ) {
         for rule in self.rules.iter_mut().filter(|r| !r.matcher.domains.is_empty()) {
             let networks = std::mem::take(&mut rule.matcher.remote);
-            for ip in resolve(&rule.matcher.domains) {
+            for ip in resolve(&rule.matcher.domains, matches!(rule.action, Action::Allow)) {
                 let ip = normalize_ip(ip);
                 let inside = networks.is_empty() || networks.iter().any(|n| n.contains(&ip));
                 if inside && !rule.matcher.remote.iter().any(|n| n.contains(&ip)) {
@@ -1210,7 +1217,7 @@ mod tests {
         let unresolved = conn("192.0.2.1:443", 5000);
         let ctx = MatchCtx { conn: &unresolved, process: None };
         assert!(!set.rules[1].matcher.matches(&ctx), "an unresolved domain matches nothing");
-        set.resolve_domains(|d: &[DomainPattern]| match d[0].0.as_str() {
+        set.resolve_domains(|d: &[DomainPattern], _| match d[0].0.as_str() {
             "ads.example" => vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()],
             "cdn.example" => vec!["10.1.2.3".parse().unwrap(), "192.0.2.9".parse().unwrap()],
             _ => vec![],
@@ -1227,7 +1234,10 @@ mod tests {
             r#"{"match":{"domains":["cdn.example"],"remote":["172.16.0.0/12"]},"action":{"type":"allow"}}"#,
         )])
         .unwrap();
-        outside.resolve_domains(|_: &[DomainPattern]| vec!["10.1.2.3".parse().unwrap()]);
+        outside.resolve_domains(|_: &[DomainPattern], confirmed| {
+            assert!(confirmed, "an allow rule");
+            vec!["10.1.2.3".parse().unwrap()]
+        });
         assert!(!outside.rules[0].enabled, "no answer inside the networks: matches nothing");
         assert!(RuleSet::default()
             .add(rule(r#"{"match":{"domains":["bad domain"]},"action":{"type":"block"}}"#))

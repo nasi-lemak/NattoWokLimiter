@@ -71,7 +71,7 @@ pub fn parse(data: &[u8]) -> Option<Vec<Answer>> {
             }
         }
     }
-    Some(ips.into_iter().map(|ip| Answer { ip, names: names.clone(), ttl: TTL }).collect())
+    Some(ips.into_iter().map(|ip| Answer { ip, names: names.clone(), ttl: TTL, claimed: true }).collect())
 }
 
 #[cfg(test)]

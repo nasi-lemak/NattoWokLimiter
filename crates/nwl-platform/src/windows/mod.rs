@@ -5,10 +5,12 @@
 //!   per-connection bytes and an ETW trace of the kernel network provider for
 //!   UDP and for TCP connections EStats misses (both need Administrator, see
 //!   [`crate::udpetw`] and [`crate::tcpetw`]), `GetIfTable2` for totals.
-//! * Enforcement: Windows Filtering Platform filters ([`wfp`]) and limits by
-//!   QoS policies, see [`crate::winplan`].
+//! * Enforcement: Windows Filtering Platform filters ([`wfp`]); limits by the
+//!   packet driver if it is installed ([`divert`]), otherwise uploads by QoS
+//!   policies, see [`crate::winplan`].
 
 pub mod appinfo;
+pub mod divert;
 pub mod etw;
 pub mod netcost;
 pub mod wfp;
@@ -17,6 +19,7 @@ use crate::{tcpetw, udpetw, winplan, EnforceReport, Enforcer, Error, Monitor, Po
 use nwl_core::model::{
     AppId, ConnKey, Connection, InterfaceCounters, ProcessInfo, Protocol, Snapshot, TcpState,
 };
+use nwl_core::rules::RuleSet;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -360,9 +363,10 @@ impl Monitor for WindowsMonitor {
     fn snapshot(&mut self) -> Result<Snapshot> {
         let mut snap = Snapshot { mono_ms: self.start.elapsed().as_millis() as u64, ..Default::default() };
         let mut live = HashSet::new();
-        self.names.clear(); // pids are reused quickly on Windows
-                            // Read before the socket tables: what a connection in them moved
-                            // meanwhile is counted next time.
+        // Process ids are reused quickly on Windows.
+        self.names.clear();
+        // Read before the socket tables: what a connection in them moved
+        // meanwhile is counted next time.
         self.tcp_totals = self.trace.as_ref().map(|t| t.tcp()).unwrap_or_default();
 
         let tcp4 = query_table(|p, s| unsafe {
@@ -623,16 +627,25 @@ pub struct WindowsEnforcer {
     /// The QoS policies installed last (without their generation).
     qos: Option<String>,
     qos_backoff: Backoff,
+    /// The packet driver, if it is installed.
+    divert: Option<divert::Divert>,
+    divert_backoff: Backoff,
     /// Programs that belong to Windows, which are never asked about.
     system_programs: Vec<AppId>,
 }
 
 impl WindowsEnforcer {
     pub fn new(options: crate::EnforcerOptions) -> Result<Self> {
+        let folder = options.driver_folder.or_else(divert::Divert::folder);
+        let divert = folder.and_then(|f| {
+            divert::Divert::load(&f, options.include_loopback)
+                .inspect_err(|e| tracing::error!("downloads can't be limited: {e}"))
+                .ok()
+        });
         let options = winplan::Options {
             include_loopback: options.include_loopback,
             api_port: options.api_port,
-            packet_driver: false,
+            packet_driver: divert.is_some(),
         };
         Ok(Self {
             options,
@@ -645,6 +658,8 @@ impl WindowsEnforcer {
             checked_at: Instant::now(),
             qos: None,
             qos_backoff: Backoff::default(),
+            divert,
+            divert_backoff: Backoff::default(),
             system_programs: Vec::new(),
         })
     }
@@ -689,6 +704,31 @@ impl WindowsEnforcer {
             return Err(e);
         }
         Ok((true, tampered))
+    }
+
+    /// Limits by the packet driver. Without it, or while it fails, uploads
+    /// are limited by QoS policies and downloads aren't (the plan says so).
+    fn update_divert(&mut self, rules: &RuleSet, report: &mut EnforceReport) {
+        let Some(divert) = &mut self.divert else { return };
+        if self.divert_backoff.waiting().is_none() {
+            match divert.set_limits(rules) {
+                Ok(changed) => {
+                    report.changed |= changed;
+                    self.divert_backoff = Backoff::default();
+                }
+                Err(e) => {
+                    tracing::error!("the packet driver failed: {e}");
+                    self.divert_backoff.failed(&e);
+                }
+            }
+        }
+        let failed = self.divert_backoff.waiting();
+        self.options.packet_driver = failed.is_none();
+        if let Some(e) = failed {
+            report.warnings.push(format!(
+                "downloads aren't limited: the packet driver failed ({e}); trying again shortly"
+            ));
+        }
     }
 
     /// QoS policies, installed by PowerShell. A failure is reported for the
@@ -766,7 +806,11 @@ impl Enforcer for WindowsEnforcer {
     }
 
     fn name(&self) -> &'static str {
-        "windows (Windows Filtering Platform + QoS policies)"
+        if self.options.packet_driver {
+            "windows (Windows Filtering Platform + packet driver)"
+        } else {
+            "windows (Windows Filtering Platform + QoS policies)"
+        }
     }
 
     fn apply(&mut self, policy: &Policy<'_>) -> Result<EnforceReport> {
@@ -779,6 +823,8 @@ impl Enforcer for WindowsEnforcer {
         self.known_apps
             .extend(policy.snapshot.processes.values().filter(|p| p.exe.is_some()).map(|p| p.app_id()));
         self.known_apps.extend(policy.known_apps.iter().cloned());
+        let mut report = EnforceReport::default();
+        self.update_divert(policy.rules, &mut report);
         let mut plan = winplan::plan(policy.rules, policy.exhausted_quotas, &self.known_apps, &self.options);
         if let Some(mut hold) = policy.hold.clone() {
             if !hold.system_too {
@@ -787,14 +833,9 @@ impl Enforcer for WindowsEnforcer {
             // Only what the engine knows: programs seen here may be waiting.
             winplan::add_hold(&mut plan, &hold, policy.known_apps, &self.options);
         }
-        let mut report = EnforceReport {
-            gaps: plan
-                .gaps
-                .iter()
-                .map(|g| crate::RuleGap { rule: g.rule, reason: g.reason.clone() })
-                .collect(),
-            ..Default::default()
-        };
+        report
+            .gaps
+            .extend(plan.gaps.iter().map(|g| crate::RuleGap { rule: g.rule, reason: g.reason.clone() }));
         if let Some(e) = self.filters_backoff.waiting() {
             return Err(Error::Other(format!(
                 "the last {} attempt(s) to update the filters failed ({e}); the previous rules stay in force, \
@@ -805,7 +846,7 @@ impl Enforcer for WindowsEnforcer {
         match self.update_filters(&plan) {
             Ok((changed, tampered)) => {
                 self.filters_backoff = Backoff::default();
-                report.changed = changed;
+                report.changed |= changed;
                 if tampered {
                     report.warnings.push(
                         "another program had removed filters of this one; they have been put back".into(),
@@ -833,6 +874,9 @@ impl Enforcer for WindowsEnforcer {
         self.rules = None;
         self.hold.clear();
         self.qos = None;
+        if let Some(divert) = &mut self.divert {
+            divert.set_limits(&RuleSet::default())?;
+        }
         let mut wfp = match self.wfp.take() {
             Some(w) => w,
             None => wfp::Wfp::open()?,

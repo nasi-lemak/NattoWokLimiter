@@ -8,7 +8,8 @@
 //! and its subdomains currently resolve to.
 //!
 //! Encrypted DNS (DNS over HTTPS or TLS, used by some browsers) can't be
-//! seen; addresses only learned that way stay unnamed.
+//! seen; addresses only learned that way are named by the site a program asks
+//! for when it connects ([`crate::tls`]), if at all.
 //!
 //! An answer is believed only if it matches a query this machine sent
 //! ([`QueryTracker`]): same server, client port, transaction id and
@@ -123,12 +124,25 @@ pub struct Answer {
     /// (CNAMEs) on the way.
     pub names: Vec<String>,
     pub ttl: u32,
+    /// Said by a program on this computer (in a TLS handshake, or as its own
+    /// lookup), not by a name server. Good enough to show and to block by,
+    /// but it can be made up, so it never makes an exception to a block.
+    pub claimed: bool,
+}
+
+/// One name of an address.
+#[derive(Debug)]
+struct Name {
+    name: String,
+    expires: i64,
+    /// Until when a name server's answer says so (0: only claimed).
+    confirmed: i64,
 }
 
 /// Names per address, expiring with their answers.
 #[derive(Debug, Default)]
 pub struct DnsCache {
-    by_ip: HashMap<IpAddr, Vec<(String, i64)>>,
+    by_ip: HashMap<IpAddr, Vec<Name>>,
     /// Changes whenever an address gains or loses a name, so callers can
     /// keep what they derived from the cache until it does.
     generation: u64,
@@ -143,23 +157,41 @@ impl DnsCache {
                 return;
             }
         }
+        // A program can claim any number of names: they never crowd out what
+        // name servers said, which domain rules rely on.
+        if answer.claimed && self.by_ip.len() >= MAX_ENTRIES / 2 && !self.by_ip.contains_key(&answer.ip) {
+            return;
+        }
         let expires = now + answer.ttl.clamp(MIN_TTL, MAX_TTL) as i64;
+        let confirmed = if answer.claimed { 0 } else { expires };
         let names = self.by_ip.entry(answer.ip).or_default();
         for name in &answer.names {
             let name = name.trim_end_matches('.').to_ascii_lowercase();
-            match names.iter_mut().find(|(n, _)| *n == name) {
-                Some(entry) => entry.1 = entry.1.max(expires),
+            match names.iter_mut().find(|n| n.name == name) {
+                Some(known) => {
+                    // Newly confirmed: it now counts for allow rules too.
+                    if confirmed > 0 && known.confirmed <= now {
+                        self.generation += 1;
+                    }
+                    known.expires = known.expires.max(expires);
+                    known.confirmed = known.confirmed.max(confirmed);
+                }
                 None => {
-                    self.generation += 1;
                     if names.len() >= MAX_NAMES_PER_IP {
-                        // Make room by dropping the name that expires first.
-                        names.retain(|(_, e)| *e > now);
+                        // Make room by dropping the name that expires first,
+                        // claimed ones before confirmed ones.
+                        names.retain(|n| n.expires > now);
                         if names.len() >= MAX_NAMES_PER_IP {
-                            let first = (0..names.len()).min_by_key(|&i| names[i].1).unwrap_or(0);
+                            let order = |i: &usize| (names[*i].confirmed > now, names[*i].expires);
+                            let first = (0..names.len()).min_by_key(order).unwrap_or(0);
+                            if answer.claimed && names[first].confirmed > now {
+                                continue;
+                            }
                             names.remove(first);
                         }
                     }
-                    names.push((name, expires));
+                    self.generation += 1;
+                    names.push(Name { name, expires, confirmed });
                 }
             }
         }
@@ -170,8 +202,12 @@ impl DnsCache {
         let mut changed = false;
         self.by_ip.retain(|_, names| {
             let before = names.len();
-            names.retain(|(_, expires)| *expires > now);
+            names.retain(|n| n.expires > now);
             changed |= names.len() != before;
+            for n in names.iter_mut().filter(|n| n.confirmed != 0 && n.confirmed <= now) {
+                n.confirmed = 0;
+                changed = true;
+            }
             !names.is_empty()
         });
         if changed {
@@ -189,18 +225,19 @@ impl DnsCache {
     pub fn names(&self, ip: IpAddr, now: i64) -> Vec<&str> {
         self.by_ip
             .get(&normalize(ip))
-            .map(|v| v.iter().filter(|(_, e)| *e > now).map(|(n, _)| n.as_str()).collect())
+            .map(|v| v.iter().filter(|n| n.expires > now).map(|n| n.name.as_str()).collect())
             .unwrap_or_default()
     }
 
     /// Addresses currently known for names matching any of the patterns.
-    pub fn addresses(&self, patterns: &[DomainPattern], now: i64) -> Vec<IpAddr> {
-        let mut out: Vec<IpAddr> = self
-            .by_ip
-            .iter()
-            .filter(|(_, names)| names.iter().any(|(n, e)| *e > now && patterns.iter().any(|p| p.matches(n))))
-            .map(|(ip, _)| *ip)
-            .collect();
+    /// `confirmed`: only those a name server gave (see [`Answer::claimed`]).
+    pub fn addresses(&self, patterns: &[DomainPattern], now: i64, confirmed: bool) -> Vec<IpAddr> {
+        let counts = |n: &Name| {
+            now < if confirmed { n.confirmed } else { n.expires }
+                && patterns.iter().any(|p| p.matches(&n.name))
+        };
+        let mut out: Vec<IpAddr> =
+            self.by_ip.iter().filter(|(_, names)| names.iter().any(counts)).map(|(ip, _)| *ip).collect();
         out.sort();
         out
     }
@@ -329,7 +366,7 @@ pub fn parse_response(msg: &[u8]) -> Option<Vec<Answer>> {
         records
             .into_iter()
             .filter(|(name, _, _)| chain.iter().any(|n| n.eq_ignore_ascii_case(name)))
-            .map(|(_, ip, ttl)| Answer { ip, names: chain.clone(), ttl })
+            .map(|(_, ip, ttl)| Answer { ip, names: chain.clone(), ttl, claimed: false })
             .collect(),
     )
 }
@@ -445,11 +482,62 @@ mod tests {
     }
 
     #[test]
+    fn what_a_program_claims_never_confirms() {
+        let mut c = DnsCache::default();
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let site = [DomainPattern("example.com".into())];
+        let says = |claimed| Answer { ip, names: vec!["www.example.com".into()], ttl: 600, claimed };
+        c.insert(&says(true), 0);
+        assert_eq!(c.names(ip, 1), ["www.example.com"], "shown");
+        assert_eq!(c.addresses(&site, 1, false), [ip], "and blocked by");
+        assert!(c.addresses(&site, 1, true).is_empty(), "but no exception");
+        let before = c.generation();
+        c.insert(&says(false), 100);
+        assert_ne!(c.generation(), before, "rules are worked out again");
+        assert_eq!(c.addresses(&site, 101, true), [ip]);
+        // The claim is renewed, the answer isn't.
+        c.insert(&says(true), 600);
+        let before = c.generation();
+        c.prune(800);
+        assert_ne!(c.generation(), before);
+        assert_eq!(c.addresses(&site, 800, false), [ip]);
+        assert!(c.addresses(&site, 800, true).is_empty());
+    }
+
+    #[test]
+    fn claims_never_push_out_what_name_servers_said() {
+        let mut c = DnsCache::default();
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let says = |ip, name: String, claimed| Answer { ip, names: vec![name], ttl: 600, claimed };
+        c.insert(&says(ip, "ads.example".into(), false), 0);
+        for i in 0..100 {
+            c.insert(&says(ip, format!("made{i}.example"), true), 10);
+        }
+        assert!(c.names(ip, 11).contains(&"ads.example"));
+        assert_eq!(c.names(ip, 11).len(), MAX_NAMES_PER_IP);
+        for i in 0..100 {
+            c.insert(&says(ip, format!("real{i}.example"), false), 20);
+        }
+        let before = c.generation();
+        c.insert(&says(ip, "late.example".into(), true), 21);
+        assert!(!c.names(ip, 22).contains(&"late.example"), "no room for a claim");
+        assert_eq!(c.generation(), before);
+        for i in 0..MAX_ENTRIES as u32 {
+            c.insert(&says(Ipv4Addr::from(0x0a00_0000 + i).into(), "flood.example".into(), true), 30);
+        }
+        c.insert(&says("198.51.100.1".parse().unwrap(), "new.example".into(), false), 31);
+        assert_eq!(c.names("198.51.100.1".parse().unwrap(), 32), ["new.example"]);
+    }
+
+    #[test]
     fn names_per_address_are_capped() {
         let mut c = DnsCache::default();
         let ip: IpAddr = "192.0.2.1".parse().unwrap();
         for i in 0..100 {
-            c.insert(&Answer { ip, names: vec![format!("site{i}.example")], ttl: 600 + i }, 0);
+            c.insert(
+                &Answer { ip, names: vec![format!("site{i}.example")], ttl: 600 + i, claimed: false },
+                0,
+            );
         }
         let names = c.names(ip, 1);
         assert_eq!(names.len(), MAX_NAMES_PER_IP);
@@ -485,9 +573,9 @@ mod tests {
         let mapped: IpAddr = "::ffff:93.184.216.34".parse().unwrap();
         assert_eq!(cache.names(mapped, 1000).len(), 2, "IPv4-mapped addresses");
         let p = |s: &str| DomainPattern(s.into());
-        assert_eq!(cache.addresses(&[p("example.com")], 1000).len(), 2, "subdomains match");
-        assert_eq!(cache.addresses(&[p("*.example.net")], 1000).len(), 2);
-        assert!(cache.addresses(&[p("ample.com")], 1000).is_empty(), "whole labels only");
+        assert_eq!(cache.addresses(&[p("example.com")], 1000, false).len(), 2, "subdomains match");
+        assert_eq!(cache.addresses(&[p("*.example.net")], 1000, false).len(), 2);
+        assert!(cache.addresses(&[p("ample.com")], 1000, false).is_empty(), "whole labels only");
         assert!(cache.names(ip, 1000 + 301).is_empty(), "expires (minimum 5 minutes)");
         // The generation moves when names come or go, not when an answer
         // is only seen again.

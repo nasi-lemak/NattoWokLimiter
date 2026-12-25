@@ -280,7 +280,7 @@ pub fn plan(rules: &RuleSet, exhausted: &[RuleId], known_apps: &BTreeSet<AppId>,
                     plan.gap(rule.id, "local ports are ignored for limits without the packet driver");
                 }
                 if download.is_some() {
-                    plan.gap(rule.id, "download limits need the packet driver, which isn't installed");
+                    plan.gap(rule.id, "download limits need the packet driver, which isn't running");
                 }
                 let Some(rate) = upload else { continue };
                 if programs.len() > 1 {
@@ -433,7 +433,7 @@ fn proto(p: Protocol) -> &'static str {
 fn qos(plan: &mut Plan, rule: &Rule, bits_per_sec: u64, program: Option<&str>, n: usize) {
     let m: &Matcher = &rule.matcher;
     if program.is_none() && m.remote.is_empty() && m.remote_ports.is_empty() {
-        plan.gap(rule.id, "a global upload limit needs the packet driver, which isn't installed; scope it to an app or network");
+        plan.gap(rule.id, "a global upload limit needs the packet driver, which isn't running; scope it to an app or network");
         return;
     }
     if m.remote.len() > 1 || m.remote_ports.len() > 1 {
@@ -583,7 +583,7 @@ pub fn monitor_capabilities(udp_trace: bool) -> Vec<crate::Capability> {
 /// there for limits.
 pub fn enforcer_capabilities(packet_driver: bool) -> Vec<crate::Capability> {
     use crate::{Capability as C, Support::*};
-    const DRIVER: &str = "needs the packet driver (WinDivert), which isn't installed";
+    const DRIVER: &str = "needs the packet driver (WinDivert), which isn't running";
     vec![
         C::new(
             "block_app",
@@ -615,7 +615,7 @@ pub fn enforcer_capabilities(packet_driver: bool) -> Vec<crate::Capability> {
             )
         },
         if packet_driver {
-            C::new("limit_global", Yes, "queued by the packet driver (WinDivert)", "")
+            C::new("limit_global", Yes, "queued by the packet driver (WinDivert)", "Windows CI test")
         } else {
             C::new("limit_global", No, DRIVER, "")
         },

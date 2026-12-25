@@ -29,6 +29,7 @@ pub mod rate;
 pub mod remotes;
 pub mod rules;
 pub mod spikes;
+pub mod tls;
 
 macro_rules! notice {
     () => {

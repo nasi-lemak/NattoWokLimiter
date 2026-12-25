@@ -91,6 +91,7 @@ pub struct DnsAnswer {
     pub ip: IpAddr,
     pub names: Vec<String>,
     pub ttl: u32,
+    pub claimed: bool,
 }
 
 /// What the helper tells the worker first.
@@ -358,7 +359,7 @@ impl Helper {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .drain(..)
-                        .map(|a| DnsAnswer { ip: a.ip, names: a.names, ttl: a.ttl })
+                        .map(|a| DnsAnswer { ip: a.ip, names: a.names, ttl: a.ttl, claimed: a.claimed })
                         .collect(),
                     None => Vec::new(),
                 }),
@@ -550,9 +551,10 @@ impl Enforcer for RemoteEnforcer {
 /// DNS answers the helper saw since the last call.
 pub fn dns_answers(channel: &Channel) -> nwl_platform::Result<Vec<Answer>> {
     match channel.call(&Request::Dns)? {
-        Reply::Dns(answers) => {
-            Ok(answers.into_iter().map(|a| Answer { ip: a.ip, names: a.names, ttl: a.ttl }).collect())
-        }
+        Reply::Dns(answers) => Ok(answers
+            .into_iter()
+            .map(|a| Answer { ip: a.ip, names: a.names, ttl: a.ttl, claimed: a.claimed })
+            .collect()),
         _ => Err(unexpected()),
     }
 }
@@ -645,6 +647,7 @@ mod tests {
             ip: "1.2.3.4".parse().unwrap(),
             names: vec!["a.example".into()],
             ttl: 60,
+            claimed: false,
         });
         let helper =
             Helper { monitor: Box::new(monitor), enforcer: Box::new(enforcer), hello, dns: Some(dns) };

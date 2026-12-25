@@ -50,10 +50,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p nwl-platform --no-run
-      - name: What the DNS client can log (temporary)
+      # The packet driver isn't part of this repository: WinDivert 2.2.2 as its
+      # author signed it, taken from a Python package that carries it.
+      - name: Packet driver
         run: |
-          [xml]$x = wevtutil gp Microsoft-Windows-DNS-Client /ge:true /gm:true /f:xml
-          $x.provider.events.event | Where-Object { [int]$_.value -ge 3000 } | ForEach-Object { "$($_.value) v$($_.version) l$($_.level) k$($_.keywords) :: $($_.message) :: $($_.template.InnerXml)" } | Select-Object -First 60
+          Set-Content driver.txt 'pydivert==4.0.1 --hash=sha256:848e8da98a39b4da056758f51b53af33cdf027d8c55eff19d910922b61347db1'
+          pip download --no-deps --require-hashes -r driver.txt -d driver-wheel
+          if ($LASTEXITCODE -ne 0) { throw "pip failed" }
+          Copy-Item driver-wheel\*.whl driver.zip
+          Expand-Archive driver.zip driver-files
+          New-Item -ItemType Directory driver | Out-Null
+          Copy-Item driver-files\pydivert\windivert_dll\WinDivert64.dll driver\WinDivert.dll
+          Copy-Item driver-files\pydivert\windivert_dll\WinDivert64.sys driver\
+          Get-AuthenticodeSignature driver\WinDivert64.sys | Format-List Status, SignerCertificate
+          "NWL_DRIVER_FOLDER=$PWD\driver" >> $env:GITHUB_ENV
       - name: Enforcement
         run: cargo test -p nwl-platform --test windows_enforce
         env:

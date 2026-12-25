@@ -6,7 +6,10 @@
 //! The test binary copies itself to other names and runs those as clients,
 //! so rules can target them without matching the test itself, which runs
 //! the servers. Traffic stays on loopback, except for one connection to the
-//! internet.
+//! internet and a download.
+//!
+//! With `NWL_DRIVER_FOLDER` set to a folder with WinDivert 2.2 (`WinDivert.dll`
+//! and `WinDivert64.sys`), limits by the packet driver are tested too.
 
 fn main() {
     if let Ok(args) = std::env::var("NWL_E2E_CLIENT") {
@@ -30,6 +33,7 @@ mod client {
     use std::time::{Duration, Instant};
 
     const WAIT: Duration = Duration::from_secs(2);
+    pub const MEASURE: Duration = Duration::from_secs(4);
 
     /// Opens a connection that echoes; returns a function that sends one
     /// message and waits for it to come back.
@@ -57,6 +61,46 @@ mod client {
         let (mode, to) = args.split_once(',').expect("mode,address");
         let to: SocketAddr = to.parse().expect("an address");
         let udp = mode.starts_with("udp");
+        let speed = |bytes: usize, start: Instant| {
+            println!("{}", (bytes as f64 / start.elapsed().as_secs_f64()) as u64)
+        };
+        match mode {
+            // Downloads for four seconds; says how fast.
+            "download" => {
+                let (mut s, mut buf) = (TcpStream::connect(to).unwrap(), vec![0u8; 64 * 1024]);
+                s.write_all(b"d").unwrap();
+                let (start, mut bytes) = (Instant::now(), 0);
+                while start.elapsed() < MEASURE {
+                    bytes += s.read(&mut buf).unwrap();
+                }
+                return speed(bytes, start);
+            }
+            // Uploads for four seconds; the server says how much arrived.
+            "upload" => {
+                let mut s = TcpStream::connect(to).unwrap();
+                s.write_all(b"u").unwrap();
+                s.set_write_timeout(Some(Duration::from_millis(200))).unwrap();
+                let (start, buf) = (Instant::now(), [0u8; 8 * 1024]);
+                while start.elapsed() < MEASURE {
+                    let _ = s.write(&buf);
+                }
+                return;
+            }
+            // Sends 10 MB/s in datagrams for four seconds.
+            "udp-flood" => {
+                let any = if to.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+                let (s, start) = (UdpSocket::bind(any).unwrap(), Instant::now());
+                let mut sent = 0;
+                while start.elapsed() < MEASURE {
+                    while (sent as f64) < start.elapsed().as_secs_f64() * 10e6 {
+                        sent += s.send_to(&[0; 1200], to).unwrap_or(1200);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return;
+            }
+            _ => {}
+        }
         if mode == "connect" {
             // Only connects (to a server that doesn't echo).
             match TcpStream::connect_timeout(&to, Duration::from_secs(5)) {
@@ -97,6 +141,7 @@ mod e2e {
     use std::net::{SocketAddr, TcpListener, UdpSocket};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     const TCP4: &str = "127.0.0.1:0";
@@ -133,6 +178,37 @@ mod e2e {
             }
         });
         addr
+    }
+
+    /// Sends or receives as fast as it can, as the client's first byte
+    /// asks; reports how much each upload brought in four seconds.
+    fn bulk_server(at: &str) -> (SocketAddr, mpsc::Receiver<u64>) {
+        let listener = TcpListener::bind(at).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (Ok(mut s), tx) = (stream, tx.clone()) else { continue };
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    if s.read_exact(&mut buf[..1]).is_err() {
+                        return;
+                    }
+                    if buf[0] == b'd' {
+                        while s.write_all(&buf).is_ok() {}
+                        return;
+                    }
+                    let (start, mut bytes) = (Instant::now(), 0);
+                    while let Ok(n @ 1..) = s.read(&mut buf) {
+                        if start.elapsed() < super::client::MEASURE {
+                            bytes += n as u64;
+                        }
+                    }
+                    let _ = tx.send(bytes / super::client::MEASURE.as_secs());
+                });
+            }
+        });
+        (addr, rx)
     }
 
     struct Bench {
@@ -195,7 +271,7 @@ mod e2e {
         // As the monitor sees programs: links and short names resolved.
         let dir = std::fs::canonicalize(&dir).unwrap();
         let dir = PathBuf::from(dir.to_str().unwrap().trim_start_matches(r"\\?\"));
-        let options = EnforcerOptions { include_loopback: true, api_port: None };
+        let options = EnforcerOptions { include_loopback: true, ..Default::default() };
         let mut b = Bench {
             enforcer: WindowsEnforcer::new(options).unwrap(),
             snapshot: Snapshot::default(),
@@ -306,9 +382,8 @@ mod e2e {
         hold(b, tcp);
 
         step("a real connection to the internet is blocked too");
-        let real = EnforcerOptions { include_loopback: false, api_port: None };
         b.enforcer.clear().unwrap();
-        b.enforcer = WindowsEnforcer::new(real).unwrap();
+        b.enforcer = WindowsEnforcer::new(EnforcerOptions::default()).unwrap();
         use std::net::ToSocketAddrs;
         let github = "github.com:443".to_socket_addrs().unwrap().find(|a| a.is_ipv4()).unwrap();
         assert_eq!(ask(&client, "connect", github), "ok");
@@ -316,6 +391,87 @@ mod e2e {
         assert!(ask(&client, "connect", github).starts_with("error"));
         assert_eq!(ask(&other, "connect", github), "ok");
         assert_eq!(ask(&client, "tcp", tcp), "ok", "loopback is left alone by default");
+
+        match std::env::var_os("NWL_DRIVER_FOLDER") {
+            Some(folder) => limits(b, &client, &other, folder.into()),
+            None => step("no packet driver: limits are not tested"),
+        }
+    }
+
+    fn near(what: &str, got: u64, want: u64) {
+        println!("windows_enforce:   {what}: {} KB/s", got / 1000);
+        assert!((want * 8 / 10..=want * 115 / 100).contains(&got), "{what}: {got} B/s instead of {want}");
+    }
+
+    fn limits(b: &mut Bench, client: &Path, other: &Path, folder: PathBuf) {
+        let app = json(client);
+        let options = |include_loopback| EnforcerOptions {
+            include_loopback,
+            driver_folder: Some(folder.clone()),
+            ..Default::default()
+        };
+        b.enforcer.clear().unwrap();
+        b.enforcer = WindowsEnforcer::new(options(true)).unwrap();
+        assert!(b.enforcer.name().contains("packet driver"), "{}", b.enforcer.name());
+        let speed = |exe: &Path, to| ask(exe, "download", to).parse::<u64>().unwrap();
+        for at in [TCP4, TCP6] {
+            step(&format!("limits at {at}"));
+            let (bulk, uploads) = bulk_server(at);
+            let limit = |rates: &str, app: &str| {
+                format!(r#"[{{"id":1,"match":{{{app}}},"action":{{"type":"limit",{rates}}}}}]"#)
+            };
+            let one = format!(r#""app":{app}"#);
+            b.apply(&limit(r#""download":"500KB/s""#, &one));
+            let twin = start(client, "download", bulk);
+            let got = speed(client, bulk);
+            let twin = String::from_utf8(twin.wait_with_output().unwrap().stdout).unwrap();
+            near("two downloads of one app together", got + twin.trim().parse::<u64>().unwrap(), 500_000);
+            let free = speed(other, bulk);
+            println!("windows_enforce:   another app: {} MB/s", free / 1_000_000);
+            assert!(free > 20_000_000, "another app isn't slowed: {free}");
+
+            b.apply(&limit(r#""upload":"300KB/s","download":"1MB/s""#, &one));
+            ask(client, "upload", bulk);
+            near("upload", uploads.recv_timeout(Duration::from_secs(20)).unwrap(), 300_000);
+            near("download beside it", speed(client, bulk), 1_000_000);
+
+            let sink = UdpSocket::bind(at).unwrap();
+            sink.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            let mut flood = start(client, "udp-flood", sink.local_addr().unwrap());
+            let (mut buf, mut bytes) = ([0u8; 2048], 0);
+            let started = Instant::now();
+            while started.elapsed() < super::client::MEASURE {
+                bytes += sink.recv(&mut buf).unwrap_or(0) as u64;
+            }
+            flood.wait().unwrap();
+            near("datagrams", bytes / super::client::MEASURE.as_secs(), 300_000);
+
+            b.apply(&limit(r#""download":"2MB/s""#, ""));
+            near("everything together", speed(other, bulk), 2_000_000);
+            b.apply("[]");
+            assert!(speed(client, bulk) > 20_000_000, "limits gone");
+        }
+
+        step("a real download is limited");
+        b.enforcer.clear().unwrap();
+        b.enforcer = WindowsEnforcer::new(options(false)).unwrap();
+        let curl = PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\curl.exe");
+        let fetch = || {
+            let url = "https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe";
+            let args = ["-s", "-o", "NUL", "--max-time", "8", "-w", "%{speed_download}", url];
+            let out = Command::new(&curl).args(args).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().unwrap() as u64
+        };
+        let free = fetch();
+        println!("windows_enforce:   without a limit: {} KB/s", free / 1000);
+        assert!(free > 2_000_000, "the connection is fast enough to tell: {free}");
+        let curl = json(&curl);
+        b.apply(&format!(
+            r#"[{{"id":1,"match":{{"app":{curl}}},"action":{{"type":"limit","download":"500KB/s"}}}}]"#
+        ));
+        near("with a limit of 500 KB/s", fetch(), 500_000);
+        b.apply("[]");
+        assert!(fetch() > 2_000_000, "the limit is gone");
     }
 
     fn hold(b: &mut Bench, tcp: SocketAddr) {

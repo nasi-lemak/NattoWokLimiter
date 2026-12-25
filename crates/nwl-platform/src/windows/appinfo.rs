@@ -60,7 +60,7 @@ fn protected_folders() -> Vec<String> {
 
 /// Whether the service may parse this program file: it is inside a folder
 /// only administrators can write to, after resolving links.
-fn may_read(exe: &Path) -> bool {
+pub(super) fn may_read(exe: &Path) -> bool {
     let Ok(real) = std::fs::canonicalize(exe) else { return false };
     crate::appinfo::windows_path_under(&real.to_string_lossy(), &protected_folders())
 }

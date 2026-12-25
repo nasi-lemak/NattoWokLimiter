@@ -25,6 +25,7 @@ pub mod dnsetw;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod network;
+pub mod shaper;
 pub mod sim;
 pub mod tcpetw;
 pub mod udpetw;
@@ -161,6 +162,9 @@ pub struct EnforcerOptions {
     /// The daemon's own TCP port, always reachable over loopback so rules
     /// can't lock the user out of the dashboard.
     pub api_port: Option<u16>,
+    /// Windows: the folder to load the packet driver from. By default this
+    /// program's own, if only administrators can write to it.
+    pub driver_folder: Option<std::path::PathBuf>,
 }
 
 /// Runs a helper (`nft`, `powershell.exe`) with `input` on stdin, killing it

@@ -65,6 +65,9 @@ const MAX_WAITING: usize = 500;
 /// longer exist.
 const PRUNE_SECS: i64 = 3600;
 
+/// Addresses of the domains in rules, and whether only confirmed ones count.
+type Resolved = HashMap<(Vec<nwl_core::dns::DomainPattern>, bool), Vec<std::net::IpAddr>>;
+
 pub struct Engine {
     /// Count localhost traffic in app statistics, usage and quotas.
     count_loopback: bool,
@@ -121,7 +124,7 @@ pub struct Engine {
     /// Addresses per list of domains, for the DNS cache generation they
     /// were found in.
     #[allow(clippy::type_complexity)]
-    resolved: (Option<u64>, HashMap<Vec<nwl_core::dns::DomainPattern>, Vec<std::net::IpAddr>>),
+    resolved: (Option<u64>, Resolved),
     /// Shared with [`PolicySnapshot`] so copying the policy stays cheap.
     known_apps: Arc<KnownApps>,
     snapshot: Snapshot,
@@ -518,8 +521,9 @@ impl Engine {
         }
         let mut resolved = std::mem::take(&mut self.resolved.1);
         let now = chrono::Utc::now().timestamp();
-        self.effective = self.effective_with(&self.rules, |patterns| {
-            resolved.entry(patterns.to_vec()).or_insert_with(|| dns.addresses(patterns, now)).clone()
+        self.effective = self.effective_with(&self.rules, |patterns, confirmed| {
+            let key = (patterns.to_vec(), confirmed);
+            resolved.entry(key).or_insert_with(|| dns.addresses(patterns, now, confirmed)).clone()
         });
         self.resolved.1 = resolved;
     }
@@ -530,7 +534,7 @@ impl Engine {
     fn effective_with(
         &self,
         rules: &RuleSet,
-        resolve: impl FnMut(&[nwl_core::dns::DomainPattern]) -> Vec<std::net::IpAddr>,
+        resolve: impl FnMut(&[nwl_core::dns::DomainPattern], bool) -> Vec<std::net::IpAddr>,
     ) -> RuleSet {
         let mut effective = match self.clock {
             Some((day, minute)) => rules.effective_at(day, minute, &self.network),
@@ -615,7 +619,7 @@ impl Engine {
         let now = chrono::Utc::now().timestamp();
         let after = {
             let dns = self.dns.lock().unwrap_or_else(|p| p.into_inner());
-            self.effective_with(&candidate, |patterns| dns.addresses(patterns, now))
+            self.effective_with(&candidate, |patterns, confirmed| dns.addresses(patterns, now, confirmed))
         };
         let after_blocking = self.blocking_quotas(&candidate);
         let describe = |rules: &RuleSet, d: &nwl_core::rules::Decision| {
@@ -746,9 +750,9 @@ impl Engine {
     fn rules_for_host(&self, host: &str) -> (Option<std::net::IpAddr>, RuleSet) {
         let now = chrono::Utc::now().timestamp();
         let dns = self.dns.lock().unwrap_or_else(|p| p.into_inner());
-        let ip = dns.addresses(&[nwl_core::dns::DomainPattern(host.into())], now).into_iter().next();
-        let rules = self.effective_with(&self.rules, |patterns| {
-            let mut all = dns.addresses(patterns, now);
+        let ip = dns.addresses(&[nwl_core::dns::DomainPattern(host.into())], now, false).into_iter().next();
+        let rules = self.effective_with(&self.rules, |patterns, confirmed| {
+            let mut all = dns.addresses(patterns, now, confirmed);
             if patterns.iter().any(|p| p.matches(host)) {
                 all.push(ip.unwrap_or(UNKNOWN_ADDRESS));
             }
@@ -3188,6 +3192,7 @@ mod tests {
             ip: "1.2.3.4".parse().unwrap(),
             names: vec!["cdn.example.com".into()],
             ttl: 300,
+            claimed: false,
         };
         e.dns_cache().lock().unwrap().insert(&answer, chrono::Utc::now().timestamp());
         e.ingest(snap(1000, 0, 0), at(12));
