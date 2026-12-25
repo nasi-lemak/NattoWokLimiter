@@ -14,6 +14,7 @@ mod autostart;
 mod client;
 mod data;
 mod notify;
+mod prefs;
 mod theme;
 mod tray;
 

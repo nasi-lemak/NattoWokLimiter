@@ -37,6 +37,10 @@ ksni = { version = "0.3", default-features = false, features = ["blocking", "asy
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = "0.26"
 
+# Drives the real UI in tests: clicks, keys, and what a screen reader sees.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+egui_kittest = { version = "0.36", default-features = false }
+
 # The web dashboard: the same app compiled to WebAssembly, served by nwld.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 chrono = { workspace = true, features = ["wasmbind"] }

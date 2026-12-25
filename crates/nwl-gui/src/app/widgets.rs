@@ -1,5 +1,6 @@
-//! Small shared pieces: theme colors, app cells, quota bars, sparklines,
-//! the header's network and theme menus, number and time formatting.
+//! Small shared pieces: theme colors, dialogs, buttons, sortable headers, app
+//! cells, quota bars, sparklines, the header's network and theme menus,
+//! number and time formatting.
 
 use super::*;
 
@@ -26,6 +27,334 @@ pub(super) fn col_ok() -> Color32 {
 
 pub(super) fn col_on_accent() -> Color32 {
     crate::theme::current().on_accent
+}
+
+/// `color` as text on cards (readable in every theme).
+pub(super) fn ink(color: Color32) -> Color32 {
+    crate::theme::ink(color, crate::theme::current().panel)
+}
+
+/// The filled button for the main action of a view.
+pub(super) fn primary(label: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(label).color(col_on_accent()).strong()).fill(col_accent())
+}
+
+/// A filled red button: blocking, or showing that something is blocked.
+pub(super) fn danger(label: &str) -> egui::Button<'static> {
+    let p = crate::theme::current();
+    let text = if p.dark { p.bg } else { Color32::WHITE };
+    egui::Button::new(RichText::new(label).color(text).strong()).fill(p.bad)
+}
+
+/// A button showing only a symbol; `name` is its tooltip and what screen
+/// readers say.
+pub(super) fn icon_button(ui: &mut Ui, symbol: &str, name: &str) -> egui::Response {
+    named(ui.add(egui::Button::new(symbol).min_size(egui::vec2(26.0, 0.0))), name).on_hover_text(name)
+}
+
+/// Gives a widget without words of its own a name for screen readers.
+pub(super) fn named(response: egui::Response, name: &str) -> egui::Response {
+    let enabled = response.enabled();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+    response
+}
+
+/// A dialog over the dimmed app. Returns whether it stays open: Esc and `×`
+/// close it, and so does a click outside, unless `keep` (typed input would be
+/// lost).
+pub(super) fn dialog(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    width: f32,
+    keep: bool,
+    add: impl FnOnce(&mut Ui),
+) -> bool {
+    let p = crate::theme::current();
+    let room = ctx.content_rect().size();
+    let modal = egui::Modal::new(egui::Id::new(id))
+        .backdrop_color(Color32::from_black_alpha(if p.dark { 150 } else { 90 }))
+        .frame(
+            egui::Frame::new()
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(14)
+                .inner_margin(egui::Margin::same(18))
+                .shadow(ctx.global_style().visuals.window_shadow),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(width.min(room.x - 60.0));
+            // Else it stays as tall as last frame, cutting off what was added
+            // since (a click there would count as outside).
+            ui.set_max_height(room.y - 60.0);
+            let mut close = false;
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = icon_button(ui, "×", "Close").clicked();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(title).heading()).truncate());
+                    });
+                });
+            });
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .id_salt((id, "scroll"))
+                .max_height((room.y - 130.0).max(120.0))
+                .show(ui, |ui| {
+                    // Room for focus rings and the scroll bar.
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin { left: 2, right: 8, top: 2, bottom: 2 })
+                        .show(ui, add);
+                });
+            close
+        });
+    if modal.inner {
+        return false;
+    }
+    // A click outside doesn't count when there is input to lose; Esc does.
+    if keep && modal.backdrop_response.clicked() {
+        return true;
+    }
+    !modal.should_close()
+}
+
+/// A row of choices of which one is on: an accent-colored pill marks it.
+/// Each choice is its value, label and a count (0: none shown).
+pub(super) fn segmented<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: &mut T,
+    choices: &[(T, &str, usize)],
+) -> bool {
+    let p = crate::theme::current();
+    let before = *current;
+    egui::Frame::new().fill(p.surface).corner_radius(10).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for &(value, label, count) in choices {
+                let selected = *current == value;
+                let fg = if selected { p.on_accent } else { p.text };
+                let mut job = egui::text::LayoutJob::default();
+                let format = |size: f32, color: Color32| egui::TextFormat {
+                    font_id: egui::FontId::proportional(size),
+                    color,
+                    valign: egui::Align::Center,
+                    ..Default::default()
+                };
+                job.append(label, 0.0, format(14.0, fg));
+                if count > 0 {
+                    let weak = if selected { fg } else { crate::theme::ink(p.weak, p.surface) };
+                    job.append(&count.to_string(), 7.0, format(12.0, weak));
+                }
+                let button = egui::Button::new(job)
+                    .fill(if selected { p.accent } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(8)
+                    .min_size(egui::vec2(0.0, 28.0));
+                let response = ui.add(button);
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label)
+                });
+                if response.clicked() {
+                    *current = value;
+                }
+            }
+        });
+    });
+    *current != before
+}
+
+/// How a table is sorted: a column and whether largest (or last) comes
+/// first; `None` keeps the daemon's order (busiest first).
+pub(super) type Sort<T> = Option<(T, bool)>;
+
+/// A clickable column title. Each click moves on: `first_desc` order, the
+/// other way round, then the default order again. True when it changed.
+pub(super) fn sort_header<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    title: &str,
+    key: T,
+    sort: &mut Sort<T>,
+    first_desc: bool,
+) -> bool {
+    let on = sort.filter(|(k, _)| *k == key).map(|(_, desc)| desc);
+    let text = match on {
+        Some(true) => format!("{title} ▼"),
+        Some(false) => format!("{title} ▲"),
+        None => title.to_string(),
+    };
+    let color = if on.is_some() { ui.visuals().text_color() } else { crate::theme::current().weak };
+    let button = egui::Button::new(RichText::new(text).small().strong().color(color)).frame(false);
+    let clicked = ui.add(button).on_hover_text("Sort by this column").clicked();
+    if clicked {
+        *sort = next_sort(*sort, key, first_desc);
+    }
+    clicked
+}
+
+fn next_sort<T: Copy + PartialEq>(sort: Sort<T>, key: T, first_desc: bool) -> Sort<T> {
+    match sort {
+        Some((k, desc)) if k == key && desc == first_desc => Some((key, !desc)),
+        Some((k, _)) if k == key => None,
+        _ => Some((key, first_desc)),
+    }
+}
+
+/// A table column title that doesn't sort.
+pub(super) fn column_title(ui: &mut Ui, title: &str) {
+    ui.label(RichText::new(title).small().weak());
+}
+
+/// Unticked boxes and radio buttons get an outline: without one they vanish
+/// on light cards.
+fn outlined(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    ui.scope(|ui| {
+        let p = crate::theme::current();
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.bg_fill = p.panel;
+        w.inactive.bg_stroke = Stroke::new(1.0, p.weak);
+        w.hovered.bg_stroke = Stroke::new(1.0, p.text);
+        // Square, to tell them from radio buttons.
+        for state in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.noninteractive] {
+            state.corner_radius = egui::CornerRadius::same(3);
+        }
+        add(ui)
+    })
+    .inner
+}
+
+pub(super) fn checkbox(ui: &mut Ui, on: &mut bool, text: impl Into<egui::WidgetText>) -> egui::Response {
+    outlined(ui, |ui| ui.checkbox(on, text.into()))
+}
+
+pub(super) fn radio<T: PartialEq>(
+    ui: &mut Ui,
+    current: &mut T,
+    value: T,
+    text: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    outlined(ui, |ui| ui.radio_value(current, value, text.into()))
+}
+
+/// One row laid out from its right end, for buttons there and text filling
+/// the rest. (Outside a row, such a layout would take the full height.)
+pub(super) fn end_first<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    ui.horizontal(|ui| ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add).inner)
+}
+
+/// A column of the given width inside a row (a plain `vertical` would take
+/// all that is left).
+pub(super) fn column(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    let size = egui::vec2(width, ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.set_width(width);
+        add(ui);
+    });
+}
+
+/// A search box with a button to clear it. `focus` moves the cursor in.
+pub(super) fn search(ui: &mut Ui, text: &mut String, hint: &str, width: f32, focus: &mut bool) {
+    ui.horizontal(|ui| {
+        let clear = !text.is_empty();
+        let w = (width - if clear { 34.0 } else { 0.0 }).max(80.0);
+        let edit = ui.add(
+            egui::TextEdit::singleline(text)
+                .hint_text(hint)
+                .desired_width(w)
+                .margin(egui::Margin::symmetric(8, 5)),
+        );
+        text_name(&edit, hint.trim_end_matches('…'));
+        if std::mem::take(focus) {
+            edit.request_focus();
+        }
+        if clear && icon_button(ui, "×", "Clear the filter").clicked() {
+            text.clear();
+        }
+    });
+}
+
+/// Centered text for an empty view, with what to do about it.
+pub(super) fn empty(ui: &mut Ui, title: &str, hint: &str) {
+    ui.add_space(30.0);
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new(title).size(16.0).strong());
+        if !hint.is_empty() {
+            ui.weak(hint);
+        }
+    });
+}
+
+/// A graph to read, not to drag or zoom, and so not a stop for Tab.
+pub(super) fn graph(id: &str, height: f32) -> Plot<'static> {
+    Plot::new(id)
+        .height(height)
+        .show_background(false)
+        .show_grid([false, true])
+        .sense(egui::Sense::hover())
+        .allow_drag(false)
+        .allow_zoom(false)
+        .allow_scroll(false)
+        .allow_axis_zoom_drag(false)
+        .include_y(0.0)
+}
+
+/// Lets Tab pass over what was just added if it can only be dragged (a graph's
+/// axes): there is nothing to do there with the keyboard.
+pub(super) fn skip_dragged(ctx: &egui::Context) {
+    let Some(focused) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)) else { return };
+    let tab = ctx.input(|i| i.key_pressed(egui::Key::Tab) && !i.modifiers.shift);
+    if tab && focused.sense.senses_drag() && !focused.sense.senses_click() {
+        ctx.memory_mut(|m| {
+            m.surrender_focus(focused.id);
+            m.move_focus(egui::FocusDirection::Next);
+        });
+    }
+}
+
+/// Names a text box for screen readers, for where no label stands beside it.
+pub(super) fn text_name(edit: &egui::Response, name: &str) {
+    edit.ctx.accesskit_node_builder(edit.id, |node| node.set_label(name));
+}
+
+/// About `lines` horizontal grid lines at round values, each wide enough
+/// apart to be labelled.
+pub(super) fn nice_grid(lines: f64) -> impl Fn(egui_plot::GridInput) -> Vec<egui_plot::GridMark> {
+    move |input| {
+        let (low, high) = input.bounds;
+        let step = nice_step((high - low) / lines);
+        if !step.is_finite() || step <= 0.0 {
+            return vec![];
+        }
+        let first = (low / step).ceil() as i64;
+        let last = (high / step).floor() as i64;
+        (first..=last.min(first + 50))
+            .map(|i| egui_plot::GridMark { value: i as f64 * step, step_size: step })
+            .collect()
+    }
+}
+
+/// The round step (1, 2, 2.5 or 5 times a power of ten) at or above `raw`.
+fn nice_step(raw: f64) -> f64 {
+    if raw <= 0.0 || !raw.is_finite() {
+        return 0.0;
+    }
+    let base = 10f64.powf(raw.log10().floor());
+    [1.0, 2.0, 2.5, 5.0, 10.0]
+        .into_iter()
+        .map(|m| m * base)
+        .find(|s| *s >= raw * 0.999)
+        .unwrap_or(base * 10.0)
+}
+
+/// `2 MB` rather than `2.00 MB`, for axes and buttons.
+pub(super) fn short_bytes(n: u64) -> String {
+    let text = format_bytes(n);
+    match text.split_once(' ') {
+        Some((number, unit)) if number.contains('.') => {
+            format!("{} {unit}", number.trim_end_matches('0').trim_end_matches('.'))
+        }
+        _ => text,
+    }
 }
 
 pub(super) fn rate(n: u64) -> String {
@@ -93,12 +422,13 @@ pub(super) fn local_time(unix_ms: i64) -> String {
         .unwrap_or_default()
 }
 
-/// A labelled figure in the header; laid out right to left.
-pub(super) fn total(ui: &mut Ui, label: &str, value: String, color: Color32) {
-    ui.allocate_ui_with_layout(egui::vec2(124.0, 40.0), egui::Layout::top_down(egui::Align::Max), |ui| {
+/// A labelled figure above its value.
+pub(super) fn total(ui: &mut Ui, label: &str, value: String, color: Color32, compact: bool) {
+    ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
+        ui.set_min_width(if compact { 88.0 } else { 112.0 });
         ui.label(RichText::new(label).small().color(crate::theme::current().weak).strong());
-        ui.label(RichText::new(value).size(18.0).strong().color(color));
+        ui.label(RichText::new(value).size(if compact { 15.0 } else { 18.0 }).strong().color(color));
     });
 }
 
@@ -183,16 +513,22 @@ pub(super) fn quota_forecast(q: &nwl_core::quota::QuotaStatus) -> Option<String>
     q.forecast.projected.map(|p| format!("on pace for {}", format_bytes(p)))
 }
 
-/// An app's icon, name and path; `tag` adds a colored note after the name,
-/// with a small progress bar when it has a fraction (quotas).
+/// An app's icon and name, with `below` (its path, or its speeds where there
+/// is no room for columns) under it; `tag` adds a colored note after the name,
+/// with a small progress bar when it has a fraction (quotas). With `click`
+/// the name is a link (also for the keyboard); returns whether it was used.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn app_cell(
     ui: &mut Ui,
     name: &str,
     path: &str,
+    below: &str,
     blocked: bool,
     tag: Option<(String, Color32, Option<f32>)>,
     icons: &std::collections::HashMap<AppId, String>,
-) {
+    click: bool,
+) -> bool {
+    let mut clicked = false;
     ui.horizontal(|ui| {
         // The app's own icon when the daemon has one, else a colored letter.
         match icons.get(&AppId(path.to_string())) {
@@ -220,29 +556,42 @@ pub(super) fn app_cell(
             }
         }
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.spacing_mut().interact_size.y = 18.0;
             let mut n = RichText::new(name).strong();
             if blocked {
                 n = n.strikethrough().weak();
             }
             ui.horizontal(|ui| {
                 // Not selectable, so a click on the name opens the row.
-                ui.add(egui::Label::new(n).selectable(false));
+                let label = egui::Label::new(n).selectable(false).truncate();
+                if click {
+                    let link = ui.add(label.sense(egui::Sense::click()));
+                    link.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, name));
+                    clicked = link.clicked();
+                } else {
+                    ui.add(label);
+                }
                 if let Some((text, color, frac)) = tag {
                     if let Some(frac) = frac {
                         quota_bar(ui, 40.0, frac, color);
                     }
-                    ui.label(RichText::new(text).small().color(color));
+                    ui.label(RichText::new(text).small().color(ink(color)));
                 }
             });
-            ui.add(egui::Label::new(RichText::new(path).small().weak()).selectable(false))
+            ui.add(egui::Label::new(RichText::new(below).small().weak()).selectable(false).truncate())
                 .on_hover_text(path);
         });
     });
+    clicked
 }
 
-pub(super) fn sparkline(ui: &mut Ui, history: &VecDeque<(u64, u64)>) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(100.0, 24.0), egui::Sense::hover());
+/// The last minute of an app's traffic, scaled to its own peak.
+pub(super) fn sparkline(ui: &mut Ui, history: &VecDeque<(u64, u64)>, size: egui::Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    // Shows how much time it covers while there is little history yet.
+    let base = Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+    ui.painter().hline(rect.x_range(), rect.bottom(), base);
     let max = history.iter().map(|&(u, d)| u.max(d)).max().unwrap_or(0).max(1) as f32;
     let n = history.len();
     let point = |i: usize, v: u64| {
@@ -326,7 +675,7 @@ pub(super) fn network_menu(ui: &mut Ui, net: &nwl_core::api::NetworkView) -> Opt
             for (value, text) in
                 [(None, "As detected"), (Some(true), "Metered"), (Some(false), "Not metered")]
             {
-                if ui.radio(net.overridden == value, text).clicked() {
+                if radio(ui, &mut { net.overridden }, value, text).clicked() {
                     choice = Some(value);
                     ui.close();
                 }
@@ -340,14 +689,14 @@ pub(super) fn network_menu(ui: &mut Ui, net: &nwl_core::api::NetworkView) -> Opt
 }
 
 /// The theme picker in the header. Returns the choice made.
-pub(super) fn theme_menu(ui: &mut Ui, current: &str) -> Option<String> {
+pub(super) fn theme_menu(ui: &mut Ui, mut current: &str) -> Option<String> {
     let mut choice = None;
-    egui::containers::menu::MenuButton::from_button(egui::Button::new("🎨"))
-        .ui(ui, |ui| {
+    let (button, inner) =
+        egui::containers::menu::MenuButton::from_button(egui::Button::new("🎨")).ui(ui, |ui| {
             ui.label(RichText::new("Theme").strong());
             ui.add_space(2.0);
             let system = crate::theme::SYSTEM;
-            if ui.radio(current == system, "Match the system (light or dark)").clicked() {
+            if radio(ui, &mut current, system, "Match the system (light or dark)").clicked() {
                 choice = Some(system.to_string());
                 ui.close();
             }
@@ -355,7 +704,7 @@ pub(super) fn theme_menu(ui: &mut Ui, current: &str) -> Option<String> {
             for palette in crate::theme::THEMES {
                 let clicked = ui
                     .horizontal(|ui| {
-                        let clicked = ui.radio(current == palette.id, palette.name).clicked();
+                        let clicked = radio(ui, &mut current, palette.id, palette.name).clicked();
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             crate::theme::swatch(ui, &palette);
                         });
@@ -367,8 +716,37 @@ pub(super) fn theme_menu(ui: &mut Ui, current: &str) -> Option<String> {
                     ui.close();
                 }
             }
-        })
-        .0
-        .on_hover_text("Theme");
+        });
+    drop(inner);
+    named(button, "Theme").on_hover_text("Theme");
     choice
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axes_have_round_labels() {
+        assert_eq!(nice_step(1_400_000.0), 2_000_000.0);
+        assert_eq!(nice_step(2_000_000.0), 2_000_000.0);
+        assert_eq!(nice_step(30.0), 50.0);
+        assert_eq!(nice_step(0.0), 0.0);
+        let marks = nice_grid(5.0)(egui_plot::GridInput { bounds: (0.0, 8_300_000.0), base_step_size: 1.0 });
+        let values: Vec<f64> = marks.iter().map(|m| m.value).collect();
+        assert_eq!(values, [0.0, 2_000_000.0, 4_000_000.0, 6_000_000.0, 8_000_000.0]);
+        assert_eq!(short_bytes(2_000_000), "2 MB");
+        assert_eq!(short_bytes(1_500_000), "1.5 MB");
+        assert_eq!(short_bytes(200), "200 B");
+    }
+
+    #[test]
+    fn sorting_cycles_back_to_the_default() {
+        let first = next_sort(None, 'n', true);
+        assert_eq!(first, Some(('n', true)));
+        let second = next_sort(first, 'n', true);
+        assert_eq!(second, Some(('n', false)));
+        assert_eq!(next_sort(second, 'n', true), None);
+        assert_eq!(next_sort(second, 'x', false), Some(('x', false)), "another column starts over");
+    }
 }

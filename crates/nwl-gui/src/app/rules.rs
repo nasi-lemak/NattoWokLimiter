@@ -2,7 +2,7 @@
 
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FormAction {
     Block,
     Allow,
@@ -10,8 +10,8 @@ pub(super) enum FormAction {
     Quota,
 }
 
+#[derive(Clone)]
 pub(super) struct RuleForm {
-    pub(super) open: bool,
     pub(super) name: String,
     pub(super) action: FormAction,
     pub(super) direction: Direction,
@@ -42,12 +42,16 @@ pub(super) struct RuleForm {
     /// The rule last sent for a preview; the answer is shown while the form
     /// still builds the same rule.
     pub(super) previewed: Option<Value>,
+    /// Shows the conditions beyond the app (ports, times, networks…).
+    pub(super) more: bool,
+    /// [`content`](Self::content) when it was opened, to tell whether
+    /// anything was typed since.
+    pub(super) opened_with: String,
 }
 
 impl Default for RuleForm {
     fn default() -> Self {
         Self {
-            open: false,
             name: String::new(),
             action: FormAction::Block,
             direction: Direction::Both,
@@ -70,6 +74,8 @@ impl Default for RuleForm {
             editing: None,
             error: None,
             previewed: None,
+            more: false,
+            opened_with: String::new(),
         }
     }
 }
@@ -101,8 +107,7 @@ pub(super) fn exact_rate(bytes: u64) -> String {
 impl RuleForm {
     /// The form filled in from an existing rule, to edit it.
     pub(super) fn from_rule(rule: &Rule) -> Self {
-        let mut f =
-            RuleForm { open: true, name: rule.name.clone(), editing: Some(rule.clone()), ..Self::default() };
+        let mut f = RuleForm { name: rule.name.clone(), editing: Some(rule.clone()), ..Self::default() };
         match &rule.action {
             Action::Allow => f.action = FormAction::Allow,
             Action::Block { direction } => {
@@ -139,7 +144,47 @@ impl RuleForm {
             f.metered = n.metered;
             f.networks = n.names.join(", ");
         }
+        f.more = f.conditions() > 0;
         f
+    }
+
+    /// A new rule for one app.
+    pub(super) fn for_app(app: &AppId) -> Self {
+        Self { app: nwl_core::rules::glob_escape(&app.0), ..Self::default() }
+    }
+
+    /// How many of the conditions behind "Only when…" are set.
+    fn conditions(&self) -> usize {
+        let texts = [&self.remote, &self.ports, &self.domains, &self.networks];
+        texts.iter().filter(|t| !t.trim().is_empty()).count()
+            + usize::from(self.protocol.is_some())
+            + usize::from(self.metered.is_some())
+            + usize::from(self.days.contains(&true) || !self.from.is_empty() || !self.until.is_empty())
+    }
+
+    /// Everything typed or chosen, to compare.
+    fn content(&self) -> String {
+        format!(
+            "{:?}",
+            (
+                (&self.name, self.action, self.direction, &self.download, &self.upload),
+                (&self.quota, self.period, self.quota_direction, &self.quota_then, &self.app),
+                (&self.remote, &self.ports, &self.domains, self.protocol, self.days),
+                (&self.from, &self.until, self.metered, &self.networks),
+            )
+        )
+    }
+
+    /// The rule in words, once it is complete, and whether it would block
+    /// everything.
+    fn in_words(&self) -> Option<(String, bool)> {
+        let rule: Rule = serde_json::from_value(self.build().ok()?).ok()?;
+        let everything = matches!(rule.action, Action::Block { .. })
+            && self.app.trim().is_empty()
+            && self.conditions() == 0
+            && rule.matcher.uid.is_none()
+            && rule.matcher.local_ports.is_empty();
+        Some((format!("{} · {}", rule.action_summary(), rule.scope_summary()), everything))
     }
 
     /// Builds the rule JSON, validating what can be checked locally.
@@ -269,111 +314,91 @@ impl ImportDialog {
     }
 }
 
+/// The rule's kind as a colored word.
+pub(super) fn action_badge(ui: &mut Ui, rule: &Rule) {
+    let (word, color) = match &rule.action {
+        Action::Block { .. } => ("BLOCK", col_bad()),
+        Action::Allow => ("ALLOW", col_ok()),
+        Action::Limit { .. } => ("LIMIT", col_accent()),
+        Action::Quota { .. } => ("CAP", col_down()),
+    };
+    let color = if rule.enabled { color } else { crate::theme::current().weak };
+    let fill = crate::theme::tint(color);
+    // The same width for every kind, so the titles after it line up.
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(52.0, 20.0), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, word));
+    ui.painter().rect_filled(rect, 5.0, fill);
+    let font = egui::FontId::proportional(12.0);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, word, font, crate::theme::ink(color, fill));
+}
+
+/// What was chosen on a rule's row.
+enum RuleOp {
+    Enable(bool),
+    Confirm,
+    Edit,
+    Duplicate,
+    Delete,
+    MoveTo(usize),
+    ShowRule(u64),
+}
+
 impl NwlApp {
+    /// Opens the rule form.
+    pub(super) fn open_form(&mut self, mut form: RuleForm) {
+        form.opened_with = form.content();
+        lock(&self.data).rule_form_result = None;
+        self.form = Some(form);
+    }
+
     pub(super) fn rules_tab(&mut self, ui: &mut Ui) {
-        let (admin, may_add, unix_accounts) = {
+        let (admin, may_add, asking) = {
             let d = lock(&self.data);
-            (d.is_admin(), d.may_add_rules(), d.session.as_ref().is_some_and(|s| s.uid.is_some()))
+            (d.is_admin(), d.may_add_rules(), d.settings.as_ref().map(|s| s.ask_new_apps))
         };
-        // Asking about new apps, and who else may use the dashboard: daemon
-        // settings, an administrator's.
-        let settings = lock(&self.data).settings.clone().filter(|_| admin);
-        if let Some(mut s) = settings {
-            let before = s.ask_new_apps;
-            ui.checkbox(&mut s.ask_new_apps, RichText::new("Ask before new apps use the network").strong())
-                .on_hover_text(
-                    "An app using the network for the first time is blocked until you allow it. \
-                     It is noticed within a second, so its very first packets may get through.",
-                );
-            let before_system = s.ask_system_services;
-            if s.ask_new_apps {
-                ui.indent("ask-system", |ui| {
-                    ui.checkbox(&mut s.ask_system_services, "Also ask about system services").on_hover_text(
-                        "Programs run by the system (root or system accounts; on Windows, programs in the \
-                         Windows folder). Holding the network service, time sync or the DNS resolver until \
-                         you answer can take this computer offline.",
-                    );
-                });
-            }
-            if s.ask_new_apps != before {
-                let done = if s.ask_new_apps {
-                    "New apps will wait for your answer"
-                } else {
-                    "New apps are allowed"
-                };
-                self.act("PUT", "/api/settings", serde_json::to_value(&s).ok(), done);
-            } else if s.ask_system_services != before_system {
-                let done = if s.ask_system_services {
-                    "System services will wait for your answer too"
-                } else {
-                    "System services are allowed"
-                };
-                self.act("PUT", "/api/settings", serde_json::to_value(&s).ok(), done);
-            }
-            let (viewers, members) = (s.local_viewers, s.local_members);
-            ui.horizontal(|ui| {
-                ui.label("Other accounts on this computer may");
-                ui.checkbox(&mut s.local_viewers, "watch").on_hover_text(
-                    "See apps, connections, traffic and rules, without changing anything. \
-                     What apps connect to is private: off unless you turn it on.",
-                );
-                // Per-account rules need accounts the firewall can tell apart
-                // (Unix: the session has a uid).
-                if unix_accounts {
-                    ui.checkbox(&mut s.local_members, "manage their own traffic").on_hover_text(
-                        "Watch, and add or change blocks, limits and quotas that cover only their own \
-                         account's traffic (at most 20 rules each). They can't allow anything or change \
-                         your rules.",
-                    );
-                }
-            });
-            if (s.local_viewers, s.local_members) != (viewers, members) {
-                let done = match (s.local_viewers, s.local_members) {
-                    (_, true) => "Other accounts can manage their own traffic",
-                    (true, false) => "Other accounts can watch",
-                    (false, false) => "Only administrators can use the dashboard",
-                };
-                self.act("PUT", "/api/settings", serde_json::to_value(&s).ok(), done);
-            }
-            ui.add_space(4.0);
-        }
         let mut export = false;
-        ui.horizontal(|ui| {
-            ui.weak("Access rules: first match wins. Limits and quotas always apply.");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if self.form.open { "Close form" } else { "New rule" };
-                if may_add
-                    && ui
-                        .add(
-                            egui::Button::new(RichText::new(label).color(col_on_accent())).fill(col_accent()),
-                        )
-                        .clicked()
-                {
-                    self.form = RuleForm { open: !self.form.open, ..RuleForm::default() };
-                }
-                if ui.button("Test…").on_hover_text("See which rule decides for a connection").clicked() {
-                    self.tester = Some(check::Tester::default());
-                }
-                if admin && ui.button("Presets…").on_hover_text("Ready-made rule sets").clicked() {
-                    self.show_presets = !self.show_presets;
-                }
-                if admin && ui.button("Import…").on_hover_text("Restore rules from a backup file").clicked()
-                {
-                    self.import = Some(ImportDialog::default());
-                }
-                if ui.button("Export").on_hover_text("Save all rules and network choices to a file").clicked()
+        ui.horizontal_wrapped(|ui| {
+            if may_add
+                && ui.add(primary("New rule")).on_hover_text("Block, allow, limit or cap (N)").clicked()
+            {
+                self.open_form(RuleForm::default());
+            }
+            if admin && ui.button("Presets…").on_hover_text("Ready-made rule sets").clicked() {
+                self.show_presets = true;
+            }
+            if ui.button("Test…").on_hover_text("See which rule decides for a connection").clicked() {
+                self.tester = Some(check::Tester::default());
+            }
+            let menu = ui.menu_button("Backup", |ui| {
+                if ui.button("Export to a file").on_hover_text("Save all rules and network choices").clicked()
                 {
                     export = true;
+                    ui.close();
+                }
+                if admin && ui.button("Import from a file…").clicked() {
+                    self.import = Some(ImportDialog::default());
+                    ui.close();
                 }
             });
+            menu.response.on_hover_text("Save the rules to a file, or restore them");
+            let w = ui.available_width().clamp(160.0, 420.0);
+            search(ui, &mut self.rule_filter, "Search rules…", w, &mut self.focus_search);
         });
         if export {
             self.export_backup(ui.ctx());
         }
-        if self.form.open {
-            self.rule_form(ui);
-        }
-        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("The first block or allow rule that matches decides; limits and caps always apply.");
+            if let Some(asking) = asking.filter(|_| admin) {
+                let state = if asking { "New apps wait for your answer." } else { "New apps are allowed." };
+                ui.weak(state);
+                if ui.link("Change").on_hover_text("Settings: ask before new apps use the network").clicked()
+                {
+                    self.show_settings = true;
+                }
+            }
+        });
+        ui.add_space(4.0);
         let d = lock(&self.data);
         let rules = d.rules.clone();
         let quotas = d.overview.as_ref().map(|o| o.quotas.clone()).unwrap_or_default();
@@ -382,321 +407,206 @@ impl NwlApp {
         let member = d.role() == nwl_core::api::Role::Member;
         drop(d);
         if rules.is_empty() {
-            ui.add_space(30.0);
+            empty(ui, "No rules yet", "Everything is allowed at full speed.");
             ui.vertical_centered(|ui| {
-                ui.weak("No rules yet. Block or limit an app from Applications, or create a rule.")
+                ui.weak("Block or limit an app from Applications, or start here:");
+                ui.add_space(4.0);
+                if may_add && ui.add(primary("Create a rule")).clicked() {
+                    self.open_form(RuleForm::default());
+                }
+                if admin && ui.button("See the presets…").clicked() {
+                    self.show_presets = true;
+                }
             });
             return;
         }
+        let needle = self.rule_filter.trim().to_lowercase();
+        let shown: Vec<usize> = (0..rules.len())
+            .filter(|&i| {
+                let r = &rules[i];
+                needle.is_empty()
+                    || format!("#{} {} {} {}", r.id, r.name, r.action_summary(), r.scope_summary())
+                        .to_lowercase()
+                        .contains(&needle)
+            })
+            .collect();
+        if shown.is_empty() {
+            empty(ui, "No rule matches", "Try part of a name, an app, \u{201c}block\u{201d} or #3.");
+            return;
+        }
         let shadowed = nwl_core::rules::RuleSet::new(rules.clone()).map(|s| s.shadowed()).unwrap_or_default();
-        let mut op: Option<(u64, &str, usize)> = None;
-        egui::ScrollArea::vertical().id_salt("rules").show(ui, |ui| {
-            for (i, r) in rules.iter().enumerate() {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let mut enabled = r.enabled;
-                        if ui
-                            .add_enabled(mine[i], egui::Checkbox::without_text(&mut enabled))
-                            .on_hover_text("Enabled")
-                            .changed()
-                        {
-                            op = Some((r.id, if enabled { "enable" } else { "disable" }, i));
+        let pointed = self.shown_rule.filter(|(_, at)| at.elapsed() < Duration::from_secs(4));
+        if pointed.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+        let mut op: Option<(usize, RuleOp)> = None;
+        egui::ScrollArea::vertical().id_salt("rules").auto_shrink([false, false]).show(ui, |ui| {
+            for i in shown {
+                let r = &rules[i];
+                let p = crate::theme::current();
+                let here = pointed.filter(|(id, _)| *id == r.id);
+                let stroke =
+                    if here.is_some() { Stroke::new(2.0, p.accent) } else { Stroke::new(1.0, p.border) };
+                let frame = egui::Frame::new()
+                    .stroke(stroke)
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(10, 7));
+                let row = frame.show(ui, |ui| {
+                    let wide = ui.available_width() >= 560.0;
+                    end_first(ui, |ui| {
+                        if mine[i] {
+                            // Moving among search results would skip over hidden rules.
+                            let reorder = needle.is_empty();
+                            if let Some(chosen) = rule_buttons(ui, r, i, rules.len(), wide, reorder) {
+                                op = Some((i, chosen));
+                            }
                         }
-                        ui.vertical(|ui| {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let mut enabled = r.enabled;
+                            let check = ui.add_enabled_ui(mine[i], |ui| checkbox(ui, &mut enabled, "")).inner;
                             let title = if r.name.is_empty() { r.action_summary() } else { r.name.clone() };
-                            let mut t = RichText::new(format!("{title}  #{}", r.id)).strong();
-                            if !r.enabled {
-                                t = t.weak();
-                            }
-                            ui.label(t);
-                            let whose = match r.owner {
-                                Some(_) if member && mine[i] => " · yours",
-                                Some(_) if !member => " · a member's",
-                                _ => "",
+                            check.widget_info(|| {
+                                let name = format!("{title} is on");
+                                egui::WidgetInfo::selected(egui::WidgetType::Checkbox, mine[i], enabled, name)
+                            });
+                            let hint = if r.enabled {
+                                "On: click to turn it off"
+                            } else {
+                                "Off: click to turn it on"
                             };
-                            ui.weak(format!("{} · {}{whose}", r.action_summary(), r.scope_summary()));
-                            if r.unconfirmed.is_some() {
+                            if check.on_hover_text(hint).changed() {
+                                op = Some((i, RuleOp::Enable(enabled)));
+                            }
+                            if wide {
+                                action_badge(ui, r);
+                            }
+                            column(ui, ui.available_width(), |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.spacing_mut().interact_size.y = 18.0;
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("⏳ Waiting for confirmation").small().color(col_accent()),
-                                    );
-                                    if mine[i]
-                                        && ui
-                                        .small_button("Keep")
-                                        .on_hover_text("Keep this change; otherwise it is undone at the time shown")
-                                        .clicked()
-                                    {
-                                        op = Some((r.id, "confirm", i));
+                                    let mut t = RichText::new(&title).strong();
+                                    if !r.enabled {
+                                        t = t.weak();
                                     }
+                                    ui.add(egui::Label::new(t).truncate());
+                                    ui.weak(RichText::new(format!("#{}", r.id)).small());
                                 });
-                            }
-                            if let Some((_, by)) = shadowed.iter().find(|(id, _)| *id == r.id) {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "⚠ Never decides: rule #{by} comes first and covers everything this matches. \
-                                         Move it above rule #{by} to make it count."
-                                    ))
-                                    .small()
-                                    .color(col_accent()),
-                                );
-                            }
-                            if r.enabled {
-                                for g in gaps.iter().filter(|g| g.rule == r.id) {
-                                    ui.label(
-                                        RichText::new(format!("⚠ Not enforced: {}", g.reason))
-                                            .small()
-                                            .color(col_accent()),
-                                    );
+                                let whose = match r.owner {
+                                    Some(_) if member && mine[i] => " · yours",
+                                    Some(_) if !member => " · a member's",
+                                    _ => "",
+                                };
+                                let off = if r.enabled { "" } else { "Off · " };
+                                ui.weak(format!(
+                                    "{off}{} · {}{whose}",
+                                    r.action_summary(),
+                                    r.scope_summary()
+                                ));
+                                if let Some(chosen) = rule_notes(ui, r, mine[i], &shadowed, &gaps, &quotas) {
+                                    op = Some((i, chosen));
                                 }
-                            }
-                            if let Some(q) = quotas.iter().find(|q| q.rule == r.id) {
-                                ui.add_space(3.0);
-                                ui.horizontal(|ui| {
-                                    let frac = q.used as f32 / q.limit.max(1) as f32;
-                                    let color = quota_color(q);
-                                    quota_bar(ui, 220.0, frac, color);
-                                    ui.label(RichText::new(quota_text(q)).small().color(color));
-                                    if let Some(f) = quota_forecast(q) {
-                                        ui.weak(RichText::new(format!("· {f}")).small());
-                                    }
-                                });
-                            }
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !mine[i] {
-                                return;
-                            }
-                            if ui.small_button("×").on_hover_text("Delete").clicked() {
-                                op = Some((r.id, "delete", i));
-                            }
-                            if ui.small_button("Edit").clicked() {
-                                op = Some((r.id, "edit", i));
-                            }
-                            if ui.add_enabled(i + 1 < rules.len(), egui::Button::new("↓").small()).clicked()
-                            {
-                                op = Some((r.id, "down", i));
-                            }
-                            if ui.add_enabled(i > 0, egui::Button::new("↑").small()).clicked() {
-                                op = Some((r.id, "up", i));
-                            }
+                            });
                         });
                     });
                 });
+                if here.is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(400)) {
+                    row.response.scroll_to_me(Some(egui::Align::Center));
+                }
             }
         });
-        if let Some((id, what, i)) = op {
-            let path = format!("/api/rules/{id}");
-            match what {
-                "edit" => self.form = RuleForm::from_rule(&rules[i]),
-                "delete" => self.act("DELETE", &path, None, &format!("Deleted rule #{id}")),
-                "confirm" => self.act(
-                    "POST",
-                    &format!("{path}/confirm"),
-                    None,
-                    &format!("Kept the change to rule #{id}"),
-                ),
-                "up" | "down" => {
-                    let index = if what == "up" { i - 1 } else { i + 1 };
-                    self.act("POST", &format!("{path}/move"), Some(json!({ "index": index })), "Rule moved")
-                }
-                _ => {
-                    let mut rule = rules[i].clone();
-                    rule.enabled = what == "enable";
-                    self.act("PUT", &path, serde_json::to_value(rule).ok(), &format!("Rule #{id} {what}d"))
-                }
-            }
+        if let Some((i, op)) = op {
+            self.rule_op(&rules[i], i, op);
         }
     }
 
-    pub(super) fn rule_form(&mut self, ui: &mut Ui) {
+    fn rule_op(&mut self, r: &Rule, i: usize, op: RuleOp) {
+        let id = r.id;
+        let name = if r.name.is_empty() { format!("rule #{id}") } else { r.name.clone() };
+        let path = format!("/api/rules/{id}");
+        match op {
+            RuleOp::Edit => self.open_form(RuleForm::from_rule(r)),
+            RuleOp::Duplicate => {
+                let mut form = RuleForm::from_rule(r);
+                // A new rule: no id, and none of what the form doesn't show.
+                form.editing = None;
+                form.name = format!("{name} (copy)");
+                self.open_form(form);
+            }
+            RuleOp::Delete => self.act("DELETE", &path, None, &format!("Deleted {name}")),
+            RuleOp::Confirm => {
+                self.act("POST", &format!("{path}/confirm"), None, &format!("Kept the change to {name}"))
+            }
+            RuleOp::MoveTo(index) => {
+                let done = if index < i { format!("Moved {name} up") } else { format!("Moved {name} down") };
+                self.act("POST", &format!("{path}/move"), Some(json!({ "index": index })), &done);
+                self.shown_rule = Some((id, Instant::now() - Duration::from_secs(1)));
+            }
+            RuleOp::Enable(on) => {
+                let rule = Rule { enabled: on, ..r.clone() };
+                let done = format!("Turned {name} {}", if on { "on" } else { "off" });
+                self.act("PUT", &path, serde_json::to_value(rule).ok(), &done)
+            }
+            RuleOp::ShowRule(id) => self.show_rule(id),
+        }
+    }
+
+    /// The rule form, over whatever tab it was opened from.
+    pub(super) fn rule_form_window(&mut self, ctx: &egui::Context) {
+        let Some(mut form) = self.form.take() else { return };
+        // The daemon's answer to the last submission.
+        match lock(&self.data).rule_form_result.take() {
+            Some(Ok(())) => return,
+            Some(Err(e)) => form.error = Some(e),
+            None => {}
+        }
         let (app_names, member): (Vec<(String, String)>, bool) = {
             let d = lock(&self.data);
             (
-                d.apps().iter().map(|a| (a.app.0.clone(), a.name.clone())).collect(),
+                d.apps().iter().map(|a| (nwl_core::rules::glob_escape(&a.app.0), a.name.clone())).collect(),
                 d.role() == nwl_core::api::Role::Member,
             )
         };
-        let f = &mut self.form;
-        let (mut save, mut preview) = (false, false);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            if let Some(orig) = &f.editing {
-                ui.label(RichText::new(format!("Editing rule #{}", orig.id)).strong());
-                ui.add_space(2.0);
+        let title = match &form.editing {
+            Some(orig) => format!("Edit rule #{}", orig.id),
+            None => "New rule".into(),
+        };
+        let changed = form.content() != form.opened_with;
+        let (mut save, mut preview, mut cancel) = (false, false, false);
+        let open = dialog(ctx, "rule-form", &title, 620.0, changed, |ui| {
+            form_fields(ui, &mut form, &app_names, member);
+            if let Some(e) = &form.error {
+                ui.colored_label(ink(col_bad()), format!("⚠ {e}"));
             }
-            egui::Grid::new("rule-form").num_columns(4).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label("Name");
-                ui.text_edit_singleline(&mut f.name);
-                ui.label("Action");
-                egui::ComboBox::from_id_salt("action")
-                    .selected_text(match f.action {
-                        FormAction::Block => "Block",
-                        FormAction::Allow => "Allow",
-                        FormAction::Limit => "Limit bandwidth",
-                        FormAction::Quota => "Data quota",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut f.action, FormAction::Block, "Block");
-                        // A member's rules can't allow anything (they could
-                        // undo someone else's block).
-                        if !member {
-                            ui.selectable_value(&mut f.action, FormAction::Allow, "Allow");
-                        }
-                        ui.selectable_value(&mut f.action, FormAction::Limit, "Limit bandwidth");
-                        ui.selectable_value(&mut f.action, FormAction::Quota, "Data quota");
-                    });
-                ui.end_row();
-
-                match f.action {
-                    FormAction::Block => {
-                        ui.label("Direction");
-                        direction_combo(ui, "dir", &mut f.direction);
-                        ui.end_row();
-                    }
-                    FormAction::Limit => {
-                        ui.label("Download");
-                        ui.add(egui::TextEdit::singleline(&mut f.download).hint_text("e.g. 2MB/s"));
-                        ui.label("Upload");
-                        ui.add(egui::TextEdit::singleline(&mut f.upload).hint_text("e.g. 500kB/s"));
-                        ui.end_row();
-                    }
-                    FormAction::Quota => {
-                        ui.label("Quota");
-                        ui.add(egui::TextEdit::singleline(&mut f.quota).hint_text("e.g. 20GB"));
-                        ui.label("Per");
-                        ui.horizontal(|ui| {
-                            egui::ComboBox::from_id_salt("period")
-                                .selected_text(format!("{:?}", f.period))
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut f.period, Period::Day, "Day");
-                                    ui.selectable_value(&mut f.period, Period::Week, "Week");
-                                    ui.selectable_value(&mut f.period, Period::Month, "Month");
-                                });
-                            direction_combo(ui, "qdir", &mut f.quota_direction);
-                        });
-                        ui.end_row();
-                        ui.label("Then");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut f.quota_then)
-                                .hint_text("block (or slow to e.g. 100kB/s)"),
-                        )
-                        .on_hover_text(
-                            "What happens once the quota is used up: leave empty to block, or enter a rate to slow to",
-                        );
-                        ui.end_row();
-                    }
-                    FormAction::Allow => {}
-                }
-
-                ui.label("Application");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut f.app).hint_text("name, path or glob (any)"));
-                    egui::ComboBox::from_id_salt("pick-app").selected_text("▼").width(30.0).show_ui(
-                        ui,
-                        |ui| {
-                            for (path, name) in &app_names {
-                                if ui.selectable_label(f.app == *path, name).on_hover_text(path).clicked() {
-                                    f.app = path.clone();
-                                }
-                            }
-                        },
-                    );
-                });
-                ui.label("Protocol");
-                egui::ComboBox::from_id_salt("proto")
-                    .selected_text(f.protocol.map_or("Any".to_string(), |p| p.to_string().to_uppercase()))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut f.protocol, None, "Any");
-                        ui.selectable_value(&mut f.protocol, Some(Protocol::Tcp), "TCP");
-                        ui.selectable_value(&mut f.protocol, Some(Protocol::Udp), "UDP");
-                    });
-                ui.end_row();
-
-                ui.label("Remote networks");
-                ui.add(egui::TextEdit::singleline(&mut f.remote).hint_text("10.0.0.0/8, 2001:db8::/32"));
-                ui.label("Remote ports");
-                ui.add(egui::TextEdit::singleline(&mut f.ports).hint_text("443, 8000-8100"));
-                ui.end_row();
-
-                ui.label("Domains");
-                ui.add(egui::TextEdit::singleline(&mut f.domains).hint_text("example.com, *.ads.example"))
-                    .on_hover_text(
-                        "A domain includes its subdomains. Matched by the addresses DNS answers gave for it.",
-                    );
-                ui.end_row();
-
-                ui.label("Active on");
-                ui.horizontal(|ui| {
-                    for (i, name) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].iter().enumerate() {
-                        ui.toggle_value(&mut f.days[i], *name);
-                    }
-                });
-                ui.label("Time");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut f.from).hint_text("09:00").desired_width(60.0));
-                    ui.label("–");
-                    ui.add(egui::TextEdit::singleline(&mut f.until).hint_text("17:00").desired_width(60.0));
-                });
-                ui.end_row();
-
-                ui.label("Network");
-                egui::ComboBox::from_id_salt("metered").selected_text(metered_label(f.metered)).show_ui(
-                    ui,
-                    |ui| {
-                        for choice in [None, Some(true), Some(false)] {
-                            ui.selectable_value(&mut f.metered, choice, metered_label(choice));
-                        }
-                    },
-                );
-                ui.label("Network names");
-                ui.add(egui::TextEdit::singleline(&mut f.networks).hint_text("Home, Pixel 8 (any)"));
-                ui.end_row();
-            });
-            ui.weak(
-                "No days and no time means always active. Metered networks are phone hotspots and mobile \
-                 data, or any network you mark as metered.",
-            );
-            if member {
-                ui.weak("Your rules cover only your own account's traffic.");
-            }
-            if let Some(e) = &f.error {
-                ui.colored_label(col_bad(), e);
-            }
-            ui.horizontal(|ui| {
-                save = ui
-                    .add(
-                        egui::Button::new(RichText::new("Save rule").color(col_on_accent()))
-                            .fill(col_accent()),
-                    )
-                    .clicked();
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                save = ui.add(primary("Save rule")).clicked();
                 preview = ui
                     .button("Preview")
                     .on_hover_text("What this change would do to the connections open now; nothing is saved")
                     .clicked();
+                cancel = ui.button("Cancel").clicked();
             });
+            self.preview_result(ui, &form);
         });
-        self.preview_result(ui);
-        if preview {
-            match self.form.build() {
-                Err(e) => self.form.error = Some(e),
-                Ok(rule) => {
-                    self.form.error = None;
-                    let change = match &self.form.editing {
+        if cancel || !open {
+            return;
+        }
+        if preview || save {
+            match form.build() {
+                Err(e) => form.error = Some(e),
+                Ok(rule) if preview => {
+                    form.error = None;
+                    let change = match &form.editing {
                         Some(orig) => json!({ "op": "replace", "id": orig.id, "rule": rule }),
                         None => json!({ "op": "add", "rule": rule }),
                     };
                     lock(&self.data).preview = None;
-                    self.form.previewed = Some(rule);
+                    form.previewed = Some(rule);
                     let _ = self.poller.send(Request::Preview(change));
                 }
-            }
-        }
-        if save {
-            match self.form.build() {
-                Err(e) => self.form.error = Some(e),
                 Ok(rule) => {
-                    self.form.error = None;
-                    let call = match &self.form.editing {
+                    form.error = None;
+                    let call = match &form.editing {
                         Some(orig) => Call::new(
                             "PUT",
                             format!("/api/rules/{}", orig.id),
@@ -709,19 +619,15 @@ impl NwlApp {
                 }
             }
         }
-        // The daemon's answer to the last submission.
-        match lock(&self.data).rule_form_result.take() {
-            Some(Ok(())) => self.form = RuleForm::default(),
-            Some(Err(e)) => self.form.error = Some(e),
-            None => {}
-        }
+        self.form = Some(form);
     }
 
     /// The answer to the form's last "Preview", while the form still holds
     /// that rule.
-    fn preview_result(&self, ui: &mut Ui) {
-        let Some(sent) = &self.form.previewed else { return };
-        if self.form.build().ok().as_ref() != Some(sent) {
+    fn preview_result(&self, ui: &mut Ui, form: &RuleForm) {
+        let Some(sent) = &form.previewed else { return };
+        ui.separator();
+        if form.build().ok().as_ref() != Some(sent) {
             ui.weak("The rule changed since the preview: preview again to see its effect.");
             return;
         }
@@ -774,42 +680,32 @@ impl NwlApp {
             return;
         }
         let rules = lock(&self.data).rules.clone();
-        let mut open = true;
         let mut choice: Option<(&'static nwl_core::presets::Preset, bool)> = None;
-        egui::Window::new("Presets")
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_width(460.0);
-                ui.weak("Each preset adds ordinary rules you can edit or delete one by one.");
-                for preset in &nwl_core::presets::PRESETS {
-                    ui.separator();
-                    let added = rules.iter().filter(|r| preset.owns(r)).count();
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(preset.name).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if added > 0 && ui.button("Remove").clicked() {
-                                choice = Some((preset, false));
-                            }
-                            let label = if added > 0 { "Add missing" } else { "Add" };
-                            let all = added >= preset.rules().len();
-                            let add = egui::Button::new(RichText::new(label).color(col_on_accent()))
-                                .fill(col_accent());
-                            if !all && ui.add(add).clicked() {
-                                choice = Some((preset, true));
-                            }
-                            if all {
-                                ui.colored_label(col_ok(), "Added");
-                            }
-                        });
+        self.show_presets = dialog(ctx, "presets", "Presets", 500.0, false, |ui| {
+            ui.weak("Each preset adds ordinary rules you can edit or delete one by one.");
+            for preset in &nwl_core::presets::PRESETS {
+                ui.separator();
+                let added = rules.iter().filter(|r| preset.owns(r)).count();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(preset.name).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if added > 0 && ui.button("Remove").clicked() {
+                            choice = Some((preset, false));
+                        }
+                        let label = if added > 0 { "Add missing" } else { "Add" };
+                        let all = added >= preset.rules().len();
+                        if !all && ui.add(primary(label)).clicked() {
+                            choice = Some((preset, true));
+                        }
+                        if all {
+                            ui.colored_label(ink(col_ok()), "✔ Added");
+                        }
                     });
-                    ui.label(preset.description);
-                    ui.weak(format!("Covers {}.", preset.app_labels().join(", ")));
-                }
-            });
-        self.show_presets = open;
+                });
+                ui.label(preset.description);
+                ui.weak(format!("Covers {}.", preset.app_labels().join(", ")));
+            }
+        });
         match choice {
             Some((preset, true)) => {
                 // Merging skips rules already there, so adding twice is harmless.
@@ -890,55 +786,46 @@ impl NwlApp {
             self.tab = Tab::Rules;
         }
         let Some(dialog) = &mut self.import else { return };
-        let mut open = true;
         let mut restore = false;
-        egui::Window::new("Restore a backup")
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_width(420.0);
-                match dialog.backup() {
-                    Some(b) => {
-                        let (name, _) = dialog.file.as_ref().expect("a backup is loaded");
-                        ui.label(RichText::new(name).strong());
-                        let when = b.exported.get(..10).unwrap_or("an unknown date");
-                        ui.label(format!(
-                            "{} rules and {} network choices, saved {when}.",
-                            b.rules.len(),
-                            b.network.metered.len()
-                        ));
-                    }
-                    None => {
-                        ui.label("Drop a NattoWok Limiter backup file (.json) onto this window.");
+        let mut open = super::dialog(ctx, "import", "Restore a backup", 440.0, false, |ui| {
+            match dialog.backup() {
+                Some(b) => {
+                    let (name, _) = dialog.file.as_ref().expect("a backup is loaded");
+                    ui.label(RichText::new(name).strong());
+                    let when = b.exported.get(..10).unwrap_or("an unknown date");
+                    ui.label(format!(
+                        "{} rules and {} network choices, saved {when}.",
+                        b.rules.len(),
+                        b.network.metered.len()
+                    ));
+                }
+                None => {
+                    ui.label("Drop a NattoWok Limiter backup file (.json) onto this window.");
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ui.horizontal(|ui| {
+                ui.label("Or its path:");
+                let edit = ui.add(egui::TextEdit::singleline(&mut dialog.path).desired_width(220.0));
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Open").clicked() || enter) && !dialog.path.trim().is_empty() {
+                    let path = dialog.path.trim().to_string();
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => dialog.load(path, text),
+                        Err(e) => dialog.error = Some(format!("{path}: {e}")),
                     }
                 }
-                #[cfg(not(target_arch = "wasm32"))]
-                ui.horizontal(|ui| {
-                    ui.label("Or its path:");
-                    let edit = ui.add(egui::TextEdit::singleline(&mut dialog.path).desired_width(220.0));
-                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.button("Open").clicked() || enter) && !dialog.path.trim().is_empty() {
-                        let path = dialog.path.trim().to_string();
-                        match std::fs::read_to_string(&path) {
-                            Ok(text) => dialog.load(path, text),
-                            Err(e) => dialog.error = Some(format!("{path}: {e}")),
-                        }
-                    }
-                });
-                if let Some(e) = &dialog.error {
-                    ui.colored_label(col_bad(), e);
-                }
-                ui.separator();
-                ui.radio_value(&mut dialog.merge, false, "Replace my rules with the backup's");
-                ui.radio_value(&mut dialog.merge, true, "Add the backup's rules I don't have yet");
-                ui.add_space(4.0);
-                let ready = dialog.backup().is_some();
-                let button =
-                    egui::Button::new(RichText::new("Restore").color(col_on_accent())).fill(col_accent());
-                restore = ui.add_enabled(ready, button).clicked();
             });
+            if let Some(e) = &dialog.error {
+                ui.colored_label(col_bad(), e);
+            }
+            ui.separator();
+            radio(ui, &mut dialog.merge, false, "Replace my rules with the backup's");
+            radio(ui, &mut dialog.merge, true, "Add the backup's rules I don't have yet");
+            ui.add_space(4.0);
+            let ready = dialog.backup().is_some();
+            restore = ui.add_enabled(ready, primary("Restore")).clicked();
+        });
         if restore {
             if let Some(backup) = dialog.backup() {
                 let mode = if dialog.merge { "merge" } else { "replace" };
@@ -956,6 +843,269 @@ impl NwlApp {
             self.import = None;
         }
     }
+}
+
+/// The buttons at the end of a rule's row; in a narrow window all but Edit
+/// are in the menu.
+fn rule_buttons(ui: &mut Ui, r: &Rule, i: usize, count: usize, wide: bool, reorder: bool) -> Option<RuleOp> {
+    let mut op = None;
+    let menu = ui.push_id(("rule-menu", r.id), |ui| {
+        let menu = ui.menu_button("⋯", |ui| {
+            let mut item = |ui: &mut Ui, on: bool, label: &str, chosen: RuleOp| {
+                if ui.add_enabled(on, egui::Button::new(label)).clicked() {
+                    op = Some(chosen);
+                    ui.close();
+                }
+            };
+            item(ui, reorder && i > 0, "Move to the top", RuleOp::MoveTo(0));
+            if !wide {
+                item(ui, reorder && i > 0, "Move up", RuleOp::MoveTo(i.saturating_sub(1)));
+                item(ui, reorder && i + 1 < count, "Move down", RuleOp::MoveTo(i + 1));
+            }
+            item(ui, reorder && i + 1 < count, "Move to the bottom", RuleOp::MoveTo(count - 1));
+            ui.separator();
+            item(ui, true, "Duplicate…", RuleOp::Duplicate);
+            item(ui, true, "Delete", RuleOp::Delete);
+        });
+        menu.response
+    });
+    named(menu.inner, &format!("More for rule #{}", r.id)).on_hover_text("More");
+    if wide && icon_button(ui, "×", "Delete").clicked() {
+        op = Some(RuleOp::Delete);
+    }
+    if ui.button("Edit").clicked() {
+        op = Some(RuleOp::Edit);
+    }
+    if wide {
+        ui.add_enabled_ui(reorder && i + 1 < count, |ui| {
+            if icon_button(ui, "↓", "Move down").clicked() {
+                op = Some(RuleOp::MoveTo(i + 1));
+            }
+        });
+        ui.add_enabled_ui(reorder && i > 0, |ui| {
+            if icon_button(ui, "↑", "Move up").clicked() {
+                op = Some(RuleOp::MoveTo(i - 1));
+            }
+        });
+    }
+    op
+}
+
+/// What to know about a rule beyond what it says: waiting for confirmation,
+/// never deciding, not enforced, how much of its quota is used.
+fn rule_notes(
+    ui: &mut Ui,
+    r: &Rule,
+    mine: bool,
+    shadowed: &[(u64, u64)],
+    gaps: &[nwl_core::api::RuleGap],
+    quotas: &[nwl_core::quota::QuotaStatus],
+) -> Option<RuleOp> {
+    let mut op = None;
+    let note = |text: String| RichText::new(text).small().color(ink(col_accent()));
+    if r.unconfirmed.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(note("⏳ Waiting for confirmation, or it is undone".into()));
+            if mine && ui.small_button("Keep").on_hover_text("Keep this change").clicked() {
+                op = Some(RuleOp::Confirm);
+            }
+        });
+    }
+    if let Some((_, by)) = shadowed.iter().find(|(id, _)| *id == r.id) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(note(format!(
+                "⚠ Never decides: rule #{by} comes first and covers everything this matches. \
+                 Move this one above it to make it count."
+            )));
+            if ui.small_button("Show it").clicked() {
+                op = Some(RuleOp::ShowRule(*by));
+            }
+        });
+    }
+    if r.enabled {
+        for g in gaps.iter().filter(|g| g.rule == r.id) {
+            ui.label(note(format!("⚠ Not enforced: {}", g.reason)));
+        }
+    }
+    if let Some(q) = quotas.iter().find(|q| q.rule == r.id) {
+        ui.horizontal_wrapped(|ui| {
+            let color = quota_color(q);
+            quota_bar(ui, 200.0, q.used as f32 / q.limit.max(1) as f32, color);
+            ui.label(RichText::new(quota_text(q)).small().color(ink(color)));
+            if let Some(f) = quota_forecast(q) {
+                ui.weak(RichText::new(format!("· {f}")).small());
+            }
+        });
+    }
+    op
+}
+
+/// A text field with its name above it.
+fn text_field(ui: &mut Ui, name: &str, text: &mut String, hint: &str) -> egui::Response {
+    ui.vertical(|ui| {
+        ui.label(RichText::new(name).small().strong());
+        let edit = ui.add(
+            egui::TextEdit::singleline(text)
+                .hint_text(hint)
+                .desired_width(f32::INFINITY)
+                .margin(egui::Margin::symmetric(8, 5)),
+        );
+        text_name(&edit, name);
+        edit
+    })
+    .inner
+}
+
+fn field_name(ui: &mut Ui, name: &str) {
+    ui.label(RichText::new(name).small().strong());
+}
+
+/// Two fields side by side, or one below the other in a narrow window.
+fn pair(ui: &mut Ui, add: impl FnOnce(&mut [Ui])) {
+    if ui.available_width() >= 440.0 {
+        ui.columns(2, add);
+    } else {
+        ui.columns(1, |c| add(std::slice::from_mut(&mut c[0])));
+    }
+    ui.add_space(2.0);
+}
+
+fn form_fields(ui: &mut Ui, f: &mut RuleForm, app_names: &[(String, String)], member: bool) {
+    let mut kinds = vec![(FormAction::Block, "Block", 0)];
+    // A member's rules can't allow anything (they could undo someone else's
+    // block).
+    if !member {
+        kinds.push((FormAction::Allow, "Allow", 0));
+    }
+    kinds.push((FormAction::Limit, "Limit speed", 0));
+    kinds.push((FormAction::Quota, "Cap data", 0));
+    ui.horizontal_wrapped(|ui| segmented(ui, &mut f.action, &kinds));
+    ui.add_space(6.0);
+
+    field_name(ui, "Application");
+    ui.horizontal(|ui| {
+        let picker = 92.0;
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut f.app)
+                .hint_text("all applications (or a name, path or pattern like /opt/*)")
+                .desired_width(ui.available_width() - picker - 10.0)
+                .margin(egui::Margin::symmetric(8, 5)),
+        );
+        text_name(&edit, "Application");
+        egui::ComboBox::from_id_salt("pick-app").selected_text("Choose").width(picker).show_ui(ui, |ui| {
+            ui.set_min_width(200.0);
+            for (path, name) in app_names {
+                if ui.selectable_label(f.app == *path, name).on_hover_text(path).clicked() {
+                    f.app = path.clone();
+                }
+            }
+        });
+    });
+    ui.add_space(4.0);
+
+    match f.action {
+        FormAction::Block => {
+            field_name(ui, "Direction");
+            direction_combo(ui, "dir", &mut f.direction);
+        }
+        FormAction::Limit => pair(ui, |c| {
+            text_field(&mut c[0], "Download", &mut f.download, "no limit, or e.g. 2MB/s");
+            let last = c.len() - 1;
+            text_field(&mut c[last], "Upload", &mut f.upload, "no limit, or e.g. 500kB/s");
+        }),
+        FormAction::Quota => {
+            pair(ui, |c| {
+                text_field(&mut c[0], "Amount", &mut f.quota, "e.g. 20GB");
+                let last = c.len() - 1;
+                field_name(&mut c[last], "Per");
+                c[last].horizontal_wrapped(|ui| {
+                    segmented(
+                        ui,
+                        &mut f.period,
+                        &[(Period::Day, "Day", 0), (Period::Week, "Week", 0), (Period::Month, "Month", 0)],
+                    );
+                });
+            });
+            pair(ui, |c| {
+                let hint = "blocks, or a speed to slow to, e.g. 100kB/s";
+                text_field(&mut c[0], "Once used up", &mut f.quota_then, hint);
+                let last = c.len() - 1;
+                field_name(&mut c[last], "Counting");
+                direction_combo(&mut c[last], "qdir", &mut f.quota_direction);
+            });
+        }
+        FormAction::Allow => {}
+    }
+    ui.add_space(6.0);
+
+    let set = f.conditions();
+    let title =
+        if set == 0 { "Only when… (optional)".to_string() } else { format!("Only when… ({set} set)") };
+    let more = egui::CollapsingHeader::new(title).id_salt("conditions").open(Some(f.more)).show(ui, |ui| {
+        condition_fields(ui, f);
+    });
+    if more.header_response.clicked() {
+        f.more = !f.more;
+    }
+    ui.add_space(6.0);
+    text_field(ui, "Name (optional)", &mut f.name, "how it's listed");
+    ui.add_space(6.0);
+    match f.in_words() {
+        Some((_, true)) => {
+            let text = "⚠ This blocks every app on this computer. Choose an application or a condition to narrow it.";
+            ui.colored_label(ink(col_accent()), text);
+        }
+        Some((words, _)) => {
+            ui.weak(format!("This rule: {words}"));
+        }
+        None => {}
+    }
+    if member {
+        ui.weak("Your rules cover only your own account's traffic.");
+    }
+}
+
+fn condition_fields(ui: &mut Ui, f: &mut RuleForm) {
+    pair(ui, |c| {
+        text_field(&mut c[0], "Domains", &mut f.domains, "example.com, *.ads.example").on_hover_text(
+            "A domain includes its subdomains. Matched by the addresses DNS answers gave for it.",
+        );
+        let last = c.len() - 1;
+        text_field(&mut c[last], "Remote networks", &mut f.remote, "10.0.0.0/8, 2001:db8::/32");
+    });
+    pair(ui, |c| {
+        text_field(&mut c[0], "Remote ports", &mut f.ports, "443, 8000-8100");
+        let last = c.len() - 1;
+        field_name(&mut c[last], "Protocol");
+        let choices = [(None, "Any", 0), (Some(Protocol::Tcp), "TCP", 0), (Some(Protocol::Udp), "UDP", 0)];
+        c[last].horizontal(|ui| segmented(ui, &mut f.protocol, &choices));
+    });
+    field_name(ui, "Days (none: every day) and time");
+    ui.horizontal_wrapped(|ui| {
+        for (i, name) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].iter().enumerate() {
+            ui.toggle_value(&mut f.days[i], *name);
+        }
+        let from = ui.add(egui::TextEdit::singleline(&mut f.from).hint_text("09:00").desired_width(56.0));
+        text_name(&from, "From");
+        ui.label("–");
+        let until = ui.add(egui::TextEdit::singleline(&mut f.until).hint_text("17:00").desired_width(56.0));
+        text_name(&until, "Until");
+    });
+    ui.add_space(2.0);
+    pair(ui, |c| {
+        field_name(&mut c[0], "Network");
+        egui::ComboBox::from_id_salt("metered").width(180.0).selected_text(metered_label(f.metered)).show_ui(
+            &mut c[0],
+            |ui| {
+                for choice in [None, Some(true), Some(false)] {
+                    ui.selectable_value(&mut f.metered, choice, metered_label(choice));
+                }
+            },
+        );
+        let last = c.len() - 1;
+        text_field(&mut c[last], "Network names", &mut f.networks, "Home, Pixel 8 (any)");
+    });
+    ui.weak("Metered networks are phone hotspots, mobile data, and any you mark as metered.");
 }
 
 #[cfg(test)]
@@ -988,6 +1138,10 @@ mod tests {
             let back: Rule = serde_json::from_value(built).unwrap();
             assert_eq!(back, rule, "{json}");
         }
+        let everything = RuleForm::default().in_words().unwrap();
+        assert!(everything.1, "warns before blocking every app: {}", everything.0);
+        let one = RuleForm::for_app(&AppId("/usr/bin/steam".into())).in_words().unwrap();
+        assert!(!one.1 && one.0.contains("/usr/bin/steam"));
         assert_eq!(exact_size(5_000_000), "5.00 MB");
         assert_eq!(exact_size(1_234_567), "1234567");
         assert_eq!(exact_rate(1_234_567), "1234567B/s");

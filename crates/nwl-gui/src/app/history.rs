@@ -2,31 +2,111 @@
 
 use super::*;
 
-impl NwlApp {
-    pub(super) fn usage_tab(&mut self, ui: &mut Ui) {
-        let icons = self.icon_uris.clone();
-        ui.horizontal(|ui| {
-            ui.strong("Data usage");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let before = self.usage_days;
-                egui::ComboBox::from_id_salt("usage-days")
-                    .selected_text(format!("Last {} days", self.usage_days))
-                    .show_ui(ui, |ui| {
-                        for days in [7, 30, 90, 365] {
-                            ui.selectable_value(&mut self.usage_days, days, format!("Last {days} days"));
-                        }
+/// One app's traffic over a period.
+struct AppTotal {
+    app: AppId,
+    name: String,
+    down: u64,
+    up: u64,
+}
+
+/// Apps by traffic, with each one's share; returns the app clicked.
+fn totals_table(
+    ui: &mut Ui,
+    id: &str,
+    rows: &[AppTotal],
+    icons: &std::collections::HashMap<AppId, String>,
+) -> Option<AppId> {
+    let grand = rows.iter().map(|r| r.down + r.up).sum::<u64>().max(1);
+    let w = ui.available_width();
+    let (split, share) = (w >= 560.0, w >= 760.0);
+    let mut pick = None;
+    // Plain text, so a click anywhere on a row selects that app.
+    ui.style_mut().interaction.selectable_labels = false;
+    let mut t = TableBuilder::new(ui)
+        .id_salt((id, split, share))
+        .striped(true)
+        .vscroll(false)
+        // Not a stop for Tab: the name in it is.
+        .sense(egui::Sense::CLICK)
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        .column(Column::remainder().at_least(140.0).clip(true));
+    if split {
+        t = t.columns(Column::exact(100.0), 2);
+    }
+    t = t.column(Column::exact(100.0));
+    if share {
+        t = t.column(Column::exact(170.0));
+    }
+    t.header(24.0, |mut h| {
+        let titles = [
+            (true, "APPLICATION"),
+            (split, "DOWNLOAD"),
+            (split, "UPLOAD"),
+            (true, "TOTAL"),
+            (share, "SHARE"),
+        ];
+        for (_, title) in titles.into_iter().filter(|(shown, _)| *shown) {
+            h.col(|ui| column_title(ui, title));
+        }
+    })
+    .body(|mut body| {
+        for r in rows.iter().take(200) {
+            body.row(44.0, |mut row| {
+                row.col(|ui| {
+                    if app_cell(ui, &r.name, &r.app.0, &r.app.0, false, None, icons, true) {
+                        pick = Some(r.app.clone());
+                    }
+                });
+                if split {
+                    row.col(|ui| {
+                        ui.monospace(format_bytes(r.down));
                     });
-                if before != self.usage_days {
-                    let _ = self.poller.send(Request::Usage(self.usage_days));
+                    row.col(|ui| {
+                        ui.monospace(format_bytes(r.up));
+                    });
+                }
+                row.col(|ui| {
+                    ui.label(RichText::new(format_bytes(r.down + r.up)).monospace().strong());
+                });
+                if share {
+                    row.col(|ui| {
+                        let share = (r.down + r.up) as f32 / grand as f32;
+                        quota_bar(ui, 110.0, share, col_accent());
+                        ui.weak(match share * 100.0 {
+                            p if p < 1.0 => "<1%".to_string(),
+                            p => format!("{p:.0}%"),
+                        });
+                    });
+                }
+                if row.response().clicked() {
+                    pick = Some(r.app.clone());
                 }
             });
-        });
+        }
+    });
+    pick
+}
+
+impl NwlApp {
+    /// Opens the History tab on one app, or on all traffic.
+    pub(super) fn show_history(&mut self, app: Option<AppId>) {
+        self.history_app = app;
+        self.tab = Tab::History;
+    }
+
+    pub(super) fn usage_tab(&mut self, ui: &mut Ui) {
+        let icons = self.icon_uris.clone();
+        let ranges = [(7, "7 days", 0), (30, "30 days", 0), (90, "90 days", 0), (365, "1 year", 0)];
+        if segmented(ui, &mut self.usage_days, &ranges) {
+            let _ = self.poller.send(Request::Usage(self.usage_days));
+        }
+        ui.add_space(4.0);
         let d = lock(&self.data);
         let usage = d.usage.clone();
         drop(d);
         if usage.is_empty() {
-            ui.add_space(30.0);
-            ui.vertical_centered(|ui| ui.weak("No usage recorded yet."));
+            empty(ui, "No usage recorded yet", "Each app's daily traffic adds up here.");
             return;
         }
         // One slot per calendar day, oldest first, including days without traffic.
@@ -51,20 +131,16 @@ impl NwlApp {
             days.iter().enumerate().map(|(i, d)| Bar::new(i as f64, d.2 as f64).width(0.7)).collect();
         let down = BarChart::new("Download", down_bars).color(col_down());
         let up = BarChart::new("Upload", up_bars).color(col_up()).stack_on(&[&down]);
-        Plot::new("usage")
-            .show_background(false)
-            .show_grid([false, true])
-            .height(190.0)
-            .allow_drag(false)
-            .allow_zoom(false)
-            .allow_scroll(false)
-            .include_y(0.0)
-            .y_axis_formatter(|m, _| if m.value <= 0.0 { "0".into() } else { format_bytes(m.value as u64) })
+        graph("usage", 190.0)
+            .y_grid_spacer(nice_grid(5.0))
+            .y_axis_min_width(56.0)
+            .y_axis_formatter(|m, _| if m.value <= 0.0 { "0".into() } else { short_bytes(m.value as u64) })
             .x_axis_formatter(move |m, _| labels.get(m.value.round() as usize).cloned().unwrap_or_default())
             .show(ui, |p| {
                 p.bar_chart(down);
                 p.bar_chart(up);
             });
+        skip_dragged(ui.ctx());
 
         let mut totals: std::collections::HashMap<String, (String, u64, u64)> = Default::default();
         for day in &usage {
@@ -74,47 +150,21 @@ impl NwlApp {
                 e.2 += a.up;
             }
         }
-        let mut rows: Vec<(String, String, u64, u64)> =
-            totals.into_iter().map(|(app, (n, d, u))| (app, n, d, u)).collect();
-        rows.sort_by_key(|r| std::cmp::Reverse(r.2 + r.3));
-        let grand = rows.iter().map(|r| r.2 + r.3).sum::<u64>().max(1);
-        TableBuilder::new(ui)
-            .id_salt("usage-table")
-            .striped(true)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::remainder().at_least(220.0).clip(true))
-            .columns(Column::exact(100.0), 3)
-            .column(Column::exact(160.0))
-            .header(22.0, |mut h| {
-                for t in ["APPLICATION", "DOWNLOAD", "UPLOAD", "TOTAL", "SHARE"] {
-                    h.col(|ui| {
-                        ui.weak(RichText::new(t).small().strong());
-                    });
-                }
-            })
-            .body(|mut body| {
-                for (app, name, down, up) in rows.iter().take(200) {
-                    body.row(44.0, |mut row| {
-                        row.col(|ui| app_cell(ui, name, app, false, None, &icons));
-                        row.col(|ui| {
-                            ui.monospace(format_bytes(*down));
-                        });
-                        row.col(|ui| {
-                            ui.monospace(format_bytes(*up));
-                        });
-                        row.col(|ui| {
-                            ui.label(RichText::new(format_bytes(down + up)).monospace().strong());
-                        });
-                        row.col(|ui| {
-                            ui.add(
-                                egui::ProgressBar::new((down + up) as f32 / grand as f32)
-                                    .desired_width(140.0)
-                                    .fill(col_accent()),
-                            );
-                        });
-                    });
-                }
-            });
+        let mut rows: Vec<AppTotal> = totals
+            .into_iter()
+            .map(|(app, (name, down, up))| AppTotal { app: AppId(app), name, down, up })
+            .collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.down + r.up));
+        let (down, up) = rows.iter().fold((0, 0), |(d, u), r| (d + r.down, u + r.up));
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Total:");
+            ui.label(RichText::new(format!("↓ {}", format_bytes(down))).color(ink(col_down())));
+            ui.label(RichText::new(format!("↑ {}", format_bytes(up))).color(ink(col_up())));
+            ui.weak("· click an app to see its history");
+        });
+        if let Some(app) = totals_table(ui, "usage-table", &rows, &icons) {
+            self.show_history(Some(app));
+        }
     }
 
     /// Keeps the poller fetching exactly the history view on screen, and
@@ -140,8 +190,8 @@ impl NwlApp {
             apps.sort_by_key(|(_, n)| n.to_lowercase());
             (d.history.clone(), apps)
         };
-        ui.horizontal(|ui| {
-            for range in Range::ALL {
+        ui.horizontal_wrapped(|ui| {
+            let ranges = Range::ALL.map(|range| {
                 let short = match range {
                     Range::Hour => "1 hour",
                     Range::Day => "24 hours",
@@ -149,11 +199,9 @@ impl NwlApp {
                     Range::Month => "30 days",
                     Range::Quarter => "90 days",
                 };
-                if ui.selectable_label(self.history_range == range, short).clicked() {
-                    self.history_range = range;
-                }
-            }
-            ui.separator();
+                (range, short, 0)
+            });
+            segmented(ui, &mut self.history_range, &ranges);
             let selected =
                 self.history_app.as_ref().map_or("All traffic".to_string(), |a| a.display_name().to_string());
             egui::ComboBox::from_id_salt("history-app").selected_text(selected).width(180.0).show_ui(
@@ -166,19 +214,20 @@ impl NwlApp {
                     }
                 },
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button("Export CSV")
-                    .on_hover_text(if cfg!(target_arch = "wasm32") {
-                        "Download this range as CSV"
-                    } else {
-                        "Save this range as CSV in your Downloads folder"
-                    })
-                    .clicked()
-                {
-                    self.export_history(ui.ctx());
-                }
-            });
+            if self.history_app.is_some() && icon_button(ui, "×", "Back to all traffic").clicked() {
+                self.history_app = None;
+            }
+            if ui
+                .button("Export CSV")
+                .on_hover_text(if cfg!(target_arch = "wasm32") {
+                    "Download this range as CSV"
+                } else {
+                    "Save this range as CSV in your Downloads folder"
+                })
+                .clicked()
+            {
+                self.export_history(ui.ctx());
+            }
         });
         self.sync_history_query();
         let Some(view) = view.filter(|v| v.range == self.history_range) else {
@@ -190,23 +239,18 @@ impl NwlApp {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.strong(format!("{}:", self.history_range.label()));
-            ui.label(RichText::new(format!("↓ {}", format_bytes(down))).color(col_down()));
-            ui.label(RichText::new(format!("↑ {}", format_bytes(up))).color(col_up()));
+            ui.label(RichText::new(format!("↓ {}", format_bytes(down))).color(ink(col_down())));
+            ui.label(RichText::new(format!("↑ {}", format_bytes(up))).color(ink(col_up())));
             ui.weak(format!("· one point per {}", step_label(view.step_secs)));
         });
         let step = view.step_secs;
         let to_points = |pick: fn(&nwl_core::history::Point) -> u64| -> Vec<[f64; 2]> {
             view.points.iter().map(|p| [p.t as f64, pick(p) as f64]).collect()
         };
-        Plot::new("history")
-            .show_background(false)
-            .show_grid([false, true])
-            .height(220.0)
-            .allow_drag(false)
-            .allow_zoom(false)
-            .allow_scroll(false)
-            .include_y(0.0)
-            .y_axis_formatter(|m, _| if m.value <= 0.0 { "0".into() } else { format_bytes(m.value as u64) })
+        graph("history", 220.0)
+            .y_grid_spacer(nice_grid(5.0))
+            .y_axis_min_width(56.0)
+            .y_axis_formatter(|m, _| if m.value <= 0.0 { "0".into() } else { short_bytes(m.value as u64) })
             .x_axis_formatter(move |m, _| local_time_label(m.value as i64, step))
             .label_formatter(move |h| match h {
                 egui_plot::HoverPosition::NearDataPoint { plot_name, position, .. } => Some(format!(
@@ -220,54 +264,18 @@ impl NwlApp {
                 p.line(Line::new("Download", to_points(|p| p.down)).color(col_down()).fill(0.0).width(1.6));
                 p.line(Line::new("Upload", to_points(|p| p.up)).color(col_up()).fill(0.0).width(1.6));
             });
+        skip_dragged(ui.ctx());
         if self.history_app.is_some() || view.apps.is_empty() {
             return;
         }
         ui.add_space(6.0);
         ui.weak("Click an app to see its own history.");
-        let grand = view.apps.iter().map(|a| a.up + a.down).sum::<u64>().max(1);
-        let mut pick: Option<AppId> = None;
-        // Plain text, so a click anywhere on a row selects that app.
-        ui.style_mut().interaction.selectable_labels = false;
-        TableBuilder::new(ui)
-            .id_salt("history-apps")
-            .striped(true)
-            .sense(egui::Sense::click())
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::remainder().at_least(220.0).clip(true))
-            .columns(Column::exact(100.0), 3)
-            .column(Column::exact(160.0))
-            .header(22.0, |mut h| {
-                for t in ["APPLICATION", "DOWNLOAD", "UPLOAD", "TOTAL", "SHARE"] {
-                    h.col(|ui| {
-                        ui.weak(RichText::new(t).small().strong());
-                    });
-                }
-            })
-            .body(|mut body| {
-                for a in view.apps.iter().take(50) {
-                    body.row(44.0, |mut row| {
-                        row.col(|ui| app_cell(ui, &a.name, &a.app.0, false, None, &icons));
-                        row.col(|ui| {
-                            ui.monospace(format_bytes(a.down));
-                        });
-                        row.col(|ui| {
-                            ui.monospace(format_bytes(a.up));
-                        });
-                        row.col(|ui| {
-                            ui.label(RichText::new(format_bytes(a.down + a.up)).monospace().strong());
-                        });
-                        row.col(|ui| {
-                            let share = (a.down + a.up) as f32 / grand as f32;
-                            ui.add(egui::ProgressBar::new(share).desired_width(140.0).fill(col_accent()));
-                        });
-                        if row.response().clicked() {
-                            pick = Some(a.app.clone());
-                        }
-                    });
-                }
-            });
-        if let Some(app) = pick {
+        let rows: Vec<AppTotal> = view
+            .apps
+            .iter()
+            .map(|a| AppTotal { app: a.app.clone(), name: a.name.clone(), down: a.down, up: a.up })
+            .collect();
+        if let Some(app) = totals_table(ui, "history-apps", &rows, &icons) {
             self.history_app = Some(app);
         }
     }

@@ -4,12 +4,15 @@
 //!
 //! Each tab and dialog lives in its own module; they add `impl NwlApp`
 //! blocks, so they share the app's state directly:
-//! * `apps`: Applications and the limit dialog;
+//! * `header`: what surrounds the tabs: status, graph, notices, shortcuts;
+//! * `apps`: Applications, with the limit and data-cap dialogs;
+//! * `detail`: one app's details;
 //! * `connections`: connections, remote hosts and connection actions;
 //! * `rules`: rules, the rule form, presets, backup and restore;
 //! * `history`: History and Usage;
-//! * `dialogs`: settings, About, the new-app question, events;
-//! * `widgets`: small shared pieces (colors, app cells, quota bars, menus).
+//! * `events`: the event log;
+//! * `dialogs`: settings, About, the new-app question;
+//! * `widgets`: small shared pieces (colors, dialogs, app cells, menus).
 
 use crate::client::Client;
 use crate::data::{lock, Call, Request, Shared, HISTORY, SPARK};
@@ -30,13 +33,19 @@ use web_time::Instant;
 mod apps;
 mod check;
 mod connections;
+mod detail;
 mod dialogs;
+mod events;
+mod header;
 mod history;
 mod rules;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod ui_tests;
 mod widgets;
 
 use apps::*;
 use connections::*;
+use events::*;
 use rules::*;
 use widgets::*;
 
@@ -60,10 +69,33 @@ pub struct NwlApp {
     show_listening: bool,
     expanded: Option<AppId>,
     limit: Option<LimitDialog>,
-    form: RuleForm,
+    cap: Option<CapDialog>,
+    /// The rule form, while it is open.
+    form: Option<RuleForm>,
+    rule_filter: String,
+    /// The rule another view pointed to: scrolled to and outlined for a
+    /// moment.
+    shown_rule: Option<(u64, Instant)>,
     usage_days: usize,
-    show_notify_settings: bool,
+    show_settings: bool,
     show_about: bool,
+    show_shortcuts: bool,
+    show_graph: bool,
+    /// The getting-started card was dismissed.
+    welcomed: bool,
+    /// Notices hidden until the app restarts.
+    hidden_notices: std::collections::HashSet<String>,
+    event_filter: EventFilter,
+    event_search: String,
+    /// The newest event when the Events tab was last open; later ones count
+    /// as new.
+    seen_event: Option<u64>,
+    /// Put the cursor in the open tab's search box.
+    focus_search: bool,
+    /// Moving around with the keyboard: outline the focused control.
+    keyboard: bool,
+    /// Text size, as a zoom factor.
+    zoom: f32,
     /// The chosen theme (`"system"` or a theme id), and the palette applied.
     theme: String,
     applied_theme: &'static str,
@@ -87,6 +119,8 @@ pub struct NwlApp {
     startup_check: Option<Instant>,
     /// Whether the app starts at login.
     autostart: bool,
+    app_sort: Sort<AppCol>,
+    conn_sort: Sort<ConnCol>,
     /// Row order of the apps table last frame, and whether the pointer was
     /// over it: rows keep their place while the user aims at a button.
     app_order: Vec<AppId>,
@@ -106,6 +140,20 @@ impl NwlApp {
         poller: Sender<Request>,
         start_hidden: bool,
     ) -> Self {
+        let tray = {
+            let ctx = ctx.clone();
+            crate::tray::Tray::new(move || ctx.request_repaint())
+        };
+        Self::with_tray(client, data, poller, tray, start_hidden)
+    }
+
+    fn with_tray(
+        client: Client,
+        data: Shared,
+        poller: Sender<Request>,
+        tray: Option<crate::tray::Tray>,
+        start_hidden: bool,
+    ) -> Self {
         let _ = poller.send(Request::Usage(30));
         Self {
             client,
@@ -117,10 +165,26 @@ impl NwlApp {
             show_listening: false,
             expanded: None,
             limit: None,
-            form: RuleForm::default(),
+            cap: None,
+            form: None,
+            rule_filter: String::new(),
+            shown_rule: None,
             usage_days: 30,
-            show_notify_settings: false,
+            show_settings: false,
             show_about: false,
+            show_shortcuts: false,
+            show_graph: crate::prefs::load("graph").is_none_or(|v| v != "off"),
+            welcomed: crate::prefs::load("welcomed").is_some(),
+            hidden_notices: Default::default(),
+            event_filter: EventFilter::All,
+            event_search: String::new(),
+            seen_event: None,
+            focus_search: false,
+            keyboard: false,
+            zoom: crate::prefs::load("text-size")
+                .and_then(|v| v.parse().ok())
+                .filter(|z| (0.5..=3.0).contains(z))
+                .unwrap_or(1.0),
             theme: crate::theme::load(),
             applied_theme: "",
             icon_uris: Default::default(),
@@ -130,19 +194,32 @@ impl NwlApp {
             show_capabilities: false,
             history_range: Range::Day,
             history_app: None,
-            tray: {
-                let ctx = ctx.clone();
-                crate::tray::Tray::new(move || ctx.request_repaint())
-            },
+            tray,
             hidden: start_hidden,
             startup_check: start_hidden.then(Instant::now),
             autostart: crate::autostart::enabled(),
             quitting: false,
+            app_sort: load_app_sort(),
+            conn_sort: None,
             app_order: Vec::new(),
             freeze_order: false,
             conn_order: Vec::new(),
             freeze_conns: false,
         }
+    }
+
+    /// Opens an app's details in the Applications tab.
+    fn show_app(&mut self, app: AppId) {
+        self.tab = Tab::Apps;
+        self.app_filter.clear();
+        self.expanded = Some(app);
+    }
+
+    /// Opens the Rules tab at a rule.
+    fn show_rule(&mut self, id: u64) {
+        self.tab = Tab::Rules;
+        self.rule_filter.clear();
+        self.shown_rule = Some((id, Instant::now()));
     }
 
     /// Runs one API call in the background; the outcome shows as a toast and
@@ -173,158 +250,6 @@ impl NwlApp {
         self.act("POST", "/api/pause", Some(json!({ "paused": paused })), done);
     }
 
-    fn header(&mut self, ui: &mut Ui) {
-        let d = lock(&self.data);
-        let mut toggle_pause: Option<bool> = None;
-        let mut open_capabilities = false;
-        let mut set_metered: Option<(Option<bool>, String)> = None;
-        let mut new_theme: Option<String> = None;
-        ui.horizontal(|ui| {
-            let (logo, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
-            ui.painter().circle_filled(logo.center(), 11.0, col_accent());
-            let chevron = [
-                logo.center() + egui::vec2(-5.0, 3.0),
-                logo.center() + egui::vec2(0.0, -3.0),
-                logo.center() + egui::vec2(5.0, 3.0),
-            ];
-            ui.painter().add(egui::Shape::line(chevron.to_vec(), Stroke::new(2.5, col_on_accent())));
-            ui.label(RichText::new("NattoWok Limiter").strong().size(18.0));
-            ui.add_space(10.0);
-            let (text, color) = match (&d.status, d.connected) {
-                (_, false) if d.error.as_deref().is_some_and(crate::client::needs_sign_in) => {
-                    ("Signed out".to_string(), col_bad())
-                }
-                (_, false) => ("Disconnected".to_string(), col_bad()),
-                (Some(s), true) => {
-                    let e = &s.enforcement;
-                    let demo = if e.monitor.starts_with("simulated") { "Demo · " } else { "" };
-                    if e.error.is_some() {
-                        (format!("{demo}Enforcement error"), col_bad())
-                    } else if e.paused {
-                        (format!("{demo}Paused: nothing is blocked or limited"), col_accent())
-                    } else if !e.enforcing {
-                        (format!("{demo}Monitor only"), col_accent())
-                    } else if e.monitoring_error.is_some() {
-                        (format!("{demo}Enforcing · traffic monitoring failed"), col_accent())
-                    } else if !e.gaps.is_empty() {
-                        let n =
-                            e.gaps.iter().map(|g| g.rule).collect::<std::collections::BTreeSet<_>>().len();
-                        let rules = if n == 1 { "1 rule".to_string() } else { format!("{n} rules") };
-                        (format!("{demo}Enforcing · {rules} not fully applied"), col_accent())
-                    } else if e.applied_at.is_none() {
-                        (format!("{demo}Starting enforcement…"), col_accent())
-                    } else {
-                        (format!("{demo}Enforcing"), col_ok())
-                    }
-                }
-                (None, true) => ("Connecting…".to_string(), col_accent()),
-            };
-            let pill = crate::theme::pill(ui, text, color, true)
-                .interact(egui::Sense::click())
-                .on_hover_text("What blocking, limiting and monitoring can do on this computer");
-            if pill.clicked() && d.connected {
-                open_capabilities = true;
-            }
-            if let Some(s) = d.session.as_ref().filter(|s| d.connected && s.role != Role::Admin) {
-                let (what, hint) = if s.role == Role::Member {
-                    ("member", "You can watch, and add or change blocks, limits and quotas on your own account's traffic")
-                } else {
-                    ("watching only", "You can watch; an administrator can let your account do more")
-                };
-                crate::theme::pill(ui, format!("{} · {what}", s.user), col_accent(), false).on_hover_text(hint);
-            }
-            let admin = d.is_admin();
-            if let Some(s) = d.status.as_ref().filter(|s| admin && d.connected && s.enforcement.enforcing) {
-                let paused = s.enforcement.paused;
-                let (label, hint) = if paused {
-                    ("Resume rules", "Apply all blocks, limits and quotas again")
-                } else {
-                    ("Pause rules", "Stop blocking and limiting until you resume (traffic is still counted)")
-                };
-                if ui.small_button(label).on_hover_text(hint).clicked() {
-                    toggle_pause = Some(!paused);
-                }
-            }
-            if let Some(net) = d.overview.as_ref().map(|o| &o.network).filter(|_| admin && d.connected) {
-                if let Some(choice) = network_menu(ui, net) {
-                    set_metered = Some((choice, net.name.clone().unwrap_or_else(|| "this network".into())));
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Notifications and startup are the desktop app's; a browser tab has neither.
-                let desktop = cfg!(not(target_arch = "wasm32"));
-                if desktop && ui.button("⚙").on_hover_text("Settings: notifications and startup").clicked()
-                {
-                    self.show_notify_settings = !self.show_notify_settings;
-                }
-                if let Some(choice) = theme_menu(ui, &self.theme) {
-                    new_theme = Some(choice);
-                }
-                ui.add_space(6.0);
-                if let Some(o) = &d.overview {
-                    let s = &o.system;
-                    total(ui, "SESSION", format_bytes(s.total_up + s.total_down), ui.visuals().text_color());
-                    total(ui, "↑ UPLOAD", rate(s.rate_up), col_up());
-                    total(ui, "↓ DOWNLOAD", rate(s.rate_down), col_down());
-                }
-            });
-        });
-        drop(d);
-        if open_capabilities {
-            self.show_capabilities = true;
-            lock(&self.data).capabilities = None;
-            let _ = self.poller.send(Request::Capabilities);
-        }
-        if let Some(paused) = toggle_pause {
-            self.set_paused(paused);
-        }
-        if let Some(choice) = new_theme {
-            if let Err(e) = crate::theme::save(&choice) {
-                lock(&self.data).toast = Some((e, false, Instant::now()));
-            }
-            self.theme = choice;
-        }
-        if let Some((metered, name)) = set_metered {
-            let done = match metered {
-                Some(true) => format!("{name} is treated as metered"),
-                Some(false) => format!("{name} is treated as not metered"),
-                None => format!("{name}: metered as detected"),
-            };
-            self.act("PUT", "/api/network", Some(json!({ "metered": metered })), &done);
-        }
-    }
-
-    fn graph(&self, ui: &mut Ui) {
-        let d = lock(&self.data);
-        let n = d.system.len();
-        let points = |pick: fn(&(u64, u64)) -> u64| -> Vec<[f64; 2]> {
-            d.system.iter().enumerate().map(|(i, s)| [i as f64 - n as f64 + 1.0, pick(s) as f64]).collect()
-        };
-        Plot::new("system")
-            .height(150.0)
-            .show_background(false)
-            .show_grid([false, true])
-            .allow_drag(false)
-            .allow_zoom(false)
-            .allow_scroll(false)
-            .include_x(-(HISTORY as f64))
-            .include_x(0.0)
-            .include_y(0.0)
-            .show_x(false)
-            .y_axis_formatter(|m, _| if m.value <= 0.0 { "0".into() } else { rate(m.value as u64) })
-            .x_axis_formatter(|m, _| format!("{}s", -m.value as i64))
-            .label_formatter(|h| match h {
-                egui_plot::HoverPosition::NearDataPoint { plot_name, position, .. } => {
-                    Some(format!("{plot_name}: {}\n{} s ago", rate(position.y as u64), -position.x as i64))
-                }
-                _ => None,
-            })
-            .show(ui, |p| {
-                p.line(Line::new("Download", points(|s| s.1)).color(col_down()).fill(0.0).width(1.6));
-                p.line(Line::new("Upload", points(|s| s.0)).color(col_up()).fill(0.0).width(1.6));
-            });
-    }
-
     /// The open tab's content, or help when the daemon isn't answering.
     fn tab_content(&mut self, ui: &mut Ui) {
         let (connected, error) = {
@@ -338,9 +263,7 @@ impl NwlApp {
             }
         }
         match self.tab {
-            Tab::Apps => {
-                egui::ScrollArea::vertical().id_salt("apps-scroll").show(ui, |ui| self.apps_tab(ui)).inner
-            }
+            Tab::Apps => self.apps_tab(ui),
             Tab::Connections => self.connections_tab(ui),
             Tab::Rules => self.rules_tab(ui),
             Tab::History => {
@@ -430,113 +353,6 @@ impl NwlApp {
             });
         });
     }
-
-    fn tabs(&mut self, ui: &mut Ui) {
-        let d = lock(&self.data);
-        let counts = [
-            (Tab::Apps, "Applications", d.apps().len()),
-            (
-                Tab::Connections,
-                "Connections",
-                d.connections.iter().filter(|c| c.conn.key.remote.is_some()).count(),
-            ),
-            (Tab::Rules, "Rules", d.rules.len()),
-            (Tab::History, "History", 0),
-            (Tab::Usage, "Usage", 0),
-            (Tab::Events, "Events", d.events.len()),
-        ];
-        drop(d);
-        // A segmented control: the open tab is an accent-colored pill.
-        let p = crate::theme::current();
-        egui::Frame::new().fill(p.surface).corner_radius(10).inner_margin(egui::Margin::same(3)).show(
-            ui,
-            |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (tab, label, count) in counts {
-                        let selected = self.tab == tab;
-                        let fg = if selected { p.on_accent } else { p.text };
-                        let mut job = egui::text::LayoutJob::default();
-                        let format = |size: f32, color: Color32| egui::TextFormat {
-                            font_id: egui::FontId::proportional(size),
-                            color,
-                            valign: egui::Align::Center,
-                            ..Default::default()
-                        };
-                        job.append(label, 0.0, format(14.0, fg));
-                        if count > 0 {
-                            let weak = if selected { p.on_accent.gamma_multiply(0.75) } else { p.weak };
-                            job.append(&count.to_string(), 7.0, format(12.0, weak));
-                        }
-                        let button = egui::Button::new(job)
-                            .fill(if selected { p.accent } else { Color32::TRANSPARENT })
-                            .stroke(Stroke::NONE)
-                            .corner_radius(8)
-                            .min_size(egui::vec2(0.0, 28.0));
-                        if ui.add(button).clicked() {
-                            self.tab = tab;
-                        }
-                    }
-                });
-            },
-        );
-    }
-
-    fn footer(&mut self, ui: &mut Ui) {
-        let mut open_in_browser = false;
-        self.footer_line(ui, &mut open_in_browser);
-        #[cfg(not(target_arch = "wasm32"))]
-        if open_in_browser {
-            match self.client.dashboard_link() {
-                Ok(url) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
-                Err(e) => {
-                    lock(&self.data).toast =
-                        Some((format!("Couldn't open the dashboard: {e}"), false, Instant::now()))
-                }
-            }
-        }
-    }
-
-    fn footer_line(&mut self, ui: &mut Ui, open_in_browser: &mut bool) {
-        let d = lock(&self.data);
-        ui.horizontal(|ui| {
-            match &d.status {
-                Some(s) => ui.weak(format!(
-                    "nwld v{} · {} · {} · {}",
-                    s.version,
-                    s.enforcement.monitor,
-                    s.enforcement.enforcer,
-                    self.client.base()
-                )),
-                None => ui.weak(self.client.base()),
-            };
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.link("About").clicked() {
-                    self.show_about = !self.show_about;
-                }
-                if !cfg!(target_arch = "wasm32")
-                    && ui
-                        .link("Open in browser")
-                        .on_hover_text("The same dashboard in your web browser")
-                        .clicked()
-                {
-                    *open_in_browser = true;
-                }
-                // DB-IP's free databases ask for a credit where their data shows.
-                if d.status.as_ref().is_some_and(|s| s.geoip.iter().any(|f| f.contains("dbip"))) {
-                    ui.hyperlink_to(RichText::new("IP geolocation by DB-IP").small(), "https://db-ip.com");
-                }
-            });
-        });
-        if let Some(s) = &d.status {
-            if let Some(e) = &s.enforcement.error {
-                ui.colored_label(col_bad(), format!("Enforcement failed: {e}"));
-            }
-            for w in &s.enforcement.warnings {
-                ui.colored_label(col_accent(), w);
-            }
-        }
-    }
 }
 
 /// The apps offered in the tray: every app with a one-click block or limit
@@ -572,7 +388,7 @@ impl NwlApp {
     fn quick_action(&self, target: &crate::actions::Target, action: &crate::actions::QuickAction) {
         if !lock(&self.data).is_admin() {
             let note = "Only an administrator can do this; your own rules are in the Rules tab";
-            lock(&self.data).toast = Some((note.into(), false, Instant::now()));
+            self.report(Err(note.into()));
             return;
         }
         if let Some(r) = crate::actions::request(target, action) {
@@ -673,6 +489,13 @@ impl eframe::App for NwlApp {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.show(ui);
+    }
+}
+
+impl NwlApp {
+    /// One frame of the window.
+    fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         // The chosen theme (or the system's light/dark one), applied on change.
         let system_dark = ctx.system_theme().is_none_or(|t| t == egui::Theme::Dark);
@@ -680,6 +503,10 @@ impl eframe::App for NwlApp {
         if palette.id != self.applied_theme {
             crate::theme::apply(&ctx, &palette);
             self.applied_theme = palette.id;
+            // Once at the start; later the settings (or Ctrl and +/-) change it.
+            if ctx.zoom_factor() != self.zoom {
+                ctx.set_zoom_factor(self.zoom);
+            }
         }
         // Hand newly fetched app icons to egui's image loaders.
         {
@@ -691,74 +518,51 @@ impl eframe::App for NwlApp {
                 }
             }
         }
-        let bar = |margin: egui::Margin| {
+        self.shortcuts(&ctx);
+        // Less margin where every point counts.
+        let narrow = ui.available_width() < 600.0;
+        let side = if narrow { 8 } else { 14 };
+        let bar = |y: i8| {
             egui::Frame::new()
                 .fill(palette.panel)
                 .stroke(Stroke::new(1.0, palette.border))
-                .inner_margin(margin)
+                .inner_margin(egui::Margin::symmetric(side + 2, y))
         };
-        egui::Panel::top("header").frame(bar(egui::Margin::symmetric(16, 10))).show(ui, |ui| {
-            self.header(ui);
-        });
-        egui::Panel::bottom("footer").frame(bar(egui::Margin::symmetric(16, 6))).show(ui, |ui| {
-            self.footer(ui);
-        });
-        let page = egui::Frame::new().fill(palette.bg).inner_margin(egui::Margin::same(14));
+        egui::Panel::top("header").frame(bar(9)).show(ui, |ui| self.header(ui));
+        egui::Panel::bottom("footer").frame(bar(4)).show(ui, |ui| self.footer(ui));
+        let page = egui::Frame::new().fill(palette.bg).inner_margin(egui::Margin::same(side));
         egui::CentralPanel::default().frame(page).show(ui, |ui| {
-            crate::theme::card()
-                .inner_margin(egui::Margin { left: 6, right: 12, top: 10, bottom: 6 })
-                .show(ui, |ui| self.graph(ui));
-            ui.add_space(12.0);
+            if lock(&self.data).connected {
+                self.notices(ui);
+                crate::theme::card()
+                    .inner_margin(egui::Margin { left: 8, right: 10, top: 8, bottom: 6 })
+                    .show(ui, |ui| self.traffic(ui));
+                ui.add_space(10.0);
+            }
             self.tabs(ui);
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             self.sync_history_query();
-            crate::theme::card().show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                self.tab_content(ui);
-            });
+            crate::theme::card().inner_margin(egui::Margin::same(if narrow { 8 } else { 12 })).show(
+                ui,
+                |ui| {
+                    ui.set_min_size(ui.available_size());
+                    self.tab_content(ui);
+                },
+            );
         });
+        self.rule_form_window(&ctx);
         self.limit_window(&ctx);
-        self.notify_window(&ctx);
+        self.cap_window(&ctx);
+        self.settings_window(&ctx);
         self.about_window(&ctx);
+        self.shortcuts_window(&ctx);
         self.import_window(&ctx);
         self.presets_window(&ctx);
         self.tester_window(&ctx);
         self.capabilities_window(&ctx);
         self.prompt_window(&ctx);
-
-        let (toast, undo) = {
-            let d = lock(&self.data);
-            let undo = d.toast_undo.clone().filter(|(at, _)| Some(*at) == d.toast.as_ref().map(|t| t.2));
-            (d.toast.clone(), undo.map(|(_, call)| call))
-        };
-        if let Some((text, ok, at)) = toast {
-            // Undoable toasts stay a little longer.
-            let shown = Duration::from_secs(if undo.is_some() { 7 } else { 4 });
-            if at.elapsed() < shown {
-                egui::Area::new(egui::Id::new("toast"))
-                    .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -48.0])
-                    .show(&ctx, |ui| {
-                        egui::Frame::popup(ui.style()).corner_radius(10).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let color = if ok { col_ok() } else { col_bad() };
-                                let (dot, _) =
-                                    ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                                ui.painter().circle_filled(dot.center(), 4.0, color);
-                                ui.label(text);
-                                if let Some(call) = &undo {
-                                    if ui.button(RichText::new("Undo").strong()).clicked() {
-                                        let _ = self.poller.send(Request::Call(call.clone()));
-                                        let mut d = lock(&self.data);
-                                        d.toast = None;
-                                        d.toast_undo = None;
-                                    }
-                                }
-                            });
-                        });
-                    });
-                ctx.request_repaint_after(Duration::from_millis(250));
-            }
-        }
+        self.toast(&ctx);
+        self.focus_ring(&ctx);
     }
 }
 

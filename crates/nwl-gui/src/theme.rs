@@ -64,7 +64,7 @@ pub const DAYLIGHT: Palette = Palette {
     border: rgb(0xdcdfe5),
     text: rgb(0x1d2127),
     weak: rgb(0x6b7280),
-    accent: rgb(0xd97706),
+    accent: rgb(0xb85c00),
     on_accent: rgb(0xffffff),
     down: rgb(0x2563eb),
     up: rgb(0xdb2777),
@@ -117,7 +117,7 @@ pub const SAKURA: Palette = Palette {
     surface: rgb(0xf6e6ec),
     border: rgb(0xedd3dd),
     text: rgb(0x3a2730),
-    weak: rgb(0x8e7280),
+    weak: rgb(0x836775),
     accent: rgb(0xdb2777),
     on_accent: rgb(0xffffff),
     down: rgb(0x7c3aed),
@@ -135,7 +135,7 @@ pub const PAPER: Palette = Palette {
     surface: rgb(0xebe3d4),
     border: rgb(0xddd1bd),
     text: rgb(0x382f26),
-    weak: rgb(0x85786a),
+    weak: rgb(0x766a5d),
     accent: rgb(0xb45309),
     on_accent: rgb(0xffffff),
     down: rgb(0x1d4ed8),
@@ -252,13 +252,14 @@ pub fn style(p: &Palette) -> egui::Style {
     s.button_padding = egui::vec2(10.0, 4.0);
     s.window_margin = Margin::same(14);
     s.menu_margin = Margin::same(8);
-    s.interact_size.y = 22.0;
+    s.interact_size.y = 26.0;
+    s.scroll = egui::style::ScrollStyle::thin();
 
     style.text_styles = [
         (TextStyle::Heading, FontId::new(20.0, FontFamily::Proportional)),
         (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
         (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
-        (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
+        (TextStyle::Small, FontId::new(12.0, FontFamily::Proportional)),
         (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
     ]
     .into();
@@ -276,20 +277,17 @@ pub fn card() -> egui::Frame {
 }
 
 /// A small rounded label, tinted with `color`.
-pub fn pill(ui: &mut egui::Ui, text: impl Into<String>, color: Color32, dot: bool) -> egui::Response {
+pub fn pill(ui: &mut egui::Ui, text: impl Into<String>, color: Color32) -> egui::Response {
     let p = current();
+    let fill = tint(color);
     egui::Frame::new()
-        .fill(mix(p.panel, color, if p.dark { 0.16 } else { 0.12 }))
+        .fill(fill)
         .stroke(Stroke::new(1.0, mix(p.panel, color, 0.45)))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(10, 3))
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if dot {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 3.5, color);
-            }
-            ui.label(egui::RichText::new(text.into()).color(color).strong());
+            let text = egui::RichText::new(text.into()).color(ink(color, fill)).strong();
+            ui.add(egui::Label::new(text).selectable(false));
         })
         .response
 }
@@ -309,71 +307,62 @@ pub fn swatch(ui: &mut egui::Ui, p: &Palette) {
 
 /// The saved theme choice (`"system"` if none).
 pub fn load() -> String {
-    #[cfg(target_arch = "wasm32")]
-    {
-        web_sys::window()
-            .and_then(|w| w.local_storage().ok().flatten())
-            .and_then(|s| s.get_item("nattowok-theme").ok().flatten())
-            .unwrap_or_else(|| SYSTEM.into())
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        crate::notify::config_dir()
-            .and_then(|d| std::fs::read_to_string(d.join("theme")).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| SYSTEM.into())
-    }
+    crate::prefs::load("theme").unwrap_or_else(|| SYSTEM.into())
 }
 
 /// Remembers the theme choice.
 pub fn save(choice: &str) -> Result<(), String> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let storage = web_sys::window()
-            .and_then(|w| w.local_storage().ok().flatten())
-            .ok_or("the browser has no local storage")?;
-        storage.set_item("nattowok-theme", choice).map_err(|e| format!("saving the theme: {e:?}"))
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let dir = crate::notify::config_dir().ok_or("no configuration directory")?;
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("theme"), choice).map_err(|e| format!("saving the theme: {e}"))
-    }
+    crate::prefs::save("theme", choice)
+}
+
+/// WCAG contrast ratio between two colors (1 to 21).
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let lum = |c: Color32| {
+        let ch = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+    };
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// `color` for text on `on`: moved towards the text color until it reads
+/// well (4.5:1, WCAG AA). Graph lines and fills use the plain color.
+pub fn ink(color: Color32, on: Color32) -> Color32 {
+    let text = current().text;
+    (0..=10).map(|i| mix(color, text, i as f32 / 10.0)).find(|c| contrast(*c, on) >= 4.5).unwrap_or(text)
+}
+
+/// A light tint of `color` on cards, for badges, banners and selected rows.
+pub fn tint(color: Color32) -> Color32 {
+    let p = current();
+    mix(p.panel, color, if p.dark { 0.16 } else { 0.12 })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// WCAG relative luminance contrast between two colors.
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let lum = |c: Color32| {
-            let ch = |v: u8| {
-                let v = v as f32 / 255.0;
-                if v <= 0.03928 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
-        };
-        let (x, y) = (lum(a), lum(b));
-        (x.max(y) + 0.05) / (x.min(y) + 0.05)
-    }
-
     #[test]
     fn themes_are_readable() {
         for p in THEMES {
             assert!(contrast(p.text, p.bg) >= 7.0, "{}: body text", p.id);
             assert!(contrast(p.text, p.panel) >= 7.0, "{}: text on cards", p.id);
-            assert!(contrast(p.weak, p.panel) >= 3.0, "{}: secondary text", p.id);
-            assert!(contrast(p.on_accent, p.accent) >= 3.0, "{}: text on accent buttons", p.id);
+            assert!(contrast(p.weak, p.panel) >= 4.5, "{}: secondary text", p.id);
+            assert!(contrast(p.on_accent, p.accent) >= 4.5, "{}: text on accent buttons", p.id);
             for (what, c) in [("download", p.down), ("upload", p.up), ("ok", p.ok), ("bad", p.bad)] {
                 assert!(contrast(c, p.panel) >= 3.0, "{}: {what} color on cards", p.id);
             }
+        }
+        // Colored text on cards and tinted badges, whatever the theme.
+        for color in [NATTO.accent, NATTO.bad, NATTO.ok, NATTO.down] {
+            assert!(contrast(ink(color, tint(color)), tint(color)) >= 4.5);
         }
         let ids: std::collections::HashSet<_> = THEMES.iter().map(|p| p.id).collect();
         assert_eq!(ids.len(), THEMES.len());

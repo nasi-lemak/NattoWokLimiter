@@ -1,154 +1,272 @@
-//! Windows over the app: notification and startup settings, About, the
-//! new-app question, and the event log tab.
+//! Dialogs that belong to no tab: settings, About, and the question about a
+//! new app.
 
 use super::*;
 
+/// Text sizes offered in the settings, as zoom factors.
+const TEXT_SIZES: [(u32, &str, usize); 4] =
+    [(90, "Small", 0), (100, "Normal", 0), (115, "Large", 0), (135, "Larger", 0)];
+
 impl NwlApp {
-    pub(super) fn notify_window(&mut self, ctx: &egui::Context) {
-        if !self.show_notify_settings {
+    pub(super) fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
             return;
         }
         let mut open = true;
+        open &= dialog(ctx, "settings", "Settings", 560.0, false, |ui| {
+            self.daemon_settings(ui);
+            // Notifications and startup are the desktop app's; a browser tab
+            // has neither.
+            if cfg!(not(target_arch = "wasm32")) {
+                self.desktop_settings(ui);
+            }
+            heading(ui, "Appearance");
+            ui.horizontal(|ui| {
+                ui.label("Theme");
+                let mut theme = self.theme.clone();
+                let name = crate::theme::THEMES
+                    .iter()
+                    .find(|p| p.id == theme)
+                    .map_or("Match the system", |p| p.name);
+                egui::ComboBox::from_id_salt("settings-theme").width(180.0).selected_text(name).show_ui(
+                    ui,
+                    |ui| {
+                        ui.selectable_value(&mut theme, crate::theme::SYSTEM.to_string(), "Match the system");
+                        for p in crate::theme::THEMES {
+                            ui.selectable_value(&mut theme, p.id.to_string(), p.name);
+                        }
+                    },
+                );
+                if theme != self.theme {
+                    self.set_theme(theme);
+                }
+            });
+            ui.horizontal(|ui| {
+                // As tall as the choices, so the words line up.
+                ui.set_min_height(34.0);
+                ui.label("Text size");
+                let mut size = (self.zoom * 100.0).round() as u32;
+                if segmented(ui, &mut size, &TEXT_SIZES) {
+                    self.zoom = size as f32 / 100.0;
+                    ui.ctx().set_zoom_factor(self.zoom);
+                    self.report(crate::prefs::save("text-size", &self.zoom.to_string()));
+                }
+            });
+        });
+        self.show_settings = open;
+    }
+
+    /// Asking about new apps, and who else may use the dashboard: the
+    /// daemon's settings, an administrator's.
+    fn daemon_settings(&mut self, ui: &mut Ui) {
+        let (settings, unix_accounts) = {
+            let d = lock(&self.data);
+            let settings = d.settings.clone().filter(|_| d.is_admin() && d.connected);
+            (settings, d.session.as_ref().is_some_and(|s| s.uid.is_some()))
+        };
+        let Some(before) = settings else { return };
+        let mut s = before.clone();
+        heading(ui, "New apps");
+        checkbox(ui, &mut s.ask_new_apps, RichText::new("Ask before new apps use the network").strong());
+        ui.weak(
+            "An app using the network for the first time is blocked until you allow it. It is noticed \
+             within a second, so its very first packets may get through.",
+        );
+        if s.ask_new_apps {
+            ui.indent("ask-system", |ui| {
+                checkbox(ui, &mut s.ask_system_services, "Also ask about system services").on_hover_text(
+                    "Programs run by the system (root or system accounts; on Windows, programs in the \
+                     Windows folder).",
+                );
+                if s.ask_system_services {
+                    ui.colored_label(
+                        ink(col_accent()),
+                        "⚠ Holding the network service, time sync or the DNS resolver until you answer can \
+                         take this computer offline.",
+                    );
+                }
+            });
+        }
+        heading(ui, "Other accounts on this computer");
+        checkbox(ui, &mut s.local_viewers, "May watch").on_hover_text(
+            "See apps, connections, traffic and rules, without changing anything. \
+             What apps connect to is private: off unless you turn it on.",
+        );
+        // Per-account rules need accounts the firewall can tell apart (Unix:
+        // the session has a uid).
+        if unix_accounts {
+            checkbox(ui, &mut s.local_members, "May manage their own traffic").on_hover_text(
+                "Watch, and add or change blocks, limits and quotas that cover only their own account's \
+                 traffic (at most 20 rules each). They can't allow anything or change your rules.",
+            );
+        }
+        let done = if s.ask_new_apps != before.ask_new_apps {
+            if s.ask_new_apps {
+                "New apps will wait for your answer"
+            } else {
+                "New apps are allowed"
+            }
+        } else if s.ask_system_services != before.ask_system_services {
+            if s.ask_system_services {
+                "System services will wait for your answer too"
+            } else {
+                "System services are allowed"
+            }
+        } else if (s.local_viewers, s.local_members) != (before.local_viewers, before.local_members) {
+            match (s.local_viewers, s.local_members) {
+                (_, true) => "Other accounts can manage their own traffic",
+                (true, false) => "Other accounts can watch",
+                (false, false) => "Only administrators can use the dashboard",
+            }
+        } else {
+            return;
+        };
+        self.act("PUT", "/api/settings", serde_json::to_value(&s).ok(), done);
+    }
+
+    /// Notifications and starting at login.
+    fn desktop_settings(&mut self, ui: &mut Ui) {
         let (mut settings, error) = {
             let d = lock(&self.data);
             (d.notify.clone(), d.notify_error.clone())
         };
         let before = settings.clone();
-        let mut test = false;
         let mut autostart = self.autostart;
-        egui::Window::new("Settings")
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .anchor(egui::Align2::RIGHT_TOP, [-12.0, 56.0])
-            .show(ctx, |ui| {
-                ui.heading("Notifications");
-                ui.checkbox(&mut settings.enabled, RichText::new("Show desktop notifications").strong());
-                ui.add_enabled_ui(settings.enabled, |ui| {
-                    ui.indent("kinds", |ui| {
-                        ui.checkbox(&mut settings.new_app, "An app uses the network for the first time");
-                        ui.checkbox(&mut settings.traffic_spike, "An app moves far more data than usual");
-                        ui.checkbox(&mut settings.quota_warning, "A quota passes 80%");
-                        ui.checkbox(
-                            &mut settings.quota_exhausted,
-                            "A quota is used up and its traffic blocked",
-                        );
-                        ui.checkbox(&mut settings.enforcement, "Rules stop (or start again) being applied");
-                        ui.checkbox(
-                            &mut settings.network,
-                            "You join a metered network, or network rules switch",
-                        );
-                        ui.checkbox(
-                            &mut settings.program_changed,
-                            "An app's program changes (updated or replaced)",
-                        );
-                    });
-                });
-                ui.add_space(4.0);
-                ui.weak("Only events from now on; past events stay in the Events tab.");
-                if let Some(e) = &error {
-                    ui.colored_label(col_bad(), format!("Notification service: {e}"));
-                }
-                if ui.button("Send a test notification").clicked() {
-                    test = true;
-                }
-                ui.separator();
-                ui.heading("Startup");
-                ui.checkbox(&mut autostart, RichText::new("Start NattoWok Limiter when I log in").strong());
-                ui.weak("It starts in the tray. Without a tray, the window opens.");
+        heading(ui, "Notifications");
+        checkbox(ui, &mut settings.enabled, RichText::new("Show desktop notifications").strong());
+        ui.add_enabled_ui(settings.enabled, |ui| {
+            ui.indent("kinds", |ui| {
+                checkbox(ui, &mut settings.new_app, "An app uses the network for the first time");
+                checkbox(ui, &mut settings.traffic_spike, "An app moves far more data than usual");
+                checkbox(ui, &mut settings.quota_warning, "A quota passes 80%");
+                checkbox(ui, &mut settings.quota_exhausted, "A quota is used up");
+                checkbox(ui, &mut settings.enforcement, "Rules stop (or start again) being applied");
+                checkbox(ui, &mut settings.network, "You join a metered network, or network rules switch");
+                checkbox(ui, &mut settings.program_changed, "An app's program changes (updated or replaced)");
             });
+        });
+        ui.weak("Only events from now on; past events stay in the Events tab.");
+        if let Some(e) = &error {
+            ui.colored_label(ink(col_bad()), format!("⚠ Notification service: {e}"));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if ui.button("Send a test notification").clicked() {
+            let result = crate::notify::show("NattoWok Limiter", "Notifications are working.");
+            lock(&self.data).notify_error = result.err();
+        }
+        heading(ui, "Startup");
+        checkbox(ui, &mut autostart, "Start NattoWok Limiter when I log in");
+        ui.weak("It starts in the tray. Without a tray, the window opens.");
         if autostart != self.autostart {
             match crate::autostart::set(autostart) {
                 Ok(()) => self.autostart = autostart,
-                Err(e) => lock(&self.data).toast = Some((e, false, Instant::now())),
+                Err(e) => self.report(Err(e)),
             }
         }
         if settings != before {
             let saved = settings.save();
-            let mut d = lock(&self.data);
-            d.notify = settings;
-            if let Err(e) = saved {
-                d.toast = Some((e, false, Instant::now()));
-            }
+            lock(&self.data).notify = settings;
+            self.report(saved);
         }
-        if test {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let result = crate::notify::show("NattoWok Limiter", "Notifications are working.");
-                lock(&self.data).notify_error = result.err();
-            }
-        }
-        self.show_notify_settings = open;
     }
 
     /// Name, version, copyright, license and where the source is.
     pub(super) fn about_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_about;
-        egui::Window::new("About NattoWok Limiter")
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.heading(format!("NattoWok Limiter {}", env!("CARGO_PKG_VERSION")));
-                ui.label("See which apps use your network, then block, limit or cap them.");
-                ui.add_space(6.0);
-                for line in nwl_core::NOTICE.lines() {
-                    ui.label(line);
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.hyperlink_to("Source code", nwl_core::SOURCE);
-                    ui.label("·");
-                    ui.hyperlink_to("License text", "https://www.gnu.org/licenses/gpl-3.0.html");
-                });
+        if !self.show_about {
+            return;
+        }
+        self.show_about = dialog(ctx, "about", "About NattoWok Limiter", 480.0, false, |ui| {
+            ui.strong(format!("Version {}", env!("CARGO_PKG_VERSION")));
+            ui.label("See which apps use your network, then block, limit or cap them.");
+            ui.add_space(6.0);
+            for line in nwl_core::NOTICE.lines() {
+                ui.label(line);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.hyperlink_to("Source code", nwl_core::SOURCE);
+                ui.label("·");
+                ui.hyperlink_to("License text", "https://www.gnu.org/licenses/gpl-3.0.html");
             });
-        self.show_about = open;
+        });
     }
 
-    /// Asks about the oldest app waiting to use the network.
+    /// Asks about the oldest app waiting to use the network: a card in the
+    /// corner, so what the app is doing can be looked up first.
     pub(super) fn prompt_window(&mut self, ctx: &egui::Context) {
-        let (prompt, more) = {
+        let (prompt, more, conns) = {
             let d = lock(&self.data);
-            let prompts = d.overview.as_ref().map(|o| o.prompts.clone()).unwrap_or_default();
             // Only an administrator can answer.
-            let prompts = if d.is_admin() { prompts } else { vec![] };
-            (prompts.first().cloned(), prompts.len().saturating_sub(1))
+            let prompts = d.overview.as_ref().map(|o| o.prompts.as_slice()).filter(|_| d.is_admin());
+            let Some(p) = prompts.and_then(|p| p.first()).cloned() else { return };
+            let conns: Vec<ConnView> = d
+                .connections
+                .iter()
+                .filter(|c| c.app.as_ref() == Some(&p.app) && c.conn.key.remote.is_some())
+                .cloned()
+                .collect();
+            (p, prompts.map_or(0, |p| p.len() - 1), conns)
         };
-        let Some(p) = prompt else { return };
+        // A dialog in front comes first.
+        if ctx.memory(|m| m.top_modal_layer().is_some()) {
+            return;
+        }
+        let p = prompt;
         let icons = self.icon_uris.clone();
+        let palette = crate::theme::current();
         let mut answer = None;
+        let mut details = false;
+        let width = (ctx.content_rect().width() - 60.0).min(400.0);
         egui::Window::new("A new app wants to go online")
             .id(egui::Id::new("prompt"))
-            .collapsible(false)
+            .title_bar(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::window(&ctx.global_style())
+                    .stroke(Stroke::new(1.5, palette.accent))
+                    .inner_margin(16),
+            )
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-14.0, -44.0])
             .show(ctx, |ui| {
-                ui.set_width(440.0);
-                app_cell(ui, &p.name, &p.app.0, false, None, &icons);
-                ui.add_space(6.0);
-                ui.label(format!(
-                    "{} is using the network for the first time. It's on hold until you decide.",
-                    p.name
-                ));
-                if more > 0 {
-                    ui.weak(format!("{more} more waiting after this one."));
+                ui.set_width(width);
+                ui.label(RichText::new("A new app wants to go online").strong().size(16.0));
+                ui.add_space(4.0);
+                app_cell(ui, &p.name, &p.app.0, &p.app.0, false, None, &icons, false);
+                ui.add_space(4.0);
+                let mut hosts: Vec<String> = conns
+                    .iter()
+                    .filter_map(|c| {
+                        let remote = c.conn.key.remote?;
+                        let host = c.domain.clone().or(c.remote_host.clone());
+                        Some(host.unwrap_or_else(|| remote.ip().to_string()))
+                    })
+                    .collect();
+                hosts.sort();
+                hosts.dedup();
+                let mins = (chrono::Utc::now().timestamp_millis() - p.since) / 60_000;
+                let since =
+                    if mins < 1 { "just now".to_string() } else { format!("{} ago", plural(mins, "minute")) };
+                ui.label(format!("First seen {since}. It's on hold until you decide."));
+                if !hosts.is_empty() {
+                    let rest = if hosts.len() > 3 {
+                        format!(" and {} more", hosts.len() - 3)
+                    } else {
+                        String::new()
+                    };
+                    hosts.truncate(3);
+                    ui.label(format!("Trying to reach {}{rest}.", hosts.join(", ")));
                 }
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     use nwl_core::api::Answer;
-                    let allow =
-                        egui::Button::new(RichText::new("Allow").color(col_on_accent())).fill(col_accent());
-                    if ui.add(allow).on_hover_text("Allow it from now on").clicked() {
+                    if ui.add(primary("Allow")).on_hover_text("Allow it from now on").clicked() {
                         answer = Some(Answer::Allow);
+                    }
+                    if ui.add(danger("Block")).on_hover_text("Adds a block rule for it").clicked() {
+                        answer = Some(Answer::Block);
                     }
                     if ui.button("Allow this time").on_hover_text("Ask again after a restart").clicked() {
                         answer = Some(Answer::Once);
-                    }
-                    let block = egui::Button::new(RichText::new("Block").color(crate::theme::current().bg))
-                        .fill(col_bad());
-                    if ui.add(block).on_hover_text("Adds a block rule for it").clicked() {
-                        answer = Some(Answer::Block);
                     }
                     // Decide for a while: asked again once the time is up.
                     ui.menu_button("For a while…", |ui| {
@@ -169,7 +287,16 @@ impl NwlApp {
                     .response
                     .on_hover_text("Allow or block it for a while, then ask again");
                 });
+                ui.horizontal_wrapped(|ui| {
+                    details = ui.link("See what it's doing").clicked();
+                    if more > 0 {
+                        ui.weak(format!("· {more} more waiting after this one"));
+                    }
+                });
             });
+        if details {
+            self.show_app(p.app.clone());
+        }
         if let Some(answer) = answer {
             let target = crate::actions::Target {
                 app: p.app.clone(),
@@ -180,61 +307,10 @@ impl NwlApp {
             self.quick_action(&target, &crate::actions::QuickAction::Answer(answer));
         }
     }
+}
 
-    pub(super) fn events_tab(&self, ui: &mut Ui) {
-        let events = lock(&self.data).events.clone();
-        if events.is_empty() {
-            ui.add_space(30.0);
-            ui.vertical_centered(|ui| ui.weak("Nothing has happened yet."));
-            return;
-        }
-        egui::ScrollArea::vertical().id_salt("events").show(ui, |ui| {
-            for e in &events {
-                ui.horizontal(|ui| {
-                    ui.weak(local_time(e.time));
-                    let (text, color) = match &e.kind {
-                        EventKind::NewApp { app, name } => (format!("{name} used the network for the first time ({app})"), None),
-                        EventKind::QuotaWarning { rule, name, percent } => (format!("Rule #{rule} {name} has used {percent}% of its quota"), Some(col_accent())),
-                        EventKind::QuotaExhausted { rule, name, slowed_to: None } => (format!("Quota reached for rule #{rule} {name}: traffic blocked until the period resets"), Some(col_bad())),
-                        EventKind::QuotaExhausted { rule, name, slowed_to: Some(rate) } => (format!("Quota reached for rule #{rule} {name}: traffic slowed to {rate} until the period resets"), Some(col_bad())),
-                        EventKind::RuleAdded { rule, name } => (format!("Rule #{rule} added {name}"), None),
-                        EventKind::RuleChanged { rule, name } => (format!("Rule #{rule} changed {name}"), None),
-                        EventKind::RuleRemoved { rule, name } => (format!("Rule #{rule} removed {name}"), None),
-                        EventKind::RuleExpired { rule, name } => (format!("Temporary rule #{rule} {name} ended and was removed"), None),
-                        EventKind::RuleReverted { rule, name } => (format!("Change to rule #{rule} {name} wasn't confirmed and was undone"), None),
-                        EventKind::EnforcementError { message } => (format!("Enforcement error: {message}"), Some(col_bad())),
-                        EventKind::EnforcementRecovered => ("Enforcement recovered".into(), Some(col_ok())),
-                        EventKind::Paused => ("All rules paused".into(), Some(col_accent())),
-                        EventKind::Resumed => ("All rules resumed".into(), Some(col_ok())),
-                        EventKind::ProgramChanged { name, app } => {
-                            (format!("{name}'s program changed ({app}): updated or replaced"), Some(col_accent()))
-                        }
-                        EventKind::AskNewApp { name, .. } => {
-                            (format!("{name} wanted to use the network; held until answered"), Some(col_accent()))
-                        }
-                        EventKind::Imported { rules, replaced: true } => {
-                            (format!("Rules restored from a backup ({rules} rules)"), None)
-                        }
-                        EventKind::Imported { rules, replaced: false } => {
-                            (format!("{rules} rules added from a backup"), None)
-                        }
-                        EventKind::NetworkChanged { name, metered, rules } => {
-                            let kind = if *metered { "metered" } else { "unmetered" };
-                            let name = name.as_deref().map_or(String::new(), |n| format!(" {n}"));
-                            (format!("Now on {kind} network{name}: {rules} network rule(s) apply"), metered.then_some(col_accent()))
-                        }
-                        EventKind::TrafficSpike { .. } => {
-                            let (title, body) = crate::notify::text(&e.kind).unwrap_or_default();
-                            (format!("{title}. {body}"), Some(col_accent()))
-                        }
-                    };
-                    match color {
-                        Some(c) => ui.colored_label(c, text),
-                        None => ui.label(text),
-                    };
-                });
-                ui.separator();
-            }
-        });
-    }
+fn heading(ui: &mut Ui, title: &str) {
+    ui.add_space(8.0);
+    ui.label(RichText::new(title).strong().size(16.0));
+    ui.add_space(2.0);
 }
