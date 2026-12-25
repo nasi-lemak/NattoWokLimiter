@@ -354,7 +354,7 @@ watching-only service was reported as blocking. Its answer now has `in_force`. V
 * **Counting** adds the kernel's network trace to EStats, so short TCP connections are counted.
 * **Names** come from the DNS client's trace. On Linux, also from TLS handshakes. Names only a program
   on this computer claims never make an allow rule apply (`Answer::claimed`).
-* **Limits** in both directions through WinDivert (LGPL, signed by its author), which the installer
+* **Limits** in both directions through WinDivert (LGPL, already signed), which the installer
   offers unticked. Without it: uploads only, with QoS policies, and the app says so.
 * Preset "No encrypted DNS".
 

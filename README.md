@@ -376,8 +376,10 @@ exactly are reported per rule (`nwl status`, `nwl rules`, and in the app), never
   through, and where process events are unavailable (most containers) rules apply from the next
   sample (1 s). Connections opened before a block are closed when it applies. Ask mode notices new
   apps at the next sample.
-* **Windows**: download limits, and limits for everything together, need the packet driver, which
-  the installer offers (unticked: some antivirus and anti-cheat programs object to WinDivert). While
+* **Windows**: download limits, and one limit shared by everything or by several apps, need the
+  optional packet driver (WinDivert). Nothing else does. The installer offers it, unticked, because
+  some antivirus and anti-cheat programs object to it, and **Settings** adds or removes it later
+  ([docs/PACKET-DRIVER.md](docs/PACKET-DRIVER.md)). While
   there are limits, all TCP and UDP traffic passes through `nwld`. Counted bytes are payload,
   without headers. An `allow` rule here doesn't open what Windows Firewall itself blocks.
   Real-desktop testing is still to do ([docs/TESTING-WINDOWS.md](docs/TESTING-WINDOWS.md)).
@@ -420,4 +422,6 @@ license.
 
 The eBPF programs nwld loads into the kernel are part of this code and declare a GPL license to the
 kernel. Third-party crates keep their own licenses, all compatible with the GPL (mostly MIT and
-Apache-2.0); the bundled egui fonts are under the SIL Open Font License and the Ubuntu Font Licence.
+Apache-2.0); the bundled egui fonts are under the SIL Open Font License and the Ubuntu Font Licence. The Windows
+installer also contains WinDivert, unchanged, under the LGPL-3.0; its source code is attached to every
+release ([docs/PACKET-DRIVER.md](docs/PACKET-DRIVER.md)).

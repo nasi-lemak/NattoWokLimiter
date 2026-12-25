@@ -2,6 +2,8 @@
 
 mod api;
 mod auth;
+#[cfg(any(windows, test))]
+mod driver;
 mod engine;
 mod geo;
 mod identity;
@@ -89,6 +91,17 @@ struct Args {
     #[cfg(windows)]
     #[arg(long)]
     uninstall_service: bool,
+    /// Install the optional packet driver (WinDivert), which download limits
+    /// need: from its author's website, or from WinDivert-2.2.2-A.zip if
+    /// that is given. As Administrator.
+    #[cfg(windows)]
+    #[arg(long, value_name = "ZIP", num_args = 0..=1)]
+    install_driver: Option<Option<PathBuf>>,
+    /// Remove the packet driver's files. Other programs that use WinDivert
+    /// keep theirs.
+    #[cfg(windows)]
+    #[arg(long)]
+    remove_driver: bool,
 }
 
 /// How `run` gets its backends: the worker's connection to the root
@@ -137,6 +150,7 @@ fn capabilities(monitor: &dyn Monitor, enforcer: &dyn Enforcer) -> nwl_core::api
         enforcer: enforcer.name().to_string(),
         monitoring: monitor.capabilities(),
         enforcement: enforcer.capabilities(),
+        packet_driver: enforcer.packet_driver(),
     }
 }
 
@@ -394,6 +408,18 @@ fn main() -> anyhow::Result<()> {
         }
         if args.uninstall_service {
             return winservice::uninstall();
+        }
+        if args.install_driver.is_some() || args.remove_driver {
+            let result = match &args.install_driver {
+                Some(archive) => driver::install(archive.as_deref()),
+                None => driver::remove(),
+            };
+            // The code is all the desktop app gets to see.
+            if let Err((why, e)) = result {
+                eprintln!("{why} ({e:#})");
+                std::process::exit(why.code());
+            }
+            return Ok(());
         }
         if args.service {
             // No console under the service manager: log to a file.

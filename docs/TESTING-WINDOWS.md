@@ -12,7 +12,7 @@ Windows 10 or 11, an account with Administrator rights.
 1. Get `nattowok-limiter-setup-x86_64.exe` (from the `windows-x86_64` CI artifact or a release).
 2. Run it. Windows SmartScreen may warn because the installer isn't signed yet: **More info → Run
    anyway**.
-3. Tick **Limit downloads too** to test download limits (step 4).
+3. Leave **Install the packet driver** unticked; step 4 adds it from the app.
 4. Finish the installer with **Open NattoWok Limiter** ticked.
 
 **Expected:** the app opens; the header says **Enforcing** (green). Services (`services.msc`) lists
@@ -44,9 +44,13 @@ Then ⚙ → turn on **asking about new apps** and start a program that was neve
 
 ## 4. Limits (3 min)
 
-1. **Limit…** on a browser: download `500kB/s`, upload `200kB/s`. Run a speed test.
-2. Without the packet driver the app must say that the download part isn't enforced.
-3. Play a game or make a call in another app while the limit is on.
+1. **Limit…** on a browser: the download part must say that it needs the packet driver, with a button
+   to its settings.
+2. There, click **Install the packet driver**. Windows asks for permission once; saying no must change
+   nothing. After saying yes, Settings says **Installed**, without a restart.
+3. Set the limit: download `500kB/s`, upload `200kB/s`. Run a speed test.
+4. **Settings → Remove the packet driver**: the download limit is reported as not enforced. Add it again.
+5. Play a game or make a call in another app while the limit is on.
 
 **Expected:** the test shows about 4 Mbit/s down and 1.6 Mbit/s up; the other app is as smooth as
 without a limit. Note any antivirus or anti-cheat message.
@@ -71,7 +75,7 @@ without a limit. Note any antivirus or anti-cheat message.
 Settings → Apps → NattoWok Limiter → Uninstall.
 
 **Expected:** the service is gone from Services, nothing is blocked any more, and
-`C:\Program Files\NattoWok Limiter` is removed (the packet driver's files after the next restart). (Your rules stay in
+`C:\Program Files\NattoWok Limiter` is removed (if the packet driver was in use, one file of it stays until the next restart). (Your rules stay in
 `C:\ProgramData\NattoWokLimiter`, so a reinstall keeps them; delete that folder to remove them.)
 
 ## What to send back

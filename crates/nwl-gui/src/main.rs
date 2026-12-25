@@ -13,6 +13,7 @@ mod app;
 mod autostart;
 mod client;
 mod data;
+mod driver;
 mod notify;
 mod prefs;
 mod status;

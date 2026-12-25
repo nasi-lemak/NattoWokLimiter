@@ -291,6 +291,7 @@ pub(super) fn speed_caps(
                         RichText::new(format!("⚠ Doesn't work on this computer: {why}"))
                             .color(ink(col_accent())),
                     );
+                    driver_link(ui, why);
                 }
             });
         }

@@ -32,6 +32,8 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Rpc",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    # The packet driver's entry.
+    "Win32_System_Services",
     "Win32_System_ProcessStatus",
     # Per-process UDP counts (kernel network ETW provider).
     "Win32_System_Diagnostics_Etw",

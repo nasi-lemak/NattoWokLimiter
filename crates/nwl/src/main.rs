@@ -1334,6 +1334,16 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     }
                 }
             }
+            if let Some(d) = v["packet_driver"].as_object() {
+                let state = d["state"].as_str().unwrap_or("?").replace('_', " ");
+                println!("\npacket driver (optional)\n  {}", clean(&state));
+                if let Some(problem) = v["packet_driver"]["problem"].as_str() {
+                    println!("          {}", clean(problem));
+                }
+                if state == "not installed" {
+                    println!("          as administrator: nwld --install-driver, or Settings in the app");
+                }
+            }
         }
         Cmd::Whoami => {
             let v = c.get("/api/session")?;

@@ -31,6 +31,7 @@ maxminddb = "0.33"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
 # Running as a Windows service.
@@ -42,7 +43,12 @@ windows-sys = { workspace = true, features = [
     "Win32_Security_Authorization",
     "Win32_System_Pipes",
     "Win32_System_Threading",
+    # Fetching and placing the packet driver.
+    "Win32_Networking_WinHttp",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
 ] }
+flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -11,6 +11,7 @@
 
 pub mod appinfo;
 pub mod divert;
+pub mod driver;
 pub mod etw;
 pub mod netcost;
 pub mod wfp;
@@ -663,28 +664,33 @@ pub struct WindowsEnforcer {
     /// The QoS policies installed last (without their generation).
     qos: Option<String>,
     qos_backoff: Backoff,
-    /// The packet driver, if it is installed.
+    /// The packet driver, if it is installed. It can come and go while this
+    /// runs, unless its folder was given.
     divert: Option<divert::Divert>,
     divert_backoff: Backoff,
+    driver_given: bool,
+    /// The only folder the driver is loaded from by itself.
+    own_folder: Option<PathBuf>,
+    /// The driver another program brought along, looked up at the time given.
+    other_driver: (Instant, Option<nwl_core::driver::OtherDriver>),
     /// Programs that belong to Windows, which are never asked about.
     system_programs: Vec<AppId>,
 }
 
 impl WindowsEnforcer {
     pub fn new(options: crate::EnforcerOptions) -> Result<Self> {
-        let folder = options.driver_folder.or_else(divert::Divert::folder);
-        let divert = folder.and_then(|f| {
-            divert::Divert::load(&f, options.include_loopback)
-                .inspect_err(|e| tracing::error!("downloads can't be limited: {e}"))
-                .ok()
-        });
-        let options = winplan::Options {
-            include_loopback: options.include_loopback,
-            api_port: options.api_port,
-            packet_driver: divert.is_some(),
+        let own_folder = driver::protected_folder();
+        let driver_given = options.driver_folder.is_some();
+        let divert = match &options.driver_folder {
+            Some(folder) => Some(divert::Divert::load(folder, options.include_loopback)?),
+            None => None,
         };
-        Ok(Self {
-            options,
+        let mut enforcer = Self {
+            options: winplan::Options {
+                include_loopback: options.include_loopback,
+                api_port: options.api_port,
+                packet_driver: divert.is_some(),
+            },
             known_apps: BTreeSet::new(),
             wfp: None,
             rules: None,
@@ -697,8 +703,52 @@ impl WindowsEnforcer {
             qos_backoff: Backoff::default(),
             divert,
             divert_backoff: Backoff::default(),
+            driver_given,
+            other_driver: (Instant::now(), driver::other(own_folder.as_deref())),
+            own_folder,
             system_programs: Vec::new(),
-        })
+        };
+        enforcer.find_driver();
+        Ok(enforcer)
+    }
+
+    /// Loads the packet driver once it is installed, and lets go of it when
+    /// it is removed. Returns whether anything changed.
+    fn find_driver(&mut self) -> bool {
+        if self.other_driver.0.elapsed() >= CHECK_EVERY {
+            self.other_driver = (Instant::now(), driver::other(self.own_folder.as_deref()));
+        }
+        if self.driver_given {
+            return false;
+        }
+        let folder = self.own_folder.as_deref().filter(|f| driver::installed(f));
+        match (folder, &self.divert) {
+            (Some(folder), None) if self.divert_backoff.waiting().is_none() => {
+                match divert::Divert::load(folder, self.options.include_loopback) {
+                    Ok(divert) => {
+                        tracing::info!("limits go through the packet driver in {}", folder.display());
+                        self.divert = Some(divert);
+                        self.divert_backoff = Backoff::default();
+                    }
+                    Err(e) => {
+                        tracing::error!("downloads can't be limited: {e}");
+                        self.divert_backoff.failed(&e);
+                    }
+                }
+            }
+            (None, Some(_)) => {
+                tracing::info!("the packet driver was removed");
+                self.divert = None;
+                self.divert_backoff = Backoff::default();
+            }
+            (None, None) => {
+                self.divert_backoff = Backoff::default();
+                return false;
+            }
+            _ => return false,
+        }
+        let there = self.divert.is_some();
+        std::mem::replace(&mut self.options.packet_driver, there) != there
     }
 
     /// Brings the filters in line with the plan. Returns whether anything
@@ -771,8 +821,8 @@ impl WindowsEnforcer {
     /// Limits by the packet driver. Without it, or while it fails, uploads
     /// are limited by QoS policies and downloads aren't (the plan says so).
     fn update_divert(&mut self, rules: &RuleSet, report: &mut EnforceReport) {
-        let Some(divert) = &mut self.divert else { return };
-        if self.divert_backoff.waiting().is_none() {
+        report.changed |= self.find_driver();
+        if let Some(divert) = self.divert.as_mut().filter(|_| self.divert_backoff.waiting().is_none()) {
             match divert.set_limits(rules) {
                 Ok(changed) => {
                     report.changed |= changed;
@@ -785,7 +835,7 @@ impl WindowsEnforcer {
             }
         }
         let failed = self.divert_backoff.waiting();
-        self.options.packet_driver = failed.is_none();
+        self.options.packet_driver = self.divert.is_some() && failed.is_none();
         if let Some(e) = failed {
             report.warnings.push(format!(
                 "downloads aren't limited: the packet driver failed ({e}); trying again shortly"
@@ -882,6 +932,24 @@ fn generation() -> String {
 impl Enforcer for WindowsEnforcer {
     fn capabilities(&self) -> Vec<crate::Capability> {
         crate::winplan::enforcer_capabilities(self.options.packet_driver)
+    }
+
+    fn packet_driver(&self) -> Option<nwl_core::driver::PacketDriver> {
+        use nwl_core::driver::DriverState::*;
+        let problem = self.divert_backoff.waiting().unwrap_or_default().to_string();
+        let state = match &self.divert {
+            _ if !problem.is_empty() => Failed,
+            None => NotInstalled,
+            Some(d) if d.running() => Running,
+            Some(_) => Ready,
+        };
+        let can_install = self.own_folder.is_some();
+        Some(nwl_core::driver::PacketDriver {
+            state,
+            problem,
+            can_install,
+            other: self.other_driver.1.clone(),
+        })
     }
 
     fn name(&self) -> &'static str {

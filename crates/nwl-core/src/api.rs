@@ -528,6 +528,9 @@ pub struct Capabilities {
     pub enforcer: String,
     pub monitoring: Vec<Capability>,
     pub enforcement: Vec<Capability>,
+    /// Windows only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_driver: Option<crate::driver::PacketDriver>,
 }
 
 /// Display names of the capability ids.

@@ -157,9 +157,11 @@ ones you don't have.
 * **"Watching only" in the header:** the service can see traffic but not apply rules, usually because
   it doesn't run with administrator/root rights. The installer and packages set this up; if you run
   `nwld` yourself, use `sudo` (Linux) or an Administrator prompt (Windows).
-* **Download limits don't work on Windows:** they need a packet driver. Run the installer again and
-  tick **Limit downloads too**. Some antivirus and anti-cheat programs object to that driver
-  (WinDivert); without it, blocking, data quotas and upload limits still work.
+* **Download limits don't work on Windows:** they need the optional packet driver. Open
+  **Settings → Packet driver** and click **Install the packet driver**; Windows asks for permission
+  once, and nothing has to be restarted. Some antivirus and anti-cheat programs object to that driver
+  (WinDivert); without it, blocking, data quotas and upload limits still work, and you can remove it in
+  the same place.
 * **A website rule doesn't work in a browser:** the browser may use encrypted DNS. Add the ready-made
   set **No encrypted DNS**, or turn off "secure DNS" in the browser's settings.
 * **An app shows as a program name with a letter instead of its icon:** it has no installed

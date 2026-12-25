@@ -430,7 +430,13 @@ impl NwlApp {
         let (picks, names, rules, member, warnings) = {
             let d = lock(&self.data);
             let member = d.role() == Role::Member;
-            (picks(&d), words::Names::of(d.apps()), d.rules.clone(), member, cannot(&d, form.action))
+            (
+                picks(&d),
+                words::Names::of(d.apps()),
+                d.rules.clone(),
+                member,
+                cannot(&d, form.action, form.everyone),
+            )
         };
         let title = match &form.editing {
             Some(_) => "Edit rule".to_string(),
@@ -635,8 +641,9 @@ impl NwlApp {
 
 /// What this kind of rule can't do on this computer: for the first
 /// direction or the whole, and for uploads.
-fn cannot(d: &crate::data::Data, action: FormAction) -> [Option<String>; 2] {
+fn cannot(d: &crate::data::Data, action: FormAction, everyone: bool) -> [Option<String>; 2] {
     match action {
+        FormAction::Limit if everyone => [d.cannot("limit_global"), d.cannot("limit_global")],
         FormAction::Limit => [d.cannot("limit_download"), d.cannot("limit_upload")],
         FormAction::Quota => [d.cannot("quota"), None],
         FormAction::Allow => [d.cannot("allow_before_block"), None],

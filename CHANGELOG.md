@@ -66,8 +66,8 @@ on Linux and Windows, from a desktop app, a web dashboard, a CLI or a REST API.
 ### Known limitations
 
 - macOS: not supported yet (the demo runs).
-- Windows: download limits need the packet driver (WinDivert), which the installer offers; tested
-  on Windows Server in CI, not yet on a desktop.
+- Windows: download limits need the optional packet driver (WinDivert), which the installer offers
+  unticked and Settings can add or remove later; tested on Windows Server in CI, not yet on a desktop.
 - Linux: new apps are noticed within a second, so their first packets can pass before "ask" holds
   them.
 - Encrypted DNS (DNS over HTTPS) hides domain names, except from Linux for most TLS connections.

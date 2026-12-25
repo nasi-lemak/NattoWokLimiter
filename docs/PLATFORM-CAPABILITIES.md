@@ -101,6 +101,9 @@ nwld's own folder, and only administrators can write there, limits work in both 
 * Some antivirus programs flag WinDivert, because malware has used it too, and some games' anti-cheat
   refuses to run beside it. That is why the installer offers it unticked.
 
+Installing, removing, sharing it with other programs, its license and signatures:
+[PACKET-DRIVER.md](PACKET-DRIVER.md).
+
 ### What domain rules can't do
 
 Domain rules match addresses. Different sites can share one (large hosting companies), so blocking

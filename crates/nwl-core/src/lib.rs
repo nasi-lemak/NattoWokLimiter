@@ -11,11 +11,13 @@
 //! * [`network`]: the current network (metered or not) and rules that depend on it.
 //! * [`presets`]: ready-made rule sets.
 //! * [`spikes`]: traffic spike detection per application.
+//! * [`driver`]: Windows' optional packet driver.
 //! * [`api`]: request and response types of the daemon's HTTP API.
 
 pub mod accounting;
 pub mod api;
 pub mod dns;
+pub mod driver;
 #[doc(hidden)]
 pub mod garble;
 pub mod history;

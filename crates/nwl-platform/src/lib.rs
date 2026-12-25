@@ -133,6 +133,11 @@ pub trait Enforcer: Send {
     /// What this enforcer does on this machine (one row per
     /// [`nwl_core::api::ENFORCEMENT_IDS`]).
     fn capabilities(&self) -> Vec<Capability>;
+
+    /// The optional packet driver, where there is such a thing (Windows).
+    fn packet_driver(&self) -> Option<nwl_core::driver::PacketDriver> {
+        None
+    }
 }
 
 /// Monitor-only mode: never touches the system.

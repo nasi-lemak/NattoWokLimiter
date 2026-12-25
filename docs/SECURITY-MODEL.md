@@ -113,7 +113,11 @@ No input ever becomes code or a shell command:
 * **The packet driver** (Windows, optional): `WinDivert.dll` is loaded into the LocalSystem service,
   so only from nwld's own folder, by full path, and only if that folder is one that only
   administrators can write to (the Windows or Program Files folders, links resolved). No setting or
-  environment variable points it elsewhere. Windows checks the driver's signature itself. While limits
+  environment variable points it elsewhere. Windows checks the driver's signature itself. Only
+  `nwld --install-driver`, which needs an administrator, puts it there, and only files whose SHA-256 is
+  built into nwld, so neither the download nor a file somebody passes it can bring anything else. The
+  desktop app runs without administrator rights and starts that one command through Windows' own
+  prompt; the API can't install or remove the driver ([PACKET-DRIVER.md](PACKET-DRIVER.md)). While limits
   exist, nwld sees whole packets; it reads the addresses and ports in their headers and nothing else.
 
 ## Privilege separation (Linux)

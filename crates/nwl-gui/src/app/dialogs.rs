@@ -15,6 +15,7 @@ impl NwlApp {
         let mut open = true;
         open &= dialog(ctx, "settings", "Settings", 560.0, |ui| {
             self.daemon_settings(ui);
+            self.driver_settings(ui);
             // Notifications and startup are the desktop app's; a browser tab
             // has neither.
             if cfg!(not(target_arch = "wasm32")) {
@@ -317,7 +318,7 @@ impl NwlApp {
     }
 }
 
-fn heading(ui: &mut Ui, title: &str) {
+pub(super) fn heading(ui: &mut Ui, title: &str) {
     ui.add_space(8.0);
     ui.label(RichText::new(title).strong().size(16.0));
     ui.add_space(2.0);

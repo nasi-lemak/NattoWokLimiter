@@ -602,11 +602,31 @@ pub fn monitor_capabilities(udp_trace: bool) -> Vec<crate::Capability> {
     ]
 }
 
+/// The file of a driver from its entry in Windows' list of services, which
+/// may name it as the kernel does, or from the Windows folder on.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn driver_file(entry: &str, windows: &str) -> String {
+    let path = entry.trim().trim_matches('"');
+    let path = path.strip_prefix(r"\??\").or_else(|| path.strip_prefix(r"\\?\")).unwrap_or(path);
+    let lower = path.to_ascii_lowercase();
+    for prefix in [r"\systemroot\", r"%systemroot%\"] {
+        if lower.starts_with(prefix) {
+            return format!(r"{windows}\{}", &path[prefix.len()..]);
+        }
+    }
+    let absolute = path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':');
+    if absolute {
+        path.to_string()
+    } else {
+        format!(r"{windows}\{path}")
+    }
+}
+
 /// What the Windows enforcer does. `packet_driver`: whether WinDivert is
 /// there for limits.
 pub fn enforcer_capabilities(packet_driver: bool) -> Vec<crate::Capability> {
     use crate::{Capability as C, Support::*};
-    const DRIVER: &str = "needs the packet driver (WinDivert), which isn't running";
+    const DRIVER: &str = "needs the optional packet driver (WinDivert), which isn't running";
     vec![
         C::new(
             "block_app",
@@ -671,6 +691,20 @@ mod tests {
 
     fn apps(list: &[&str]) -> BTreeSet<AppId> {
         list.iter().map(|s| AppId(s.to_string())).collect()
+    }
+
+    #[test]
+    fn driver_files() {
+        let w = r"C:\Windows";
+        for (entry, file) in [
+            (r"\??\C:\Program Files\Some App\WinDivert64.sys", r"C:\Program Files\Some App\WinDivert64.sys"),
+            (r"C:\a\WinDivert64.sys", r"C:\a\WinDivert64.sys"),
+            (r#""D:\a b\WinDivert64.sys""#, r"D:\a b\WinDivert64.sys"),
+            (r"\SystemRoot\System32\drivers\WinDivert.sys", r"C:\Windows\System32\drivers\WinDivert.sys"),
+            (r"system32\drivers\WinDivert.sys", r"C:\Windows\system32\drivers\WinDivert.sys"),
+        ] {
+            assert_eq!(driver_file(entry, w), file);
+        }
     }
 
     /// The plan without the built-in filters, without the packet driver.

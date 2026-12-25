@@ -9,23 +9,26 @@
 //!
 //! `WinDivert.dll` is loaded from this program's own folder, and only if
 //! that is a folder only administrators can write to: this runs as
-//! LocalSystem.
+//! LocalSystem. Windows runs one WinDivert driver for all programs, so one
+//! that another program loaded is shared, and never stopped
+//! ([`super::driver`]).
 
 use super::{image_path, query_table, rows};
 use crate::shaper::{classes, classes_in, headers, packet_len, Class, Headers, Shaper};
 use crate::{Error, Result};
+use nwl_core::driver::{fits, DriverError};
 use nwl_core::model::{ConnKey, Connection, Direction, ProcessInfo, Protocol, TcpState};
 use nwl_core::rules::{Action, MatchCtx, RuleSet};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::System::LibraryLoader::{
@@ -36,6 +39,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 pub const DLL: &str = "WinDivert.dll";
+pub const SYS: &str = "WinDivert64.sys";
 
 /// `WINDIVERT_ADDRESS` of WinDivert 2.2: where a packet was, given back
 /// unchanged when it is sent on.
@@ -68,6 +72,8 @@ const LAYER_NETWORK: i32 = 0;
 const SHUTDOWN_RECV: i32 = 1;
 const PARAM_QUEUE_LENGTH: i32 = 0;
 const PARAM_QUEUE_SIZE: i32 = 2;
+const PARAM_VERSION_MAJOR: i32 = 3;
+const PARAM_VERSION_MINOR: i32 = 4;
 /// The most packets handed over at once.
 const BATCH: usize = 64;
 /// Room for a batch; one packet can take 64 KiB.
@@ -88,21 +94,37 @@ type Send =
     unsafe extern "system" fn(HANDLE, *const u8, u32, *mut u32, u64, *const Address, u32, *mut c_void) -> i32;
 type Shutdown = unsafe extern "system" fn(HANDLE, i32) -> i32;
 type SetParam = unsafe extern "system" fn(HANDLE, i32, u64) -> i32;
+type GetParam = unsafe extern "system" fn(HANDLE, i32, *mut u64) -> i32;
 type Close = unsafe extern "system" fn(HANDLE) -> i32;
 
-/// The library's functions. It stays loaded until the process ends.
-#[derive(Clone, Copy)]
+/// The library's functions. It is unloaded with the last user of it, so
+/// that its file can be removed while this runs.
 struct Api {
+    lib: HMODULE,
     open: Open,
     recv: Recv,
     send: Send,
     shutdown: Shutdown,
     set_param: SetParam,
+    get_param: GetParam,
     close: Close,
 }
 
+// SAFETY: a module handle and functions, valid in every thread.
+unsafe impl std::marker::Send for Api {}
+// SAFETY: as above.
+unsafe impl Sync for Api {}
+
+impl Drop for Api {
+    fn drop(&mut self) {
+        // SAFETY: loaded by `load`. Every handle keeps an `Arc<Api>`, so
+        // nothing of the library is in use.
+        unsafe { FreeLibrary(self.lib) };
+    }
+}
+
 impl Api {
-    fn load(dll: &Path) -> std::io::Result<Self> {
+    fn load(dll: &Path) -> std::io::Result<Arc<Self>> {
         let path: Vec<u16> = dll.as_os_str().encode_wide().chain(Some(0)).collect();
         // SAFETY: a NUL-terminated absolute path. What the library itself
         // needs is only looked for next to it and in System32.
@@ -125,20 +147,53 @@ impl Api {
                 unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $type>(f) }
             }};
         }
-        Ok(Api {
+        Ok(Arc::new(Api {
+            lib,
             open: function!("WinDivertOpen", Open),
             recv: function!("WinDivertRecvEx", Recv),
             send: function!("WinDivertSendEx", Send),
             shutdown: function!("WinDivertShutdown", Shutdown),
             set_param: function!("WinDivertSetParam", SetParam),
+            get_param: function!("WinDivertGetParam", GetParam),
             close: function!("WinDivertClose", Close),
-        })
+        }))
+    }
+
+    /// Diverts what `filter` (NUL-terminated) matches. Starts the driver if
+    /// no program has yet; else the one that is loaded is shared.
+    fn open(self: &Arc<Self>, filter: &[u8]) -> std::result::Result<Handle, (DriverError, std::io::Error)> {
+        assert_eq!(filter.last(), Some(&0));
+        // SAFETY: a NUL-terminated filter; the result is checked.
+        let raw = unsafe { (self.open)(filter.as_ptr(), LAYER_NETWORK, 0, 0) };
+        if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+            let e = std::io::Error::last_os_error();
+            let what = match e.raw_os_error() {
+                Some(577) => DriverError::Signature,
+                Some(5 | 1275) => DriverError::Refused,
+                Some(654) => DriverError::TooOld,
+                _ => DriverError::Start,
+            };
+            return Err((what, e));
+        }
+        let handle = Handle { api: self.clone(), raw };
+        let version = [PARAM_VERSION_MAJOR, PARAM_VERSION_MINOR].map(|param| {
+            let mut value = 0u64;
+            // SAFETY: a live handle and a valid out pointer.
+            unsafe { (self.get_param)(raw, param, &mut value) };
+            value as u16
+        });
+        if !fits(version.into()) {
+            let [major, minor] = version;
+            let e = std::io::Error::other(format!("another program loaded WinDivert {major}.{minor}"));
+            return Err((DriverError::TooOld, e));
+        }
+        Ok(handle)
     }
 }
 
 /// An open diversion; closed when the last thread using it is done.
 struct Handle {
-    api: Api,
+    api: Arc<Api>,
     raw: HANDLE,
 }
 
@@ -172,7 +227,7 @@ impl Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        // SAFETY: opened by `Divert::start`, and not used after this.
+        // SAFETY: opened by `Api::open`, and not used after this.
         unsafe { (self.api.close)(self.raw) };
     }
 }
@@ -235,27 +290,20 @@ impl Drop for Running {
 }
 
 pub struct Divert {
-    api: Api,
+    api: Arc<Api>,
     include_loopback: bool,
     running: Option<Running>,
 }
 
 impl Divert {
-    /// The driver's folder for the installed program: its own, if only
-    /// administrators can write there. `None`: the driver isn't installed.
-    pub fn folder() -> Option<PathBuf> {
-        let dll = std::env::current_exe().ok()?.with_file_name(DLL);
-        if !dll.is_file() {
-            return None;
-        }
-        if !super::appinfo::may_read(&dll) {
-            tracing::warn!(
-                "{} is not used: it isn't in a folder only administrators can write to",
-                dll.display()
-            );
-            return None;
-        }
-        dll.parent().map(Path::to_path_buf)
+    /// Whether the driver works: starts it, unless it is already loaded.
+    pub fn probe(folder: &Path) -> std::result::Result<(), (DriverError, std::io::Error)> {
+        let api = Api::load(&folder.join(DLL)).map_err(|e| (DriverError::Refused, e))?;
+        api.open(b"false\0").map(drop)
+    }
+
+    pub fn running(&self) -> bool {
+        self.running.is_some()
     }
 
     pub fn load(folder: &Path, include_loopback: bool) -> Result<Self> {
@@ -305,19 +353,16 @@ impl Divert {
         } else {
             b"(tcp or udp) and !impostor and !loopback\0"
         };
-        // SAFETY: a NUL-terminated filter; the result is checked.
-        let raw = unsafe { (self.api.open)(filter.as_ptr(), LAYER_NETWORK, 0, 0) };
-        if raw == INVALID_HANDLE_VALUE || raw.is_null() {
-            let e = std::io::Error::last_os_error();
-            let what = match e.raw_os_error() {
-                Some(2) => "starting the packet driver (WinDivert64.sys is missing)",
-                Some(577) => "starting the packet driver (Windows doesn't accept its signature)",
-                Some(1275) => "starting the packet driver (Windows or security software blocks it)",
+        let handle = self.api.open(filter).map_err(|(why, e)| {
+            let what = match why {
+                DriverError::Signature => "starting the packet driver (Windows doesn't accept its signature)",
+                DriverError::Refused => "starting the packet driver (Windows or security software blocks it)",
+                DriverError::TooOld => "sharing the packet driver (it is too old)",
                 _ => "starting the packet driver",
             };
-            return Err(Error::io(what, e));
-        }
-        let handle = Arc::new(Handle { api: self.api, raw });
+            Error::io(what, e)
+        })?;
+        let (raw, handle) = (handle.raw, Arc::new(handle));
         // As much waiting room as the driver has, for bursts while busy.
         for (param, value) in [(PARAM_QUEUE_LENGTH, 16384), (PARAM_QUEUE_SIZE, 32 << 20)] {
             // SAFETY: a live handle and values in the documented range.

@@ -64,8 +64,6 @@ jobs:
 
   windows:
     runs-on: windows-latest
-    permissions:
-      contents: write # attach binaries to releases on version tags
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -165,9 +163,11 @@ jobs:
         run: |
           choco install innosetup --no-progress -y
           $version = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq nwld).version
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DDriverFolder=$env:NWL_DRIVER_FOLDER" packaging\windows\nattowok-limiter.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DDriverZip=$env:NWL_DRIVER_ZIP" packaging\windows\nattowok-limiter.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
           Copy-Item target\installer\nattowok-limiter-setup-x86_64.exe .
+          # Goes with every release that contains the driver.
+          Copy-Item $env:NWL_DRIVER_SOURCE .
       - name: Install silently, check the service, uninstall
         run: |
           Start-Process .\nattowok-limiter-setup-x86_64.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
@@ -185,52 +185,136 @@ jobs:
           for ($i = 0; $i -lt 30 -and (& $ours).Count -ne 4; $i++) { Start-Sleep -Seconds 1 }
           if ((& $ours).Count -ne 4) { throw "kept rule not enforced after install" }
           # Not asked for: no driver, and that is said.
-          if (Test-Path "$dir\WinDivert.dll") { throw "the driver was installed without asking" }
-          $can = { ((& "$dir\nwl.exe" --json capabilities | ConvertFrom-Json).enforcement | Where-Object id -eq limit_download).support }
-          if ((& $can) -ne 'no') { throw "limit_download without the driver: $(& $can)" }
-          # With it, the installed service limits a real download.
-          Start-Process .\nattowok-limiter-setup-x86_64.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/MERGETASKS=driver' -Wait
-          Start-Sleep -Seconds 8
-          if ((& $can) -ne 'yes') { Get-Content "$env:ProgramData\NattoWokLimiter\nwld.log" -Tail 30; throw "limit_download with the driver: $(& $can)" }
+          $setup = {
+            Start-Process .\nattowok-limiter-setup-x86_64.exe -ArgumentList (@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') + $args) -Wait
+            Start-Sleep -Seconds 8
+          }
+          $driver = { (& "$dir\nwl.exe" --json capabilities | ConvertFrom-Json).packet_driver }
+          function Expect([string]$support, [string]$when) {
+            # The service notices by itself.
+            for ($i = 0; $i -lt 10; $i++) {
+              $can = ((& "$dir\nwl.exe" --json capabilities | ConvertFrom-Json).enforcement | Where-Object id -eq limit_download).support
+              if ($can -eq $support) { "${when}: download limits: $can; driver: $((& $driver) | ConvertTo-Json -Compress)"; return }
+              Start-Sleep -Seconds 1
+            }
+            Get-Content "$env:ProgramData\NattoWokLimiter\nwld.log" -Tail 30
+            throw "${when}: download limits: $can instead of $support"
+          }
+          function Nwld([string]$what) {
+            & "$dir\nwld.exe" $what
+            if ($LASTEXITCODE -ne 0) { throw "nwld $what ended with $LASTEXITCODE" }
+          }
+          if (Test-Path "$dir\WinDivert*") { throw "the driver was installed without asking" }
+          Expect 'no' 'without the driver'
+          if (-not (& $driver).can_install) { throw "the driver can't be added later" }
+          # As the app's settings do: downloaded, and used without a restart.
+          Nwld --install-driver
+          Expect 'yes' 'added later'
+          if (-not (Select-String 'LESSER GENERAL PUBLIC' "$dir\WinDivert-LICENSE.txt" -Quiet)) { throw "no license" }
           $curl = "$env:SystemRoot\System32\curl.exe"
           & "$dir\nwl.exe" limit $curl --down 500KB/s
-          Start-Sleep -Seconds 5
-          $speed = [double](& $curl -s -o NUL --max-time 8 -w '%{speed_download}' https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe)
-          "limited to 500 KB/s, measured $([int]($speed / 1000)) KB/s"
-          if ($speed -lt 350000 -or $speed -gt 600000) { & "$dir\nwl.exe" status; throw "the limit didn't hold" }
-          # Unticked again: the driver goes.
-          Start-Process .\nattowok-limiter-setup-x86_64.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/MERGETASKS=!driver' -Wait
-          Start-Sleep -Seconds 8
+          function Limited([string]$when) {
+            Start-Sleep -Seconds 5
+            $speed = [double](& $curl -s -o NUL --max-time 8 -w '%{speed_download}' https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe)
+            "${when}: limited to 500 KB/s, measured $([int]($speed / 1000)) KB/s"
+            if ($speed -lt 350000 -or $speed -gt 600000) { & "$dir\nwl.exe" status; throw "the limit didn't hold" }
+          }
+          Limited 'added later'
+          if ((& $driver).state -ne 'running') { throw "state: $((& $driver).state)" }
+          # An update keeps it without asking; removed, updates don't bring it back.
+          & $setup
+          Expect 'yes' 'after an update'
+          Nwld --remove-driver
           if (Test-Path "$dir\WinDivert.dll") { throw "the driver stayed" }
-          if ((& $can) -ne 'no') { throw "limit_download after removing the driver: $(& $can)" }
+          Expect 'no' 'removed'
+          & $setup '/MERGETASKS=driver'
+          Expect 'yes' 'from the installer'
+          Limited 'from the installer'
+          Nwld --remove-driver
+          & $setup
+          Expect 'no' 'removed, then an update'
+
+          # Next to another program that uses WinDivert: the author's netdump, in a folder of its own.
+          $other = New-Item -ItemType Directory C:\OtherApp -Force
+          Copy-Item "$env:NWL_DRIVER_FOLDER\files\WinDivert-2.2.2-A\x64\*" $other
+          $entry = 'HKLM:\SYSTEM\CurrentControlSet\Services\WinDivert'
+          function Unload {
+            # Only this test does that: nothing uses the driver now.
+            sc.exe stop WinDivert | Out-Null
+            for ($i = 0; $i -lt 20 -and (Test-Path $entry); $i++) { Start-Sleep -Milliseconds 500 }
+            if (Test-Path $entry) { sc.exe query WinDivert; throw "the driver didn't unload" }
+          }
+          function StartOther {
+            $script:dump = Start-Process "$other\netdump.exe" 'icmp' -PassThru -WindowStyle Hidden -RedirectStandardOutput "$other\out.txt" -RedirectStandardError "$other\err.txt"
+            Start-Sleep -Seconds 3
+            OtherWorks 'just started'
+          }
+          function OtherWorks([string]$when) {
+            if ($dump.HasExited) { Get-Content "$other\err.txt"; throw "the other program ended ($when)" }
+            $size = { $file = [IO.File]::Open("$other\out.txt", 'Open', 'Read', 'ReadWrite'); $file.Length; $file.Close() }
+            $before = & $size
+            # Its output comes in blocks: enough packets for one.
+            for ($i = 0; $i -lt 15; $i++) {
+              $ping = [Net.NetworkInformation.Ping]::new()
+              1..100 | ForEach-Object { $ping.Send('127.0.0.1', 500) | Out-Null }
+              if ((& $size) -gt $before) { "the other program sees packets ($when)"; return }
+            }
+            throw "the other program sees nothing ($when)"
+          }
+          # An entry for our file must not outlive it, or nobody could start theirs. One of another program is left alone.
+          Unload
+          foreach ($case in @(@("$dir\WinDivert64.sys", $false), @("$other\WinDivert64.sys", $true))) {
+            sc.exe create WinDivert type= kernel start= demand binPath= "$($case[0])" | Out-Null
+            if (-not (Test-Path $entry)) { throw "no test entry" }
+            Nwld --remove-driver
+            if ((Test-Path $entry) -ne $case[1]) { throw "the entry for $($case[0]) is there: $(Test-Path $entry)" }
+          }
+          sc.exe delete WinDivert | Out-Null
+          # Theirs is loaded first: it is found and shared, and stays when ours goes.
+          StartOther
+          Nwld --install-driver
+          Expect 'yes' 'next to another program'
+          Start-Sleep -Seconds 11
+          if ((& $driver).other.fit -ne 'shared') { throw "the other program's driver: $((& $driver) | ConvertTo-Json)" }
+          Limited 'sharing the driver'
+          OtherWorks 'while limiting'
+          Nwld --remove-driver
+          OtherWorks 'after removing ours'
+          Stop-Process $dump; $dump.WaitForExit()
+          Unload
+          # Ours is loaded first, they join, and the whole app is uninstalled.
+          Nwld --install-driver
+          Expect 'yes' 'before another program'
+          Limited 'before another program'
+          StartOther
           Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
           Start-Sleep -Seconds 5
           if (Get-Service NattoWokLimiter -ErrorAction SilentlyContinue) { throw "service left behind after uninstall" }
           if ((& $ours).Count -ne 0) { throw "filters left behind after uninstall" }
           if (Test-Path "$dir\nwld.exe") { throw "files left behind after uninstall" }
+          if (Test-Path "$dir\WinDivert.dll") { throw "the driver was left behind after uninstall" }
+          OtherWorks 'after uninstalling'
+          if ((Get-ItemProperty $entry).DeleteFlag -ne 1) { throw "the entry for our file outlives a restart" }
+          Stop-Process $dump; $dump.WaitForExit()
+          Unload
+          StartOther
+          Stop-Process $dump
+          $global:LASTEXITCODE = 0
       # Downloads for testing; kept a week. Uploading is a convenience, so a
-      # full artifact quota on the account must not fail the build.
+      # full artifact quota on the account must not fail the build (a release
+      # needs them).
       - uses: actions/upload-artifact@v4
-        continue-on-error: true
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         with:
           name: windows-x86_64
           path: |
             nattowok-limiter-windows-x86_64.zip
             nattowok-limiter-setup-x86_64.exe
+            WinDivert-2.2.2-Source.zip
           retention-days: 7
-      - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          body_path: CHANGELOG.md
-          files: |
-            nattowok-limiter-windows-x86_64.zip
-            nattowok-limiter-setup-x86_64.exe
 
   packages:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write # attach packages to releases on version tags
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -289,23 +373,16 @@ jobs:
           ! systemctl is-active nwld
           ! tc qdisc show | grep '4e57:'
       # Downloads for testing; kept a week. Uploading is a convenience, so a
-      # full artifact quota on the account must not fail the build.
+      # full artifact quota on the account must not fail the build (a release
+      # needs them).
       - uses: actions/upload-artifact@v4
-        continue-on-error: true
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         with:
           name: linux-packages
           path: |
             target/debian/*.deb
             target/generate-rpm/*.rpm
           retention-days: 7
-      - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          body_path: CHANGELOG.md
-          files: |
-            target/debian/*.deb
-            target/generate-rpm/*.rpm
 
   macos:
     runs-on: macos-latest
@@ -314,3 +391,31 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
+
+  # A version tag is released only once every job passed, macOS included.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows-kernel, windows, packages, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      # The source code of the packet driver in the installer goes with it.
+      - run: |
+          find files -type f | sort
+          cd files && grep Source.zip "$GITHUB_WORKSPACE/packaging/windows/windivert.sha256" | sha256sum -c
+      - uses: softprops/action-gh-release@v2
+        with:
+          body_path: CHANGELOG.md
+          fail_on_unmatched_files: true
+          files: |
+            files/nattowok-limiter-windows-x86_64.zip
+            files/nattowok-limiter-setup-x86_64.exe
+            files/WinDivert-2.2.2-Source.zip
+            files/**/*.deb
+            files/**/*.rpm

@@ -1,7 +1,8 @@
 ; Windows installer for NattoWok Limiter (Inno Setup 6).
 ; Built by CI: iscc /DAppVersion=x.y.z packaging\windows\nattowok-limiter.iss
-; With /DDriverFolder=PATH (WinDivert.dll, WinDivert64.sys and WinDivert-LICENSE.txt),
-; the packet driver for download limits is offered, unticked.
+; With /DDriverZip=PATH (WinDivert-2.2.2-A.zip as its author released it), the
+; packet driver for download limits is offered, unticked. nwld puts it in place
+; and removes it, here as from the app's settings (crates/nwld/src/driver.rs).
 ; Installs nwld (as the "NattoWokLimiter" service, started now and with
 ; Windows), the nwl CLI and the nattowok-limiter desktop app, with Start menu entries.
 
@@ -30,13 +31,17 @@ WizardStyle=modern
 UninstallDisplayIcon={app}\nattowok-limiter.exe
 ; The service holds nwld.exe open; it is stopped before files are replaced.
 CloseApplications=yes
+; What was ticked last time isn't ticked again: the packet driver may have been
+; removed in the app since. (What is there stays, ticked or not.)
+UsePreviousTasks=no
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 Name: "autostart"; Description: "Start the app with Windows, in the tray"; Flags: unchecked
-#ifdef DriverFolder
-Name: "driver"; Description: "Limit downloads too: installs the WinDivert packet driver (some antivirus and anti-cheat programs object to it)"; \
-  GroupDescription: "Packet driver:"; Flags: unchecked
+#ifdef DriverZip
+Name: "driver"; Description: "Install the packet driver (WinDivert): for download limits, and one limit shared by several apps"; \
+  GroupDescription: "Optional. Everything else works without it, and it can be added later in Settings. Some antivirus and anti-cheat programs object to it:"; \
+  Flags: unchecked; Check: not HasDriver
 #endif
 
 [Files]
@@ -45,23 +50,13 @@ Source: "..\..\target\release\nwl.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\nattowok-limiter.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-#ifdef DriverFolder
-; Windows may keep the driver loaded until the next restart: it is replaced or deleted then.
-; (The same version again is left alone.)
-Source: "{#DriverFolder}\WinDivert.dll"; DestDir: "{app}"; Tasks: driver; Flags: restartreplace uninsrestartdelete
-Source: "{#DriverFolder}\WinDivert64.sys"; DestDir: "{app}"; Tasks: driver; Flags: restartreplace uninsrestartdelete
-Source: "{#DriverFolder}\WinDivert-LICENSE.txt"; DestDir: "{app}"; Tasks: driver; Flags: ignoreversion
+#ifdef DriverZip
+Source: "{#DriverZip}"; DestName: "windivert.zip"; Flags: dontcopy
 #endif
 
 [InstallDelete]
 ; The desktop app was called nattowok.exe before the rename (avoids clashing with NattoWokScanner).
 Type: files; Name: "{app}\nattowok.exe"
-#ifdef DriverFolder
-; Installed again without the packet driver.
-Type: files; Name: "{app}\WinDivert.dll"; Tasks: not driver
-Type: files; Name: "{app}\WinDivert64.sys"; Tasks: not driver
-Type: files; Name: "{app}\WinDivert-LICENSE.txt"; Tasks: not driver
-#endif
 
 [Icons]
 Name: "{group}\NattoWok Limiter"; Filename: "{app}\nattowok-limiter.exe"
@@ -83,6 +78,9 @@ Filename: "{app}\nattowok-limiter.exe"; Description: "Open NattoWok Limiter"; \
 [UninstallRun]
 Filename: "{app}\nwld.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; \
   RunOnceId: "RemoveService"
+; Only our files: a driver other programs use stays loaded for them.
+Filename: "{app}\nwld.exe"; Parameters: "--remove-driver"; Flags: runhidden waituntilterminated; \
+  RunOnceId: "RemoveDriver"
 
 [Code]
 // Upgrades: stop and remove the running service before files are replaced.
@@ -94,3 +92,39 @@ begin
     Exec(ExpandConstant('{app}\nwld.exe'), '--uninstall-service', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Result := '';
 end;
+
+// The packet driver is there already, from this installer or the settings.
+function HasDriver: Boolean;
+begin
+  Result := FileExists(AddBackslash(WizardDirValue) + 'WinDivert.dll');
+end;
+
+#ifdef DriverZip
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Zip, Why: String;
+  ResultCode: Integer;
+begin
+  if (CurStep <> ssPostInstall) or not (WizardIsTaskSelected('driver') or HasDriver) then
+    exit;
+  // Also when it is there: this may bring a newer one.
+  ExtractTemporaryFile('windivert.zip');
+  Zip := ExpandConstant('{tmp}\windivert.zip');
+  if not Exec(ExpandConstant('{app}\nwld.exe'), '--install-driver "' + Zip + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    ResultCode := 1;
+  if ResultCode = 0 then
+    exit;
+  // The codes of nwl_core::driver::DriverError.
+  case ResultCode of
+    11: Why := 'it is only loaded from Program Files, and the app was installed somewhere else';
+    15: Why := 'Windows does not accept its signature';
+    16: Why := 'Windows or security software refuses to load it';
+    18: Why := 'another program has loaded an older version of it';
+  else
+    Why := 'error ' + IntToStr(ResultCode);
+  end;
+  Log('The packet driver was not installed: ' + Why);
+  SuppressibleMsgBox('NattoWok Limiter is installed and working, but the optional packet driver is not: ' + Why +
+    '.' + #13#10#13#10 + 'You can try again in the app, under Settings.', mbInformation, MB_OK, IDOK);
+end;
+#endif

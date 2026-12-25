@@ -12,6 +12,7 @@
 //! * `form`: the rule form;
 //! * `usage`: how much each app used, over time;
 //! * `events`: the event log;
+//! * `driver`: Windows' optional packet driver, in the settings;
 //! * `dialogs`: settings, About, the new-app question;
 //! * `input`: speeds, amounts, times and choosing an app;
 //! * `widgets`: small shared pieces (colors, dialogs, app cells, menus).
@@ -40,6 +41,7 @@ mod check;
 mod connections;
 mod detail;
 mod dialogs;
+mod driver;
 mod events;
 mod form;
 mod header;
@@ -52,6 +54,7 @@ mod widgets;
 
 use apps::*;
 use connections::*;
+use driver::*;
 use events::*;
 use form::*;
 use input::*;
@@ -150,6 +153,7 @@ pub struct NwlApp {
     startup_check: Option<Instant>,
     /// Whether the app starts at login.
     autostart: bool,
+    driver: Driver,
     app_sort: Sort<AppCol>,
     conn_sort: Sort<ConnCol>,
     /// Row order of the apps table last frame, and whether the pointer was
@@ -236,6 +240,7 @@ impl NwlApp {
             hidden: start_hidden,
             startup_check: start_hidden.then(Instant::now),
             autostart: crate::autostart::enabled(),
+            driver: Driver::default(),
             quitting: false,
             app_sort: load_app_sort(),
             conn_sort: None,
@@ -617,6 +622,7 @@ impl NwlApp {
         self.confirm_block_window(&ctx);
         self.limit_window(&ctx);
         self.quota_window(&ctx);
+        self.driver_tick(&ctx);
         self.settings_window(&ctx);
         self.about_window(&ctx);
         self.shortcuts_window(&ctx);

@@ -825,3 +825,66 @@ fn a_quota_isnt_shown_as_part_of_a_limit() {
     assert_eq!(figures, 1, "with the quota's rule only");
     assert!(w.shows("Quota…"));
 }
+
+/// Windows' answer to `GET /api/capabilities`, as far as the driver matters.
+fn on_windows(driver: Value) -> Data {
+    let mut d = sample();
+    let needs = "needs the optional packet driver (WinDivert), which isn't running";
+    let cap = |id: &str| json!({"id": id, "name": id, "support": "no", "detail": needs});
+    let caps = json!({"monitor": "m", "enforcer": "e", "monitoring": [],
+                      "enforcement": [cap("limit_download"), cap("limit_global")], "packet_driver": driver});
+    d.capabilities = Some(Ok(serde_json::from_value(caps).unwrap()));
+    d
+}
+
+#[test]
+fn the_packet_driver_is_explained_and_installed_from_settings() {
+    static RUNS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+    let mut w = window([1180.0, 1400.0], on_windows(json!({"state": "not_installed", "can_install": true})));
+    w.state().driver.tool = Some(|install| {
+        RUNS.lock().unwrap().push(install);
+        Ok(true)
+    });
+    w.click("Settings");
+    assert!(w.shows("Not installed") && w.shows("Download limits") && w.shows("asks for permission once"));
+    w.click("Install the packet driver");
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(10));
+        w.harness.run_steps(2);
+        if w.shows("Packet driver installed") {
+            break;
+        }
+    }
+    assert!(w.shows("Packet driver installed"));
+    assert_eq!(*RUNS.lock().unwrap(), [true]);
+    assert!(w.asked.try_iter().any(|r| matches!(r, Request::Capabilities)), "the new state is asked for");
+    let now = on_windows(json!({"state": "running", "can_install": true,
+        "other": {"path": "C:\\other\\WinDivert64.sys", "version": "2.2", "fit": "shared"}}));
+    lock(&w.state().data).capabilities = now.capabilities;
+    w.harness.run_steps(3);
+    assert!(w.shows("Installed and in use") && w.shows("Another program brought WinDivert 2.2"));
+    assert!(w.shows("Remove the packet driver") && !w.shows("Only these need it"));
+}
+
+#[test]
+fn without_the_desktop_app_settings_say_where_to_install_the_driver() {
+    let mut w = window([1180.0, 1400.0], on_windows(json!({"state": "not_installed", "can_install": true})));
+    w.click("Settings");
+    assert!(w.shows("nwld --install-driver") && !w.shows("Downloads WinDivert"));
+    // Elsewhere than on Windows there is nothing to say.
+    let mut w = window([1180.0, 1400.0], sample());
+    w.click("Settings");
+    assert!(!w.shows("Packet driver"));
+}
+
+#[test]
+fn a_limit_that_needs_the_driver_leads_to_it() {
+    let mut w = window([1180.0, 820.0], on_windows(json!({"state": "not_installed", "can_install": true})));
+    w.press(Key::N);
+    w.click("Limit speed");
+    if !w.shows("Doesn't work on this computer") {
+        w.click("Limit downloads to");
+    }
+    w.click("About the packet driver…");
+    assert!(w.shows("Packet driver (optional)") && w.shows("Only these need it"));
+}

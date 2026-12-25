@@ -1,26 +1,52 @@
 name: Packet driver
 description: >-
-  Fetches WinDivert 2.2.2 (LGPL-3.0 or GPL-2.0, https://reqrypt.org/windivert.html), as its author
-  signed it, into a folder named by NWL_DRIVER_FOLDER. It isn't part of this repository. A Python
-  package carries it, so pip checks the download against a fixed hash.
+  Fetches WinDivert 2.2.2 (LGPL-3.0 or GPL-2.0, https://reqrypt.org/windivert.html) as its author
+  released it, with its source code, and checks both against packaging/windows/windivert.sha256 and
+  the driver's signatures (docs/PACKET-DRIVER.md). Sets NWL_DRIVER_ZIP, NWL_DRIVER_FOLDER (the
+  library and the driver) and NWL_DRIVER_SOURCE.
 runs:
   using: composite
   steps:
     - shell: pwsh
       run: |
-        Set-Content driver.txt 'pydivert==4.0.1 --hash=sha256:848e8da98a39b4da056758f51b53af33cdf027d8c55eff19d910922b61347db1'
-        pip download --no-deps --require-hashes -r driver.txt -d target/driver-wheel
-        if ($LASTEXITCODE -ne 0) { throw "pip failed" }
-        Copy-Item target/driver-wheel/*.whl target/driver.zip
-        Expand-Archive target/driver.zip target/driver-files -Force
         $to = New-Item -ItemType Directory target/driver -Force
-        $from = 'target/driver-files/pydivert/windivert_dll'
-        Copy-Item $from/WinDivert64.dll $to/WinDivert.dll
-        Copy-Item $from/WinDivert64.sys $to/
-        $license = Get-ChildItem target/driver-files/*.dist-info/licenses/LICENSE-LGPL*
-        @("WinDivert 2.2.2, Copyright (C) basil, https://reqrypt.org/windivert.html",
-          "Used under the GNU Lesser General Public License, version 3:", "") + (Get-Content $license) |
-          Set-Content $to/WinDivert-LICENSE.txt
-        $signed = Get-AuthenticodeSignature $to/WinDivert64.sys
-        if ($signed.Status -ne 'Valid') { throw "the driver's signature is $($signed.Status)" }
+        $hashes = @{}
+        Get-Content packaging/windows/windivert.sha256 | ForEach-Object { $h, $n = $_ -split '  ', 2; $hashes[$n] = $h }
+        function Genuine($path, $name) { (Get-FileHash $path -Algorithm SHA256).Hash -eq $hashes[$name] }
+        function Fetch($name, $urls) {
+          foreach ($url in $urls) {
+            try {
+              Invoke-WebRequest $url -OutFile "$to/$name" -TimeoutSec 60
+              if (Genuine "$to/$name" $name) { "$name from $url"; return }
+              "::warning::$url isn't the file that was checked"
+            } catch { "::warning::${url}: $_" }
+          }
+          throw "$name couldn't be fetched"
+        }
+        Fetch 'WinDivert-2.2.2-A.zip' @('https://reqrypt.org/download/WinDivert-2.2.2-A.zip',
+          'https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip')
+        Fetch 'WinDivert-2.2.2-Source.zip' @('https://reqrypt.org/download/WinDivert-2.2.2-Source.zip')
+        Expand-Archive $to/WinDivert-2.2.2-A.zip $to/files -Force
+        foreach ($name in 'WinDivert.dll', 'WinDivert64.sys') {
+          Copy-Item "$to/files/WinDivert-2.2.2-A/x64/$name" $to/
+          if (-not (Genuine "$to/$name" $name)) { throw "$name isn't the file that was checked" }
+        }
+        if (-not (Genuine "$to/files/WinDivert-2.2.2-A/LICENSE" 'LICENSE')) { throw "the license changed" }
+        "NWL_DRIVER_ZIP=$to/WinDivert-2.2.2-A.zip" >> $env:GITHUB_ENV
+        "NWL_DRIVER_SOURCE=$to/WinDivert-2.2.2-Source.zip" >> $env:GITHUB_ENV
         "NWL_DRIVER_FOLDER=$to" >> $env:GITHUB_ENV
+    # It is signed twice: by who sponsored the author, and by Microsoft, which
+    # is the one Windows 10 and 11 ask of a kernel driver.
+    - shell: pwsh
+      run: |
+        $sys = "$env:NWL_DRIVER_FOLDER/WinDivert64.sys"
+        $signed = Get-AuthenticodeSignature $sys
+        "$($signed.Status): $($signed.SignerCertificate.Subject)"
+        if ($signed.Status -ne 'Valid') { throw "the driver's signature is $($signed.Status)" }
+        $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
+        & $signtool verify /pa /all /v $sys
+        if ($LASTEXITCODE -ne 0) { throw "a signature of the driver isn't valid" }
+        $kernel = & $signtool verify /kp /ds 1 /v $sys
+        $kernel
+        if ($LASTEXITCODE -ne 0) { throw "Windows' rules for kernel drivers don't accept the second signature" }
+        if (-not ($kernel -match 'Microsoft Windows Hardware Compatibility Publisher')) { throw "the second signature isn't Microsoft's" }
