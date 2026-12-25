@@ -770,6 +770,7 @@ pub fn enforcer_capabilities(apps: bool, queueing: bool, exec_events: bool) -> V
             C::new("quota", Yes, "a used-up quota becomes a block", ""),
             C::new("domain_rules", Partial, "addresses from this machine's DNS answers and lookups; shared addresses (CDNs) match other sites too", "kernel test (forged answers ignored)"),
             C::new("essential_traffic", Yes, "DHCP, DHCPv6, neighbour discovery, MLD, path MTU; the API on loopback", "kernel test"),
+            C::new("ask_first_packet", No, "new apps are noticed within a second", ""),
             C::new("tamper_repair", Yes, "the table is checked every 10 s and reinstalled", "kernel test"),
         ]
 }

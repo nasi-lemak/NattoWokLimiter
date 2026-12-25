@@ -112,7 +112,7 @@ impl NwlApp {
         ui.add_space(6.0);
         let Some(tool) = self.driver.tool else {
             ui.weak(
-                "To install or remove it, open the NattoWok Limiter app on that computer, or run \
+                "To install or remove it, open the NattoWok Limiter app on the computer it runs on, or run \
                  “nwld --install-driver” or “nwld --remove-driver” there as administrator.",
             );
             return;
@@ -166,6 +166,10 @@ fn other_program(ui: &mut Ui, d: &PacketDriver) {
     let Some(other) = &d.other else { return };
     let version = other.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
     let text = match other.fit {
+        Fit::Shared if d.state == DriverState::NotInstalled => format!(
+            "ℹ Another program already brought WinDivert{version} along, which works here too: both share one. \
+             Only the files NattoWok Limiter needs to talk to it are missing."
+        ),
         Fit::Shared => format!(
             "ℹ Another program brought WinDivert{version} along too. Windows runs one for both, and removing it \
              here doesn't take it away from that program."

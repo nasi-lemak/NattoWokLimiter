@@ -68,7 +68,8 @@ so it is only trusted by its hash.
 
 The SHA-256 of every file is in `packaging/windows/windivert.sha256`. `nwld` has that list built in and
 installs nothing else. Every CI run fetches the author's release, compares it with the list, and lets
-Windows' `signtool` check both signatures, the second one by the rules for kernel drivers.
+Windows' `signtool` check both signatures, and that the second one leads to Microsoft's own root. Then
+Windows loads the driver for the tests.
 
 On 2026-12-25 neither the files nor their signers were on
 [Microsoft's list of blocked drivers](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/design/microsoft-recommended-driver-block-rules).

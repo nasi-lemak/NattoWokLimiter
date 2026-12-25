@@ -46,7 +46,8 @@ runs:
         $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
         & $signtool verify /pa /all /v $sys
         if ($LASTEXITCODE -ne 0) { throw "a signature of the driver isn't valid" }
-        $kernel = & $signtool verify /kp /ds 1 /v $sys
-        $kernel
-        if ($LASTEXITCODE -ne 0) { throw "Windows' rules for kernel drivers don't accept the second signature" }
-        if (-not ($kernel -match 'Microsoft Windows Hardware Compatibility Publisher')) { throw "the second signature isn't Microsoft's" }
+        $second = & $signtool verify /pa /ds 1 /v $sys | Out-String
+        if ($LASTEXITCODE -ne 0) { throw "the second signature isn't valid" }
+        foreach ($name in 'Microsoft Root Certificate Authority 2010', 'Microsoft Windows Third Party Component CA 2014', 'Microsoft Windows Hardware Compatibility Publisher') {
+          if (-not $second.Contains("Issued to: $name")) { throw "the second signature isn't Microsoft's: no $name" }
+        }

@@ -551,6 +551,7 @@ pub const CAPABILITY_NAMES: &[(&str, &str)] = &[
     ("quota", "Quotas (block when used up)"),
     ("domain_rules", "Rules by domain name"),
     ("essential_traffic", "Essential traffic never blocked"),
+    ("ask_first_packet", "Holds a new app before its first packet"),
     ("tamper_repair", "Detects and repairs outside changes"),
 ];
 
@@ -585,6 +586,7 @@ pub const ENFORCEMENT_IDS: &[&str] = &[
     "quota",
     "domain_rules",
     "essential_traffic",
+    "ask_first_packet",
     "tamper_repair",
 ];
 

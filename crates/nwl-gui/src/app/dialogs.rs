@@ -44,19 +44,21 @@ impl NwlApp {
     /// Asking about new apps, and who else may use the dashboard: the
     /// daemon's settings, an administrator's.
     fn daemon_settings(&mut self, ui: &mut Ui) {
-        let (settings, unix_accounts) = {
+        let (settings, unix_accounts, holds) = {
             let d = lock(&self.data);
             let settings = d.settings.clone().filter(|_| d.is_admin() && d.connected);
-            (settings, d.session.as_ref().is_some_and(|s| s.uid.is_some()))
+            (settings, d.session.as_ref().is_some_and(|s| s.uid.is_some()), d.can("ask_first_packet"))
         };
         let Some(before) = settings else { return };
         let mut s = before.clone();
         heading(ui, "New apps");
         checkbox(ui, &mut s.ask_new_apps, RichText::new("Ask before new apps use the network").strong());
-        ui.weak(
+        ui.weak(if holds {
+            "An app using the network for the first time is held until you allow it."
+        } else {
             "An app using the network for the first time is blocked until you allow it. It is noticed \
-             within a second, so its very first packets may get through.",
-        );
+             within a second, so its very first packets may get through."
+        });
         if s.ask_new_apps {
             ui.indent("ask-system", |ui| {
                 checkbox(ui, &mut s.ask_system_services, "Also ask about system services").on_hover_text(

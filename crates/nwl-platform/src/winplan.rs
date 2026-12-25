@@ -677,6 +677,7 @@ pub fn enforcer_capabilities(packet_driver: bool) -> Vec<crate::Capability> {
             "DHCP, DHCPv6, neighbour discovery, MLD, ICMP errors; the API on loopback",
             "",
         ),
+        C::new("ask_first_packet", Yes, "programs nobody decided about are blocked until answered", "Windows CI test"),
         C::new("tamper_repair", Yes, "filters checked every 10 s and put back", "Windows CI test"),
     ]
 }

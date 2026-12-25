@@ -147,6 +147,12 @@ impl Data {
         (cap.support == nwl_core::api::Support::No).then(|| cap.detail.clone())
     }
 
+    /// Whether this fully works here, as far as is known.
+    pub fn can(&self, capability: &str) -> bool {
+        let Some(Ok(c)) = &self.capabilities else { return false };
+        c.enforcement.iter().any(|c| c.id == capability && c.support == nwl_core::api::Support::Yes)
+    }
+
     pub fn rule(&self, id: Option<u64>) -> Option<&Rule> {
         id.and_then(|id| self.rules.iter().find(|r| r.id == id))
     }
