@@ -373,6 +373,11 @@ The test for a stopped trace then showed one more, fixed in c0f9987: traces were
 Windows gives the handle of a trace that somebody else stopped to the next one, so cleaning up after
 the first could stop the second. They are now stopped by name.
 
+The driver can now be added and removed later, from Settings or the command line, and is shared with
+other programs. Found by running it on Windows: a window of Windows' own that the app would have waited
+behind when the tool can't be started (5bd2303), and a compatible driver called too old because
+WinDivert 2.2.2's file says 2.0 (932ea9f).
+
 Not done: a real desktop; closing one IPv6 connection by hand; holding before the first packet on
 Linux; QUIC and ECH names.
 
@@ -395,6 +400,7 @@ Linux; QUIC and ECH names.
 | UX redesign | green at 73a4184 on all four jobs; the review's fixes: local tests, lints for four targets, screenshots |
 | Windows real desktop (TESTING-WINDOWS.md) | not run: needs a real machine |
 | Windows filters, traces, packet driver | run on Windows in CI at c0f9987 (`windows_enforce`, and the `windows::` tests with `NWL_E2E`): blocking, holding, counting, names, limits on loopback and for a real download and upload; not on a desktop |
+| Optional packet driver (3834d67 to 932ea9f, [PACKET-DRIVER.md](PACKET-DRIVER.md)) | green on Windows in CI at 932ea9f: both signatures and all hashes; standard install without it; added later by download, removed, installed by the installer and kept by an update, all without a restart; a 500 KB/s download limit at 481–484 KB/s each time; the author's `netdump` as another program kept working while sharing, after removing ours and after uninstalling. Not run: the permission prompt itself (CI has none), antivirus and anti-cheat, a real desktop |
 
 ## Next
 
