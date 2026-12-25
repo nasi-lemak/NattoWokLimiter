@@ -197,14 +197,12 @@ mod e2e {
                         while s.write_all(&buf).is_ok() {}
                         return;
                     }
-                    let (start, mut bytes, mut each) = (Instant::now(), 0, [0u64; 9]);
+                    let (start, mut bytes) = (Instant::now(), 0);
                     while let Ok(n @ 1..) = s.read(&mut buf) {
                         if start.elapsed() < super::client::MEASURE {
                             bytes += n as u64;
-                            each[(start.elapsed().as_millis() / 500) as usize] += n as u64 / 1000;
                         }
                     }
-                    println!("windows_enforce:   KB per half second: {each:?}");
                     let _ = tx.send(bytes / super::client::MEASURE.as_secs());
                 });
             }
@@ -455,35 +453,6 @@ mod e2e {
         check(got > least, format!("{what}: {} KB/s", got / 1000));
     }
 
-    /// Loopback with packets of the size real networks have, until dropped.
-    /// Its own are 64 KiB.
-    struct NetworkSizedLoopback;
-
-    impl NetworkSizedLoopback {
-        fn new() -> Self {
-            Self::mtu("1500");
-            NetworkSizedLoopback
-        }
-
-        fn mtu(mtu: &str) {
-            for ip in ["ipv4", "ipv6"] {
-                let args =
-                    ["interface", ip, "set", "subinterface", "1", &format!("mtu={mtu}"), "store=active"];
-                let out = Command::new("netsh").args(args).output().unwrap();
-                println!(
-                    "windows_enforce:   {ip} mtu {mtu}: {}",
-                    String::from_utf8_lossy(&out.stdout).trim()
-                );
-            }
-        }
-    }
-
-    impl Drop for NetworkSizedLoopback {
-        fn drop(&mut self) {
-            Self::mtu("4294967295");
-        }
-    }
-
     fn limits(b: &mut Bench, client: &Path, other: &Path, folder: PathBuf) {
         let app = json(client);
         let options = |include_loopback| EnforcerOptions {
@@ -495,7 +464,8 @@ mod e2e {
         b.enforcer = WindowsEnforcer::new(options(true)).unwrap();
         assert!(b.enforcer.name().contains("packet driver"), "{}", b.enforcer.name());
         let speed = |exe: &Path, to| ask(exe, "download", to).parse::<u64>().unwrap();
-        let mut sized = Some(NetworkSizedLoopback::new());
+        // Loopback moves 64 KiB at a time, and TCP on it needs a few of those
+        // a second under way: fast limits here, slow ones on the internet.
         for at in [TCP4, TCP6] {
             step(&format!("limits at {at}"));
             let (bulk, uploads) = bulk_server(at);
@@ -503,19 +473,17 @@ mod e2e {
                 format!(r#"[{{"id":1,"match":{{{app}}},"action":{{"type":"limit",{rates}}}}}]"#)
             };
             let one = format!(r#""app":{app}"#);
-            b.apply(&limit(r#""download":"500KB/s""#, &one));
+            b.apply(&limit(r#""download":"5MB/s""#, &one));
             let twin = start(client, "download", bulk);
             let got = speed(client, bulk);
             let twin = String::from_utf8(twin.wait_with_output().unwrap().stdout).unwrap();
-            near("two downloads of one app together", got + twin.trim().parse::<u64>().unwrap(), 500_000);
+            near("two downloads of one app together", got + twin.trim().parse::<u64>().unwrap(), 5_000_000);
             free("another app", speed(other, bulk), 20_000_000);
 
-            b.apply(&limit(r#""upload":"300KB/s","download":"1MB/s""#, &one));
-            println!("windows_enforce:   {:?}", b.enforcer.describe_limits());
+            b.apply(&limit(r#""upload":"3MB/s","download":"10MB/s""#, &one));
             ask(client, "upload", bulk);
-            println!("windows_enforce:   {:?}", b.enforcer.describe_limits());
-            near("upload", uploads.recv_timeout(Duration::from_secs(20)).unwrap(), 300_000);
-            near("download beside it", speed(client, bulk), 1_000_000);
+            near("upload", uploads.recv_timeout(Duration::from_secs(20)).unwrap(), 3_000_000);
+            near("download beside it", speed(client, bulk), 10_000_000);
 
             let sink = UdpSocket::bind(at).unwrap();
             sink.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
@@ -526,17 +494,15 @@ mod e2e {
                 bytes += sink.recv(&mut buf).unwrap_or(0) as u64;
             }
             flood.wait().unwrap();
-            near("datagrams", bytes / super::client::MEASURE.as_secs(), 300_000);
+            near("datagrams", bytes / super::client::MEASURE.as_secs(), 3_000_000);
 
-            b.apply(&limit(r#""download":"2MB/s""#, ""));
-            near("everything together", speed(other, bulk), 2_000_000);
+            b.apply(&limit(r#""download":"20MB/s""#, ""));
+            near("everything together", speed(other, bulk), 20_000_000);
             b.apply("[]");
             free("after the limits", speed(client, bulk), 20_000_000);
-            // The second round with loopback's own size.
-            sized.take();
         }
 
-        step("a real download is limited");
+        step("a real download and upload are limited");
         b.enforcer.clear().unwrap();
         b.enforcer = WindowsEnforcer::new(options(false)).unwrap();
         let curl = PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\curl.exe");
@@ -547,11 +513,28 @@ mod e2e {
             String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().unwrap() as u64
         };
         free("without a limit", fetch(), 2_000_000);
-        let curl = json(&curl);
+        // Zeros, to a server meant for such measurements.
+        let zeros = b.dir.join("zeros");
+        std::fs::write(&zeros, vec![0u8; 3_000_000]).unwrap();
+        let send = || {
+            let data = format!("@{}", zeros.display());
+            let mut args = vec!["-s", "-o", "NUL", "--max-time", "20", "-w", "%{http_code} %{speed_upload}"];
+            args.extend(["-H", "Expect:", "--data-binary", &data, "https://speed.cloudflare.com/__up"]);
+            let out = Command::new(&curl).args(args).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let (code, speed) = said.split_once(' ').unwrap();
+            assert_eq!(code, "200", "{said}");
+            speed.parse::<f64>().unwrap() as u64
+        };
+        free("an upload without a limit", send(), 1_000_000);
+        let app = json(&curl);
         b.apply(&format!(
-            r#"[{{"id":1,"match":{{"app":{curl}}},"action":{{"type":"limit","download":"500KB/s"}}}}]"#
+            r#"[{{"id":1,"match":{{"app":{app}}},"action":{{"type":"limit","download":"500KB/s","upload":"300KB/s"}}}}]"#
         ));
         near("with a limit of 500 KB/s", fetch(), 500_000);
+        println!("windows_enforce:   {:?}", b.enforcer.describe_limits());
+        near("an upload with a limit of 300 KB/s", send(), 300_000);
+        println!("windows_enforce:   {:?}", b.enforcer.describe_limits());
         b.apply("[]");
         free("after the limit", fetch(), 2_000_000);
         let off = std::mem::take(&mut *OFF.lock().unwrap());

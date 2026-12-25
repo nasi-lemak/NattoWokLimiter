@@ -128,11 +128,6 @@ impl<P> Shaper<P> {
         }
     }
 
-    /// Whether any of these limits exists.
-    pub fn limits(&self, classes: &[Class]) -> bool {
-        classes.iter().any(|c| self.buckets.contains_key(c))
-    }
-
     /// Queues a packet that counts towards `classes`, even if it may go
     /// right away, so that packets stay in order. Hands it back if none of
     /// the limits exists. A packet its queue has no room for is dropped.
@@ -281,82 +276,6 @@ pub fn headers(data: &[u8]) -> Option<Headers> {
     let ports = data.get(at..at + 4)?;
     let port = |i: usize| u16::from_be_bytes([ports[i], ports[i + 1]]);
     Some(Headers { len, protocol, src: SocketAddr::new(src, port(0)), dst: SocketAddr::new(dst, port(2)) })
-}
-
-/// Payload of the parts [`split`] makes: fits every network, as IPv6 needs
-/// packets of 1280 bytes to pass (40 bytes of IP and up to 60 of TCP header).
-const PART: usize = 1180;
-
-/// The sum of `data` as 16-bit words, for [`checksum`].
-fn sum(data: &[u8]) -> u32 {
-    data.chunks(2).map(|w| u32::from(w[0]) << 8 | w.get(1).map_or(0, |&b| u32::from(b))).sum()
-}
-
-fn checksum(mut sum: u32) -> [u8; 2] {
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    (!(sum as u16)).to_be_bytes()
-}
-
-/// Splits a TCP packet larger than networks carry into ones that fit, as a
-/// network card would: Windows hands over up to 64 KiB at once, and a short
-/// queue would have room for only one of those and drop most of the rest.
-/// `None`: small enough already, or not a plain data packet.
-pub fn split(packet: &[u8]) -> Option<Vec<Vec<u8>>> {
-    const FIN: u8 = 0x01;
-    const PSH: u8 = 0x08;
-    const ACK: u8 = 0x10;
-    const ECE: u8 = 0x40;
-    const CWR: u8 = 0x80;
-    let len = packet_len(packet)?;
-    if len <= 1500 {
-        return None;
-    }
-    let packet = &packet[..len];
-    let v4 = packet[0] >> 4 == 4;
-    let tcp = if v4 { usize::from(packet[0] & 0x0f) * 4 } else { 40 };
-    let protocol = if v4 { packet[9] } else { packet[6] };
-    // More fragments, or one of them.
-    let fragment = v4 && u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0;
-    if protocol != 6 || fragment || tcp < 20 || len < tcp + 20 {
-        return None;
-    }
-    let data = tcp + usize::from(packet[tcp + 12] >> 4) * 4;
-    let flags = packet[tcp + 13];
-    if data < tcp + 20 || data >= len || flags & !(FIN | PSH | ACK | ECE | CWR) != 0 {
-        return None;
-    }
-    let id = u16::from_be_bytes([packet[4], packet[5]]);
-    let seq = u32::from_be_bytes(packet[tcp + 4..tcp + 8].try_into().expect("4 bytes"));
-    let addresses = if v4 { sum(&packet[12..20]) } else { sum(&packet[8..40]) };
-    let count = (len - data).div_ceil(PART);
-    let parts = packet[data..].chunks(PART).enumerate().map(|(i, payload)| {
-        let mut part = [&packet[..data], payload].concat();
-        let total = part.len();
-        if v4 {
-            part[2..4].copy_from_slice(&(total as u16).to_be_bytes());
-            part[4..6].copy_from_slice(&id.wrapping_add(i as u16).to_be_bytes());
-            part[10..12].fill(0);
-            let c = checksum(sum(&part[..tcp]));
-            part[10..12].copy_from_slice(&c);
-        } else {
-            part[4..6].copy_from_slice(&((total - 40) as u16).to_be_bytes());
-        }
-        let at = seq.wrapping_add((i * PART) as u32);
-        part[tcp + 4..tcp + 8].copy_from_slice(&at.to_be_bytes());
-        if i > 0 {
-            part[tcp + 13] &= !CWR;
-        }
-        if i + 1 < count {
-            part[tcp + 13] &= !(FIN | PSH);
-        }
-        part[tcp + 16..tcp + 18].fill(0);
-        let c = checksum(addresses + 6 + (total - tcp) as u32 + sum(&part[tcp..]));
-        part[tcp + 16..tcp + 18].copy_from_slice(&c);
-        part
-    });
-    Some(parts.collect())
 }
 
 /// The classes among `limits` that count traffic in `direction` (`Both`:
@@ -520,64 +439,6 @@ mod tests {
         assert_eq!(classes_in(&[1, 2], &rates, Direction::Out), [up]);
         assert_eq!(classes_in(&[1, 2], &rates, Direction::In), [A, B]);
         assert_eq!(classes_in(&[1, 2], &rates, Direction::Both), [A, up, B]);
-    }
-
-    #[test]
-    fn large_packets_are_split() {
-        let payload: Vec<u8> = (0..5000u32).map(|i| (i * 7) as u8).collect();
-        // ACK, PSH, FIN and CWR, with a timestamp option; the sequence
-        // number wraps.
-        let mut tcp =
-            vec![0xc3, 0x50, 1, 0xbb, 0xff, 0xff, 0xff, 0, 1, 2, 3, 4, 0x80, 0x99, 1, 0, 0, 0, 0, 0];
-        tcp.extend([1, 1, 8, 10, 1, 2, 3, 4, 5, 6, 7, 8]);
-        tcp.extend(&payload);
-        let mut v4 = vec![0x45, 0, 0, 0, 0xff, 0xff, 0x40, 0, 64, 6, 0, 0, 10, 0, 0, 2, 192, 0, 2, 1];
-        let total = (v4.len() + tcp.len()) as u16;
-        v4[2..4].copy_from_slice(&total.to_be_bytes());
-        v4.extend(&tcp);
-        let mut v6 = vec![0x60, 0, 0, 0, 0, 0, 6, 64];
-        v6[4..6].copy_from_slice(&(tcp.len() as u16).to_be_bytes());
-        v6.extend(Ipv6Addr::LOCALHOST.octets());
-        v6.extend("2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
-        v6.extend(&tcp);
-        for (packet, ip) in [(&v4, 20), (&v6, 40)] {
-            let parts = split(packet).unwrap();
-            assert_eq!(parts.len(), 5);
-            let (mut seq, mut got) = (0xffff_ff00u32, Vec::<u8>::new());
-            for (i, p) in parts.iter().enumerate() {
-                let (h, all) = (headers(p).unwrap(), headers(packet).unwrap());
-                assert_eq!((h.len, h.src, h.dst), (p.len(), all.src, all.dst));
-                assert!(p.len() <= 1280);
-                // A right checksum makes everything it covers add up to 0.
-                let pseudo = if ip == 20 { sum(&p[12..20]) } else { sum(&p[8..40]) };
-                assert_eq!(checksum(pseudo + 6 + (p.len() - ip) as u32 + sum(&p[ip..])), [0, 0]);
-                if ip == 20 {
-                    assert_eq!(checksum(sum(&p[..20])), [0, 0]);
-                    assert_eq!(p[4..6], 0xffffu16.wrapping_add(i as u16).to_be_bytes());
-                }
-                assert_eq!(p[ip + 4..ip + 8], seq.to_be_bytes());
-                let flags = [0x90, 0x10, 0x10, 0x10, 0x19][i];
-                assert_eq!(p[ip + 13], flags, "part {i}");
-                assert_eq!(p[ip + 20..ip + 32], tcp[20..32], "options");
-                seq = seq.wrapping_add((p.len() - ip - 32) as u32);
-                got.extend(&p[ip + 32..]);
-            }
-            assert_eq!(got, payload);
-        }
-        let mut other = v4.clone();
-        other[9] = 17;
-        assert_eq!(split(&other), None, "not TCP");
-        let mut syn = v4.clone();
-        syn[33] |= 2;
-        assert_eq!(split(&syn), None);
-        let mut fragment = v4.clone();
-        fragment[6] = 0x20;
-        assert_eq!(split(&fragment), None);
-        for d in nwl_core::garble::inputs(&[v4, v6], 6000, 5_000, 0x5b) {
-            for p in split(&d).unwrap_or_default() {
-                assert!(p.len() <= 1280);
-            }
-        }
     }
 
     #[test]

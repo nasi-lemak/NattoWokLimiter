@@ -1212,8 +1212,7 @@ mod tests {
         let mut seen = Vec::new();
         while Instant::now() < deadline {
             let Some(answers) = watcher.next_within(Duration::from_secs(1)) else {
-                // Again: another test stops a trace of its own, during which
-                // an event can go missing.
+                assert!(!watcher.ended(), "the trace was stopped");
                 ips.extend(look_up());
                 continue;
             };

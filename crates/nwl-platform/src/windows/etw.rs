@@ -44,7 +44,9 @@ struct Source<'a> {
 /// A running trace; stopped when dropped.
 struct Session<S: Sink> {
     sink: Arc<S>,
-    control: CONTROLTRACE_HANDLE,
+    /// Sessions are asked about and stopped by name: once somebody else has
+    /// stopped one, Windows gives its handle to the next.
+    name: Vec<u16>,
     consumer: PROCESSTRACE_HANDLE,
     thread: Option<JoinHandle<()>>,
 }
@@ -174,7 +176,7 @@ impl<S: Sink> Session<S> {
         }
         let mut trace = Session {
             sink: Arc::new(sink),
-            control,
+            name: name.clone(),
             consumer: PROCESSTRACE_HANDLE { Value: u64::MAX },
             thread: None,
         };
@@ -254,10 +256,11 @@ impl<S: Sink> Session<S> {
     /// How many events Windows had to drop because we were too slow.
     fn lost(&self) -> u64 {
         let mut props = properties();
-        // SAFETY: a valid session handle and properties buffer.
+        // SAFETY: a NUL-terminated name and a valid properties buffer.
         unsafe {
             let p = props_ptr(&mut props);
-            let status = ControlTraceW(self.control, std::ptr::null(), p, EVENT_TRACE_CONTROL_QUERY);
+            let any = CONTROLTRACE_HANDLE { Value: 0 };
+            let status = ControlTraceW(any, self.name.as_ptr(), p, EVENT_TRACE_CONTROL_QUERY);
             if status != ERROR_SUCCESS {
                 return 0;
             }
@@ -269,25 +272,18 @@ impl<S: Sink> Session<S> {
 #[cfg(test)]
 impl<S: Sink> Session<S> {
     fn interrupt(&self) {
-        let mut props = properties();
-        // SAFETY: a valid session handle and properties buffer.
-        unsafe {
-            ControlTraceW(self.control, std::ptr::null(), props_ptr(&mut props), EVENT_TRACE_CONTROL_STOP);
-        }
+        stop(&self.name);
     }
 }
 
 impl<S: Sink> Drop for Session<S> {
     fn drop(&mut self) {
-        let mut props = properties();
-        // SAFETY: handles from StartTraceW / OpenTraceW. Stopping the
-        // session ends ProcessTrace; the thread is joined before `sink`
-        // could be freed.
-        unsafe {
-            ControlTraceW(self.control, std::ptr::null(), props_ptr(&mut props), EVENT_TRACE_CONTROL_STOP);
-            if self.consumer.Value != u64::MAX {
-                CloseTrace(self.consumer);
-            }
+        stop(&self.name);
+        if self.consumer.Value != u64::MAX {
+            // SAFETY: a handle from OpenTraceW. Stopping the session ends
+            // ProcessTrace; the thread is joined before `sink` could be
+            // freed.
+            unsafe { CloseTrace(self.consumer) };
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -459,6 +455,11 @@ impl DnsWatcher {
     #[cfg(test)]
     pub fn interrupt(&self) {
         self._session.interrupt();
+    }
+
+    #[cfg(test)]
+    pub fn ended(&self) -> bool {
+        locked(&self._session.sink.0).is_none()
     }
 
     /// Like [`next`](Self::next), waiting at most `for_`.
