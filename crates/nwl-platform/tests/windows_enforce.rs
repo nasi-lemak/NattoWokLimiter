@@ -79,11 +79,10 @@ mod client {
             "upload" => {
                 let mut s = TcpStream::connect(to).unwrap();
                 s.write_all(b"u").unwrap();
-                s.set_write_timeout(Some(Duration::from_millis(200))).unwrap();
-                let (start, buf) = (Instant::now(), [0u8; 8 * 1024]);
-                while start.elapsed() < MEASURE {
-                    let _ = s.write(&buf);
-                }
+                // Ends with the program. (After a write that timed out,
+                // Windows doesn't promise anything about a connection.)
+                std::thread::spawn(move || while s.write_all(&[0u8; 64 * 1024]).is_ok() {});
+                std::thread::sleep(MEASURE + Duration::from_millis(200));
                 return;
             }
             // Sends 10 MB/s in datagrams for four seconds.
