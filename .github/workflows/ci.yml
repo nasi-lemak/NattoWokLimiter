@@ -50,6 +50,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p nwl-platform --no-run
+      - name: What the DNS client can log (temporary)
+        run: |
+          [xml]$x = wevtutil gp Microsoft-Windows-DNS-Client /ge:true /gm:true /f:xml
+          $x.provider.events.event | Where-Object { [int]$_.value -ge 3000 } | ForEach-Object { "$($_.value) v$($_.version) l$($_.level) k$($_.keywords) :: $($_.message) :: $($_.template.InnerXml)" } | Select-Object -First 60
       - name: Enforcement
         run: cargo test -p nwl-platform --test windows_enforce
         env:

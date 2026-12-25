@@ -21,10 +21,12 @@ use nwl_core::rules::{Action, RuleId, RuleSet};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod appinfo;
+pub mod dnsetw;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod network;
 pub mod sim;
+pub mod tcpetw;
 pub mod udpetw;
 #[cfg(windows)]
 pub mod windows;

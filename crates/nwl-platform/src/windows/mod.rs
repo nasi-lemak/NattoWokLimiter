@@ -2,18 +2,18 @@
 //!
 //! * Monitoring: `GetExtendedTcpTable` / `GetExtendedUdpTable` for sockets and
 //!   owning pids, TCP extended statistics (`GetPerTcpConnectionEStats`) for
-//!   per-connection bytes (requires Administrator), an ETW trace of the
-//!   kernel network provider for per-process UDP bytes (Administrator, see
-//!   [`crate::udpetw`]), `GetIfTable2` for totals.
+//!   per-connection bytes and an ETW trace of the kernel network provider for
+//!   UDP and for TCP connections EStats misses (both need Administrator, see
+//!   [`crate::udpetw`] and [`crate::tcpetw`]), `GetIfTable2` for totals.
 //! * Enforcement: Windows Filtering Platform filters ([`wfp`]) and limits by
 //!   QoS policies, see [`crate::winplan`].
 
 pub mod appinfo;
-mod etw;
+pub mod etw;
 pub mod netcost;
 pub mod wfp;
 
-use crate::{udpetw, winplan, EnforceReport, Enforcer, Error, Monitor, Policy, Result};
+use crate::{tcpetw, udpetw, winplan, EnforceReport, Enforcer, Error, Monitor, Policy, Result};
 use nwl_core::model::{
     AppId, ConnKey, Connection, InterfaceCounters, ProcessInfo, Protocol, Snapshot, TcpState,
 };
@@ -103,22 +103,32 @@ pub struct WindowsMonitor {
     /// Connections for which EStats collection was enabled.
     estats_enabled: HashSet<ConnKey>,
     names: HashMap<u32, ProcessInfo>,
-    /// Per-process UDP byte counts, when the trace could be started.
-    udp: Option<etw::UdpTrace>,
+    /// Byte counts from the kernel, when the trace could be started.
+    trace: Option<etw::TrafficTrace>,
     udp_book: udpetw::Book,
+    tcp_book: tcpetw::Book,
+    /// The trace's TCP totals, for the sample being taken.
+    tcp_totals: tcpetw::Totals,
+    /// Trace events Windows dropped, and when that was last asked.
+    lost: u64,
+    lost_checked: Instant,
 }
 
 impl WindowsMonitor {
     pub fn new() -> Result<Self> {
-        let udp = etw::UdpTrace::start()
-            .inspect_err(|e| tracing::warn!("UDP traffic won't be counted per app: {e}"))
+        let trace = etw::TrafficTrace::start()
+            .inspect_err(|e| tracing::warn!("UDP and short connections won't be counted per app: {e}"))
             .ok();
         Ok(Self {
             start: Instant::now(),
             estats_enabled: HashSet::new(),
             names: HashMap::new(),
-            udp,
+            trace,
             udp_book: udpetw::Book::default(),
+            tcp_book: tcpetw::Book::default(),
+            tcp_totals: tcpetw::Totals::new(),
+            lost: 0,
+            lost_checked: Instant::now(),
         })
     }
 
@@ -305,11 +315,22 @@ fn interfaces() -> Vec<InterfaceCounters> {
 
 impl Monitor for WindowsMonitor {
     fn capabilities(&self) -> Vec<crate::Capability> {
-        crate::winplan::monitor_capabilities(self.udp.is_some())
+        crate::winplan::monitor_capabilities(self.trace.is_some())
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        if self.lost == 0 {
+            return vec![];
+        }
+        vec![format!(
+            "Windows dropped {} traffic reports because too much happened at once: UDP and short connections \
+             may be counted too low",
+            self.lost
+        )]
     }
 
     fn name(&self) -> &'static str {
-        "windows (IP Helper + TCP EStats)"
+        "windows (IP Helper, TCP EStats, ETW)"
     }
 
     /// Resets a TCP connection (`SetTcpEntry` with `DELETE_TCB`). Windows
@@ -340,6 +361,9 @@ impl Monitor for WindowsMonitor {
         let mut snap = Snapshot { mono_ms: self.start.elapsed().as_millis() as u64, ..Default::default() };
         let mut live = HashSet::new();
         self.names.clear(); // pids are reused quickly on Windows
+                            // Read before the socket tables: what a connection in them moved
+                            // meanwhile is counted next time.
+        self.tcp_totals = self.trace.as_ref().map(|t| t.tcp()).unwrap_or_default();
 
         let tcp4 = query_table(|p, s| unsafe {
             GetExtendedTcpTable(p, s, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_ALL, 0)
@@ -357,6 +381,7 @@ impl Monitor for WindowsMonitor {
                 cookie: row.dwOwningPid as u64,
             };
             let bytes = (state == TcpState::Established).then(|| self.estats_v4(&key, row)).flatten();
+            let bytes = self.tcp_book.open(&self.tcp_totals, &key, bytes, snap.mono_ms);
             self.push(&mut snap, key, Some(state), row.dwOwningPid, bytes, &mut live);
         }
 
@@ -379,6 +404,7 @@ impl Monitor for WindowsMonitor {
                 cookie: row.dwOwningPid as u64,
             };
             let bytes = (state == TcpState::Established).then(|| self.estats_v6(&key, row)).flatten();
+            let bytes = self.tcp_book.open(&self.tcp_totals, &key, bytes, snap.mono_ms);
             self.push(&mut snap, key, Some(state), row.dwOwningPid, bytes, &mut live);
         }
 
@@ -411,6 +437,7 @@ impl Monitor for WindowsMonitor {
             udp_rows.push((key, row.dwOwningPid));
         }
         self.udp_rows(&mut snap, udp_rows, &mut live);
+        self.gone_tcp(&mut snap, &live);
         held_rows(&mut snap, wfp::take_attempts());
 
         self.estats_enabled.retain(|k| live.contains(k));
@@ -423,9 +450,7 @@ impl WindowsMonitor {
     /// UDP sockets, with their byte counts when the trace runs; then the
     /// sockets that moved bytes but aren't open any more.
     fn udp_rows(&mut self, snap: &mut Snapshot, rows: Vec<(ConnKey, u32)>, live: &mut HashSet<ConnKey>) {
-        let Some(totals) =
-            self.udp.as_ref().map(|t| t.shared().totals.lock().unwrap_or_else(|e| e.into_inner()).clone())
-        else {
+        let Some(totals) = self.trace.as_ref().map(|t| t.udp()) else {
             for (key, pid) in rows {
                 self.push(snap, key, None, pid, None, live);
             }
@@ -438,8 +463,8 @@ impl WindowsMonitor {
             self.push(snap, key, None, pid, Some(bytes), live);
         }
         let (gone, forget) = self.udp_book.gone(&totals, &open, snap.mono_ms);
-        if let Some(trace) = &self.udp {
-            trace.forget(&forget);
+        if let Some(trace) = &self.trace {
+            trace.forget(&forget, &[]);
         }
         for g in gone {
             let pid = self.gone_owner(snap, g.socket.pid, g.exe.as_deref());
@@ -453,6 +478,33 @@ impl WindowsMonitor {
                 rtt_us: None,
                 closed: true,
             });
+        }
+    }
+
+    /// TCP connections that moved bytes but aren't open any more, short ones
+    /// that no sample saw included.
+    fn gone_tcp(&mut self, snap: &mut Snapshot, live: &HashSet<ConnKey>) {
+        let totals = std::mem::take(&mut self.tcp_totals);
+        let (gone, forget) = self.tcp_book.gone(&totals, live, snap.mono_ms);
+        if let Some(trace) = &self.trace {
+            trace.forget(&[], &forget);
+        }
+        for g in gone {
+            let pid = self.gone_owner(snap, g.flow.pid, g.exe.as_deref());
+            snap.connections.push(Connection {
+                key: g.flow.key(),
+                state: None,
+                pid,
+                uid: None,
+                bytes_sent: Some(g.sent),
+                bytes_recv: Some(g.recv),
+                rtt_us: None,
+                closed: true,
+            });
+        }
+        if self.lost_checked.elapsed() >= std::time::Duration::from_secs(10) {
+            self.lost_checked = Instant::now();
+            self.lost = self.trace.as_ref().map_or(0, |t| t.lost());
         }
     }
 
@@ -803,12 +855,12 @@ mod tests {
     #[test]
     fn udp_bytes_are_counted_per_process() {
         let mut monitor = WindowsMonitor::new().unwrap();
-        let Some(trace) = &monitor.udp else {
+        let Some(trace) = &monitor.trace else {
             assert!(std::env::var_os("NWL_E2E").is_none(), "the UDP trace didn't start");
             eprintln!("skipped: the UDP trace needs Administrator");
             return;
         };
-        let shared = trace.shared.clone();
+        let shared = trace.shared().clone();
         let me = std::process::id();
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -862,5 +914,130 @@ mod tests {
             .capabilities()
             .iter()
             .any(|c| c.id == "udp_bytes" && c.support != crate::Support::No));
+    }
+
+    /// TCP connections count whole: ones that close before any sample sees
+    /// them, and the first bytes of others. IPv4 and IPv6.
+    #[test]
+    fn short_tcp_connections_are_counted() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let mut monitor = WindowsMonitor::new().unwrap();
+        let Some(trace) = &monitor.trace else {
+            assert!(std::env::var_os("NWL_E2E").is_none(), "the trace didn't start");
+            eprintln!("skipped: the trace needs Administrator");
+            return;
+        };
+        let shared = trace.shared().clone();
+        let me = std::process::id();
+        monitor.snapshot().unwrap();
+        let mut ends = Vec::new();
+        for at in ["127.0.0.1:0", "[::1]:0"] {
+            let server = TcpListener::bind(at).unwrap();
+            let mut out = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+            let (mut inn, _) = server.accept().unwrap();
+            let mut buf = vec![0u8; 100_000];
+            out.write_all(&buf).unwrap();
+            inn.read_exact(&mut buf).unwrap();
+            inn.write_all(&[1; 3000]).unwrap();
+            out.read_exact(&mut buf[..3000]).unwrap();
+            ends.push(Flow4 { local: out.local_addr().unwrap(), remote: server.local_addr().unwrap() });
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut seen: HashMap<(SocketAddr, SocketAddr), (u64, u64)> = HashMap::new();
+        loop {
+            let snap = monitor.snapshot().unwrap();
+            for c in snap.connections.iter().filter(|c| c.pid == Some(me) && c.closed) {
+                if let (Some(remote), Some(s), Some(r)) = (c.key.remote, c.bytes_sent, c.bytes_recv) {
+                    seen.insert((c.key.local, remote), (s, r));
+                }
+            }
+            let right = |e: &Flow4| {
+                seen.get(&(e.local, e.remote)) == Some(&(100_000, 3000))
+                    && seen.get(&(e.remote, e.local)) == Some(&(3000, 100_000))
+            };
+            if ends.iter().all(right) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "wanted {ends:?}, saw {seen:?}; traced: {:?}",
+                shared.tcp.lock().unwrap().iter().filter(|(f, _)| f.pid == me).collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    #[derive(Debug)]
+    struct Flow4 {
+        local: SocketAddr,
+        remote: SocketAddr,
+    }
+
+    /// What tracing every send and receive costs at full speed on loopback.
+    #[test]
+    fn counting_keeps_up_with_fast_transfers() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        if std::env::var_os("NWL_E2E").is_none() {
+            return;
+        }
+        let transfer = |secs: f64| {
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut out = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+            let (mut inn, _) = server.accept().unwrap();
+            let port = out.local_addr().unwrap().port();
+            let sender = std::thread::spawn(move || {
+                let (buf, start) = (vec![0u8; 16 * 1024], Instant::now());
+                while start.elapsed().as_secs_f64() < secs {
+                    out.write_all(&buf).unwrap();
+                }
+            });
+            let (mut buf, mut total) = (vec![0u8; 64 * 1024], 0u64);
+            while let Ok(n @ 1..) = inn.read(&mut buf) {
+                total += n as u64;
+            }
+            sender.join().unwrap();
+            (port, total)
+        };
+        let (_, before) = transfer(2.0);
+        let mut monitor = WindowsMonitor::new().unwrap();
+        monitor.snapshot().unwrap();
+        let (port, traced) = transfer(2.0);
+        std::thread::sleep(Duration::from_secs(3));
+        let snap = monitor.snapshot().unwrap();
+        let sent = snap.connections.iter().find(|c| c.key.local.port() == port).and_then(|c| c.bytes_sent);
+        let lost = monitor.trace.as_ref().unwrap().lost();
+        println!(
+            "loopback: {} MB/s untraced, {} MB/s traced; counted {sent:?} of {traced}, {lost} events lost",
+            before / 2_000_000,
+            traced / 2_000_000
+        );
+        assert!(lost > 0 || sent == Some(traced), "nothing was lost, so the count is exact");
+    }
+
+    /// A lookup by any program through Windows' resolver names the address,
+    /// a subdomain included.
+    #[test]
+    fn lookups_are_seen() {
+        use std::net::ToSocketAddrs;
+        if std::env::var_os("NWL_E2E").is_none() {
+            return;
+        }
+        let watcher = etw::DnsWatcher::open().unwrap();
+        // The session needs a moment to reach every process.
+        std::thread::sleep(Duration::from_secs(1));
+        let name = "api.github.com";
+        let ips: Vec<IpAddr> = (name, 443).to_socket_addrs().unwrap().map(|a| a.ip()).collect();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut seen = Vec::new();
+        while Instant::now() < deadline {
+            let Some(answers) = watcher.next_within(Duration::from_secs(1)) else { continue };
+            if answers.iter().any(|a| a.names[0] == name && ips.contains(&a.ip)) {
+                return;
+            }
+            seen.push(answers);
+        }
+        panic!("{name} ({ips:?}) wasn't seen; {seen:?}");
     }
 }

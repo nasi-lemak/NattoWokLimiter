@@ -407,7 +407,7 @@ fn app_id(path: &str) -> Option<(Arc<[u8]>, bool)> {
 
 /// The file a WFP program name stands for, spelled as on disk.
 fn app_path(id: &[u8]) -> Option<PathBuf> {
-    let units: Vec<u16> = id.chunks_exact(2).map(|b| u16::from_ne_bytes([b[0], b[1]])).collect();
+    let units: Vec<u16> = id.as_chunks::<2>().0.iter().map(|b| u16::from_ne_bytes(*b)).collect();
     let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
     let name = String::from_utf16(&units[..end]).ok()?;
     ('A'..='Z').find_map(|letter| {
@@ -504,9 +504,10 @@ impl Holder {
         // SAFETY: valid pointers for the calls; the context lives until the
         // subscription ends (see Drop).
         unsafe {
+            // Not allowed from within a dynamic session.
             check(
                 "turning on reports of stopped connections",
-                FwpmEngineSetOption0(engine.0, FWPM_ENGINE_COLLECT_NET_EVENTS, &on),
+                FwpmEngineSetOption0(Engine::open(false)?.0, FWPM_ENGINE_COLLECT_NET_EVENTS, &on),
             )?;
             let ids: Box<Mutex<Vec<u64>>> = Box::default();
             let subscription: FWPM_NET_EVENT_SUBSCRIPTION0 = std::mem::zeroed();

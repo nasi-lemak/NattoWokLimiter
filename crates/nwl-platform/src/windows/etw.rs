@@ -1,31 +1,43 @@
-//! A real-time ETW session on `Microsoft-Windows-Kernel-Network` that keeps
-//! per-process UDP totals (see [`crate::udpetw`]). Needs Administrator.
+//! Real-time ETW sessions: one on `Microsoft-Windows-Kernel-Network` that
+//! keeps per-process UDP and per-connection TCP totals (see
+//! [`crate::udpetw`], [`crate::tcpetw`]), one on the DNS client that names
+//! addresses (see [`crate::dnsetw`]). Need Administrator.
 
-use crate::udpetw::{self, Totals};
+use crate::{dnsetw, tcpetw, udpetw};
 use crate::{Error, Result};
+use nwl_core::dns::Answer;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS};
 use windows_sys::Win32::System::Diagnostics::Etw::*;
 
-/// Sessions are named with this, the owning process id and a number, so
-/// two monitors (the service and a test, say) don't stop each other's.
-const PREFIX: &str = "NattoWokLimiter-UDP-";
+/// Sessions are named with this, what they are for, the owning process id
+/// and a number, so two monitors (the service and a test, say) don't stop
+/// each other's.
+const PREFIX: &str = "NattoWokLimiter-";
 /// Room for a session name or log file name, in UTF-16 units.
 const NAME_ROOM: usize = 1024;
 
-/// What the event callback writes and the monitor reads.
-#[derive(Default)]
-pub struct Shared {
-    pub totals: Mutex<Totals>,
-    pub events: AtomicU64,
+/// Takes the events of a session, on its thread.
+trait Sink: Send + Sync + 'static {
+    /// `data`: the event's payload.
+    fn event(&self, id: u16, data: &[u8]);
 }
 
-pub struct UdpTrace {
-    pub(super) shared: Arc<Shared>,
+/// A provider and the events wanted from it.
+struct Source<'a> {
+    provider: u128,
+    events: &'a [u16],
+    /// 0: all.
+    keywords: u64,
+}
+
+/// A running trace; stopped when dropped.
+struct Session<S: Sink> {
+    sink: Arc<S>,
     control: CONTROLTRACE_HANDLE,
     consumer: PROCESSTRACE_HANDLE,
     thread: Option<JoinHandle<()>>,
@@ -48,6 +60,11 @@ fn properties() -> Vec<u64> {
     p.Wnode.ClientContext = 1; // QueryPerformanceCounter timestamps
     p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
     p.FlushTimer = 1; // deliver at least every second
+                      // Up to 8 MiB of events between deliveries: busy TCP transfers log one
+                      // per send and receive.
+    p.BufferSize = 64;
+    p.MinimumBuffers = 16;
+    p.MaximumBuffers = 128;
     p.LoggerNameOffset = head as u32;
     p.LogFileNameOffset = (head + 2 * NAME_ROOM) as u32;
     buf
@@ -94,7 +111,7 @@ fn stop_stale() {
             let len = units[at..].iter().position(|&c| c == 0).unwrap_or(0);
             String::from_utf16_lossy(&units[at..at + len])
         };
-        let Some(pid) = name.strip_prefix(PREFIX).and_then(|p| p.split('-').next()?.parse::<u32>().ok())
+        let Some(pid) = name.strip_prefix(PREFIX).and_then(|p| p.split('-').nth(1)?.parse::<u32>().ok())
         else {
             continue;
         };
@@ -115,65 +132,48 @@ fn win_error(what: &str, code: u32) -> Error {
     Error::io(what, std::io::Error::from_raw_os_error(code as i32))
 }
 
-unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
+unsafe extern "system" fn on_event<S: Sink>(record: *mut EVENT_RECORD) {
     // SAFETY: ETW passes a valid record for the duration of the call, and
-    // UserContext is the `Shared` kept alive by `UdpTrace` until
-    // ProcessTrace has returned.
-    let (record, shared) = unsafe {
+    // UserContext is the sink kept alive by `Session` until ProcessTrace
+    // has returned.
+    let (record, sink) = unsafe {
         let record = &*record;
-        (record, &*(record.UserContext as *const Shared))
+        (record, &*(record.UserContext as *const S))
     };
-    let id = record.EventHeader.EventDescriptor.Id;
     if record.UserData.is_null() {
         return;
     }
     // SAFETY: UserData holds UserDataLength bytes.
     let data =
         unsafe { std::slice::from_raw_parts(record.UserData as *const u8, record.UserDataLength as usize) };
-    let Some(d) = udpetw::parse(id, data) else { return };
-    shared.events.fetch_add(1, Ordering::Relaxed);
-    let mut totals = shared.totals.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(t) = totals.get_mut(&d.socket) {
-        t.add(&d);
-        return;
-    }
-    // A new socket: note its program now, while the process surely exists
-    // (once per socket, outside the lock).
-    drop(totals);
-    let exe: Option<Arc<Path>> = super::image_path(d.socket.pid).map(Arc::from);
-    let mut totals = shared.totals.lock().unwrap_or_else(|e| e.into_inner());
-    let t = totals.entry(d.socket).or_default();
-    if t.exe.is_none() {
-        t.exe = exe;
-    }
-    t.add(&d);
+    sink.event(record.EventHeader.EventDescriptor.Id, data);
 }
 
-impl UdpTrace {
-    pub fn start() -> Result<Self> {
+impl<S: Sink> Session<S> {
+    fn start(what: &str, sink: S, source: &Source<'_>) -> Result<Self> {
         stop_stale();
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = wide(&format!("{PREFIX}{}-{n}", std::process::id()));
+        let name = wide(&format!("{PREFIX}{what}-{}-{n}", std::process::id()));
         let mut props = properties();
         let mut control = CONTROLTRACE_HANDLE { Value: 0 };
         // SAFETY: valid buffers; the name is NUL-terminated.
         let status = unsafe { StartTraceW(&mut control, name.as_ptr(), props_ptr(&mut props)) };
         if status != ERROR_SUCCESS {
-            return Err(win_error("starting the UDP trace", status));
+            return Err(win_error(&format!("starting the {what} trace"), status));
         }
-        let mut trace = UdpTrace {
-            shared: Arc::new(Shared::default()),
+        let mut trace = Session {
+            sink: Arc::new(sink),
             control,
             consumer: PROCESSTRACE_HANDLE { Value: u64::MAX },
             thread: None,
         };
 
-        // Only the UDP events: the provider's TCP events are far busier.
-        let mut filter_ids = vec![0u8; 4 + 2 * udpetw::UDP_EVENTS.len()];
+        // Only the events wanted: the providers log many others.
+        let mut filter_ids = vec![0u8; 4 + 2 * source.events.len()];
         filter_ids[0] = 1; // FilterIn
-        filter_ids[2..4].copy_from_slice(&(udpetw::UDP_EVENTS.len() as u16).to_ne_bytes());
-        for (i, id) in udpetw::UDP_EVENTS.iter().enumerate() {
+        filter_ids[2..4].copy_from_slice(&(source.events.len() as u16).to_ne_bytes());
+        for (i, id) in source.events.iter().enumerate() {
             filter_ids[4 + 2 * i..6 + 2 * i].copy_from_slice(&id.to_ne_bytes());
         }
         let mut filter = EVENT_FILTER_DESCRIPTOR {
@@ -186,7 +186,7 @@ impl UdpTrace {
         params.Version = ENABLE_TRACE_PARAMETERS_VERSION_2;
         params.EnableFilterDesc = &mut filter;
         params.FilterDescCount = 1;
-        let provider = GUID::from_u128(udpetw::PROVIDER);
+        let provider = GUID::from_u128(source.provider);
         let enable = |params: *const ENABLE_TRACE_PARAMETERS| {
             // SAFETY: the provider GUID, filter and its id list outlive the call.
             unsafe {
@@ -195,7 +195,7 @@ impl UdpTrace {
                     &provider,
                     EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                     TRACE_LEVEL_INFORMATION as u8,
-                    udpetw::KEYWORDS,
+                    source.keywords,
                     0,
                     0,
                     params,
@@ -204,12 +204,12 @@ impl UdpTrace {
         };
         let mut status = enable(&params);
         if status != ERROR_SUCCESS {
-            // Older systems without event id filters: take every event of
-            // the keywords; the callback ignores what isn't UDP.
+            // Older systems without event id filters: take every event; the
+            // sink ignores the others.
             status = enable(std::ptr::null());
         }
         if status != ERROR_SUCCESS {
-            return Err(win_error("enabling the kernel network provider", status));
+            return Err(win_error(&format!("enabling the {what} provider"), status));
         }
 
         // SAFETY: plain data; all zeros is valid.
@@ -217,51 +217,50 @@ impl UdpTrace {
         let mut name_mut = name.clone();
         logfile.LoggerName = name_mut.as_mut_ptr();
         logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
-        logfile.Anonymous2.EventRecordCallback = Some(on_event);
-        logfile.Context = Arc::as_ptr(&trace.shared) as *mut _;
+        logfile.Anonymous2.EventRecordCallback = Some(on_event::<S>);
+        logfile.Context = Arc::as_ptr(&trace.sink) as *mut _;
         // SAFETY: the logfile struct is valid for the call.
         let consumer = unsafe { OpenTraceW(&mut logfile) };
         // INVALID_PROCESSTRACE_HANDLE is all ones in the pointer's width.
         if consumer.Value == u64::MAX || consumer.Value == u64::from(u32::MAX) {
-            return Err(Error::io("opening the UDP trace", std::io::Error::last_os_error()));
+            return Err(Error::io(format!("opening the {what} trace"), std::io::Error::last_os_error()));
         }
         trace.consumer = consumer;
-        let shared = trace.shared.clone();
+        let sink = trace.sink.clone();
         trace.thread = Some(
             std::thread::Builder::new()
-                .name("udp-trace".into())
+                .name(format!("{what}-trace"))
                 .spawn(move || {
-                    // SAFETY: a valid consumer handle; `shared` (the
-                    // callback's context) lives as long as this thread.
+                    // SAFETY: a valid consumer handle; `sink` (the callback's
+                    // context) lives as long as this thread.
                     unsafe { ProcessTrace(&consumer, 1, std::ptr::null(), std::ptr::null()) };
-                    drop(shared);
+                    drop(sink);
                 })
-                .map_err(|e| Error::io("starting the UDP trace thread", e))?,
+                .map_err(|e| Error::io(format!("starting the {what} trace thread"), e))?,
         );
         Ok(trace)
     }
 
-    pub fn shared(&self) -> &Shared {
-        &self.shared
-    }
-
-    /// Drops the totals of sockets that are forgotten, unless they moved
-    /// again since they were last read.
-    pub fn forget(&self, sockets: &[udpetw::Forget]) {
-        let mut totals = self.shared.totals.lock().unwrap_or_else(|e| e.into_inner());
-        for (socket, seen) in sockets {
-            if totals.get(socket).is_some_and(|t| (t.sent, t.recv) == *seen) {
-                totals.remove(socket);
+    /// How many events Windows had to drop because we were too slow.
+    fn lost(&self) -> u64 {
+        let mut props = properties();
+        // SAFETY: a valid session handle and properties buffer.
+        unsafe {
+            let p = props_ptr(&mut props);
+            let status = ControlTraceW(self.control, std::ptr::null(), p, EVENT_TRACE_CONTROL_QUERY);
+            if status != ERROR_SUCCESS {
+                return 0;
             }
+            u64::from((*p).EventsLost) + u64::from((*p).RealTimeBuffersLost)
         }
     }
 }
 
-impl Drop for UdpTrace {
+impl<S: Sink> Drop for Session<S> {
     fn drop(&mut self) {
         let mut props = properties();
         // SAFETY: handles from StartTraceW / OpenTraceW. Stopping the
-        // session ends ProcessTrace; the thread is joined before `shared`
+        // session ends ProcessTrace; the thread is joined before `sink`
         // could be freed.
         unsafe {
             ControlTraceW(self.control, std::ptr::null(), props_ptr(&mut props), EVENT_TRACE_CONTROL_STOP);
@@ -272,5 +271,142 @@ impl Drop for UdpTrace {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the network trace writes and the monitor reads.
+#[derive(Default)]
+pub struct Traffic {
+    pub udp: Mutex<udpetw::Totals>,
+    pub tcp: Mutex<tcpetw::Totals>,
+    pub events: AtomicU64,
+}
+
+/// The program of a process, noted while it surely exists.
+fn program(pid: u32) -> Option<Arc<Path>> {
+    super::image_path(pid).map(Arc::from)
+}
+
+impl Sink for Traffic {
+    fn event(&self, id: u16, data: &[u8]) {
+        if let Some((flow, sent, bytes)) = tcpetw::parse(id, data) {
+            self.events.fetch_add(1, Ordering::Relaxed);
+            let mut totals = locked(&self.tcp);
+            if !totals.contains_key(&flow) {
+                // A new connection: its program is looked up once, outside
+                // the lock.
+                if totals.len() >= tcpetw::MAX_FLOWS {
+                    return;
+                }
+                drop(totals);
+                let exe = program(flow.pid);
+                totals = locked(&self.tcp);
+                totals.insert(flow, tcpetw::Tally { exe, ..Default::default() });
+            }
+            let Some(t) = totals.get_mut(&flow) else { return };
+            let side = if sent { &mut t.sent } else { &mut t.recv };
+            *side = side.saturating_add(u64::from(bytes));
+        } else if let Some(d) = udpetw::parse(id, data) {
+            self.events.fetch_add(1, Ordering::Relaxed);
+            let mut totals = locked(&self.udp);
+            if !totals.contains_key(&d.socket) {
+                drop(totals);
+                let exe = program(d.socket.pid);
+                totals = locked(&self.udp);
+                totals.entry(d.socket).or_default().exe = exe;
+            }
+            if let Some(t) = totals.get_mut(&d.socket) {
+                t.add(&d);
+            }
+        }
+    }
+}
+
+/// Counts what processes send and receive.
+pub struct TrafficTrace(Session<Traffic>);
+
+impl TrafficTrace {
+    pub fn start() -> Result<Self> {
+        let events = [udpetw::UDP_EVENTS, tcpetw::TCP_EVENTS].concat();
+        let source = Source { provider: udpetw::PROVIDER, events: &events, keywords: udpetw::KEYWORDS };
+        Ok(Self(Session::start("traffic", Traffic::default(), &source)?))
+    }
+
+    pub fn shared(&self) -> &Arc<Traffic> {
+        &self.0.sink
+    }
+
+    pub fn udp(&self) -> udpetw::Totals {
+        locked(&self.0.sink.udp).clone()
+    }
+
+    pub fn tcp(&self) -> tcpetw::Totals {
+        locked(&self.0.sink.tcp).clone()
+    }
+
+    pub fn lost(&self) -> u64 {
+        self.0.lost()
+    }
+
+    /// Drops the totals of sockets that are forgotten, unless they moved
+    /// again since they were last read.
+    pub fn forget(&self, sockets: &[udpetw::Forget], flows: &[(tcpetw::Flow, (u64, u64))]) {
+        let mut totals = locked(&self.0.sink.udp);
+        for (socket, seen) in sockets {
+            if totals.get(socket).is_some_and(|t| (t.sent, t.recv) == *seen) {
+                totals.remove(socket);
+            }
+        }
+        drop(totals);
+        let mut totals = locked(&self.0.sink.tcp);
+        for (flow, seen) in flows {
+            if totals.get(flow).is_some_and(|t| (t.sent, t.recv) == *seen) {
+                totals.remove(flow);
+            }
+        }
+    }
+}
+
+struct Lookups(mpsc::SyncSender<Vec<Answer>>);
+
+impl Sink for Lookups {
+    fn event(&self, id: u16, data: &[u8]) {
+        if id != dnsetw::COMPLETED {
+            return;
+        }
+        if let Some(answers) = dnsetw::parse(data).filter(|a| !a.is_empty()) {
+            // Full: the reader is stuck; a name less is better than waiting.
+            let _ = self.0.try_send(answers);
+        }
+    }
+}
+
+/// Lookups through Windows' resolver, as programs make them. The programs
+/// themselves report them, so a program can also make them up: good enough
+/// to show names and to block, not to make an exception to a block.
+pub struct DnsWatcher {
+    _session: Session<Lookups>,
+    answers: mpsc::Receiver<Vec<Answer>>,
+}
+
+impl DnsWatcher {
+    pub fn open() -> Result<Self> {
+        let (tx, answers) = mpsc::sync_channel(4096);
+        let source = Source { provider: dnsetw::PROVIDER, events: &[dnsetw::COMPLETED], keywords: 0 };
+        Ok(Self { _session: Session::start("dns", Lookups(tx), &source)?, answers })
+    }
+
+    /// The answers of the next lookup; `None` once the trace has ended.
+    pub fn next(&self) -> Option<Vec<Answer>> {
+        self.answers.recv().ok()
+    }
+
+    /// Like [`next`](Self::next), waiting at most `for_`.
+    pub fn next_within(&self, for_: std::time::Duration) -> Option<Vec<Answer>> {
+        self.answers.recv_timeout(for_).ok()
     }
 }

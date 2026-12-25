@@ -549,7 +549,11 @@ pub fn monitor_capabilities(udp_trace: bool) -> Vec<crate::Capability> {
     use crate::{Capability as C, Support::*};
     vec![
         C::new("sockets", Yes, "IP Helper TCP and UDP tables, IPv4 and IPv6", "CI"),
-        C::new("tcp_bytes", Partial, "TCP EStats: needs Administrator; connections seen after start", ""),
+        if udp_trace {
+            C::new("tcp_bytes", Yes, "TCP EStats and the ETW kernel network trace", "Windows CI test")
+        } else {
+            C::new("tcp_bytes", Partial, "TCP EStats: needs Administrator; connections seen after start", "")
+        },
         if udp_trace {
             C::new(
                 "udp_bytes",
@@ -561,12 +565,7 @@ pub fn monitor_capabilities(udp_trace: bool) -> Vec<crate::Capability> {
             C::new("udp_bytes", No, "the ETW kernel network trace needs Administrator", "")
         },
         if udp_trace {
-            C::new(
-                "short_lived",
-                Partial,
-                "UDP sockets yes (ETW); TCP only if open at a sample",
-                "Windows CI test",
-            )
+            C::new("short_lived", Yes, "ETW kernel network trace", "Windows CI test")
         } else {
             C::new("short_lived", No, "connections are only seen at samples", "")
         },
